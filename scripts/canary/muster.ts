@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 
+import { commandEnv } from "./process.ts";
+
 // Run from the installed Muster package so its TS loader, Effect pin and catalog
 // writer are the very ones that implement packet_intake and packet_verify.
 // This bridge has no packet_land operation and does not edit the catalog itself.
@@ -58,12 +60,10 @@ process.stdout.write(JSON.stringify(result));
 type Action = { action: "preflight" } | { action: "intake"; result: { repo: string } } | { action: "read" | "verify"; id: string };
 
 export const muster = (config: { musterRoot: string; lane: string; repo: string }, call: Action): unknown => {
-  const env = { ...process.env };
-  delete env.MISCHIEF_BOX_KEY;
   const output = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", ownerBridge], {
     cwd: config.musterRoot,
     encoding: "utf-8",
-    env,
+    env: commandEnv(),
     input: JSON.stringify({ ...call, lane: config.lane, repo: config.repo }),
     stdio: ["pipe", "pipe", "inherit"],
     timeout: 120_000,

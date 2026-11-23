@@ -1,40 +1,49 @@
 # Canary E
 
-Run from the owning Muster desk on the machine that will keep the result bundle. The harness calls Mischief's full-tools `full@1` template with Opus, pins the checkout to `origin/main`, and does not push. It uses the same Muster `packetIntake` and `packetVerify` operations as the Pi tools. It never calls `packet_land`.
+Use the owning Muster desk. The harness calls Mischief's full-tools `full@1` template with Opus. It does not push or land.
 
-## Setup
+## Phase 1: run the pinned canary
 
 Set these in the desk environment, not in the repo:
 
-| Setting | What it points to |
+| Setting | Purpose |
 | --- | --- |
-| `CANARY_TASK` | Absolute path to the approved canary task brief. |
-| `CANARY_REPO` | Absolute path to the result lane's source checkout, with current `origin/main` already fetched. |
-| `CANARY_LANE` | Result lane in the owning rift-merge project. Use a lane for the box's commit, not a second writer on the harness lane. |
-| `CANARY_MUSTER_ROOT` | Absolute path to the installed Pi Muster package, with its dependencies and `tsx` available. |
-| `CANARY_STATE` | Existing private, local directory for run evidence. Keep it off custody shares. |
-| `MISCHIEF_HOST` / `PEONS_IDENTITY_SECRET` | Normal Peons worker origin and caller identity. Peons' fleet defaults apply when unset. Use the caller approved for the box capabilities. |
-| `MISCHIEF_BOX_URL` / `MISCHIEF_BOX_KEY` | Approved box-manager origin and injected bearer for export. Do not pass the key on argv or put it in the task. |
-
-The owner bridge checks `MUSTER_PROJECT`, `PI_SESSION_ID`, and `HERDR_PANE_ID` against the project's desk row before it touches a packet. Do not synthesize those settings to run from a worker lane.
-
-## Run
+| `CANARY_TASK` | Absolute path to the approved task brief. |
+| `CANARY_REPO` | Absolute path to the result lane's source checkout with the pin available locally. |
+| `CANARY_LANE` | Result lane in the owning rift-merge project. Use the lane for the box's commit, not a second writer on the harness lane. |
+| `CANARY_MUSTER_ROOT` | Absolute path to the installed Pi Muster package with its dependencies and `tsx`. |
+| `CANARY_STATE` | Existing private local directory for evidence. Keep it off custody shares. |
+| `CANARY_MIRROR` | Absolute path to the box host's authoritative bare mirror. |
+| `CANARY_MIRROR_SSH` | Configured SSH alias when the mirror is remote. Leave it unset only if running on the mirror host. |
+| `MISCHIEF_HOST`, `PEONS_IDENTITY_SECRET` | Worker origin and approved caller name. Normal Peons defaults apply. Inject that caller's identity as `CANARY_CALLER_IDENTITY` through `secrets_exec`; never pass the credential on argv. |
 
 ```sh
-pnpm exec node scripts/canary/run.ts --dry-run
-pnpm exec node scripts/canary/run.ts --live
+pnpm exec node scripts/canary/run.ts run
+pnpm exec node scripts/canary/run.ts run --pin <40-hex-sha>
 ```
 
-- **Dry run:** set `CANARY_CUSTODY_OFF=1` only after the manager owner confirms custody is off and will stay off for the run. The export route is a POST that can write when custody is on. The harness hibernates first and passes only on an HTTP 503 with `error.code: CustodyMissing`. An older manager with no export route does not pass. A dry run cannot write live teardown evidence or call destroy.
-- **Live:** wait for the #55 worker and manager and configured custody. The desk must be able to read the manager's returned receipt paths. The harness verifies the primary receipt and stops at `waiting on Hoover's OK`. It prints the permanent receipt path and keeps `attach-receipt.json` alongside the original intake and bundle. The desk verifies both copies and replays `packet_intake` with that JSON to attach the receipt. Hoover gives written OK; the owner lands the packet.
-- **Teardown:** only after all that and explicit teardown authorization, set `CANARY_TEARDOWN_APPROVED=1` and run `pnpm exec node scripts/canary/run.ts --destroy <box>`. It reads the matching live run, requires a committed Muster packet with its current receipt, and rechecks primary and replica before submitting `landedHead`. The manager must acknowledge a verified replica. No discard option is available.
+The default is the E pin `568e8867ce7cddd79456ad0ce213de8c6c1315b7`. The harness fetches the mirror and checks that the pin is an ancestor of the mirror's `refs/heads/main`. Main may advance without changing the pin. The owner bridge checks `MUSTER_PROJECT`, `PI_SESSION_ID`, and `HERDR_PANE_ID` against the project's desk row. Do not synthesize those settings from a worker session.
 
-Keep the bundle at the recorded path through landing. On a timeout or refusal, do not launch another box to guess at an unknown result. Inspect the printed box ID in Mischief and, if intake ran, the printed packet ID in Muster. This is a direct box turn, not a `submitPlan` run: the harness's run ID is its box ID. `peon_status` tracks plan runs; `inspectPeon` is the worker capability for a box.
+The run makes one spawn, waits for the prompt result, inspects the box, verifies the Git bundle, and calls the same `packetIntake` and `packetVerify` operations as the Pi tools. It prints the peon ID, bundle SHA-256, and packet ID. `not-reported` means inspect returned no replica state; it does not mean custody is off. The run never exports, writes to the NAS, lands or destroys. Keep the bundle at the recorded path through landing. `inspectPeon` tracks the box, not `peon_status` (this is not a plan run).
+
+## Phase 2: custody, only with Hoover's written OK
+
+Phase 2 is separate. Set `CANARY_TEARDOWN_APPROVED=1` only with explicit authorization. In the desk's environment, set `CANARY_ARCHIVE_PRIMARY` and `CANARY_ARCHIVE_REPLICA` to the deployed SMB roots, visible to the desk. The replica must be mounted read-only. If the mounts aren't visible, stop; a local empty directory is not proof of an empty replica. Set exactly one disposition: `--landed-head <sha>` must match the committed Muster landing; `--discard-workspace` explicitly gives up the workspace.
+
+```sh
+pnpm exec node scripts/canary/run.ts custody <peonId> --landed-head <sha>
+pnpm exec node scripts/canary/run.ts custody <peonId> --final --landed-head <sha>
+```
+
+1. The non-final invocation inspects the peon and prints the replica directory listing for that peon. It refuses if any replica entry exists or inspect reports verified custody. It records the first attempt locally before calling `destroyPeon` once. The expected response is HTTP 422 `ReplicaPending`, with the primary export left in custody. It prints the HTTP status and raw worker body. The harness never calls the bridge directly.
+2. After the NAS copy, `--final` requires one published replica archive. It checks the nonempty checksum manifest, both receipt hashes, and each listed file's SHA-256 and bytes on both copies. It runs `sha256sum --strict -c` in the replica and prints `hoover_receipt` before calling `destroyPeon` once. The expected response is HTTP 200 with a matching `exportReceipt` and `replicaState: "verified"`. A 422 on `--final` prints the raw refusal and exits nonzero.
+
+Neither invocation retries. On timeout or any unexpected state, inspect the printed peon ID and reconcile custody before another invocation. Do not launch another box or try a different disposition to guess past a failure.
 
 ## Local checks
 
 ```sh
-pnpm exec oxlint --tsconfig scripts/canary/tsconfig.json scripts/canary test/canary-receipt.test.ts
+pnpm exec oxlint --tsconfig scripts/canary/tsconfig.json scripts/canary test/canary-*.test.ts
 pnpm exec effect-tsrs diagnostics --project scripts/canary/tsconfig.json --strict
-pnpm exec vitest run test/canary-receipt.test.ts
+pnpm exec vitest run test/canary-*.test.ts
 ```

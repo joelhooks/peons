@@ -11,25 +11,53 @@ export const Sha = Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/u));
 export const PeonId = Schema.String.check(Schema.isPattern(/^canary-e-[a-f0-9]{24}$/u));
 export const Workspace = Schema.Struct({ repo: Schema.Literal("joelhooks/peons"), sha: Sha });
 const Settings = Schema.fromJsonString(Schema.Struct({ mischiefHost: Schema.optionalKey(Schema.String) }));
+const Inspection = Schema.Struct({
+  exportReceipt: Schema.optionalKey(Schema.Struct({ ...ExportReceipt.fields, replicaState: Schema.optionalKey(Schema.Literals(["pending", "verified"])) })),
+  pending: Schema.optionalKey(Schema.NullOr(Schema.Struct({ kind: Schema.String, requestId: Schema.String }))),
+  peonId: PeonId,
+  state: Schema.Literals(["spawned", "attaching", "running", "idle", "suspended", "hibernated", "destroyed"]),
+});
 const Report = Schema.Struct({
+  ...Inspection.fields,
   fault: Schema.NullOr(Schema.String),
   lastTurn: Schema.NullOr(Schema.Struct({
     exit: Schema.Int, model: Schema.String, output: Schema.String, toolCalls: Schema.Array(Schema.String),
   })),
-  pending: Schema.optionalKey(Schema.NullOr(Schema.Struct({ kind: Schema.String, requestId: Schema.String }))),
-  peonId: PeonId,
   resolvedTemplate: Schema.Struct({ model: Schema.Literal("opus"), tools: Schema.Literal("all"), workspace: Workspace }),
-  state: Schema.String,
 });
 const Destroyed = Schema.Struct({
   exportReceipt: Schema.Struct({ ...ExportReceipt.fields, replicaState: Schema.Literal("verified") }),
   peonId: PeonId,
   state: Schema.Literal("destroyed"),
 });
-const BoxError = Schema.Struct({ error: Schema.Struct({ code: Schema.String, message: Schema.String }) });
-const BoxExport = Schema.Struct({ exportReceipt: ExportReceipt, state: Schema.Literals(["hibernated", "suspended"]) });
+const ReplicaPending = Schema.TaggedStruct("PeonRefused", { code: Schema.Literal("ReplicaPending"), reason: Schema.String });
 
-type Method = "spawnPeon" | "promptPeon" | "hibernatePeon" | "inspectPeon" | "destroyPeon";
+type RunMethod = "spawnPeon" | "promptPeon";
+type Method = RunMethod | "inspectPeon" | "destroyPeon";
+export type Disposition = { discardWorkspace: true } | { landedHead: string };
+export interface RunBox {
+  inspect: (peonId: string) => Promise<typeof Inspection.Type>;
+  report: (method: RunMethod, input: unknown) => Promise<typeof Report.Type>;
+}
+export type DestroyReply =
+  | { kind: "replica-pending"; status: 422; raw: string }
+  | { kind: "destroyed"; status: 200; raw: string; receipt: typeof Destroyed.Type.exportReceipt };
+
+export const destroyReply = (response: { status: number; raw: string }, peonId: string): DestroyReply => {
+  const { raw, status } = response;
+  const body: unknown = JSON.parse(raw);
+  if (status === 422 && Schema.is(ReplicaPending)(body)) {
+    return { kind: "replica-pending", raw, status };
+  }
+  if (status === 200) {
+    const destroyed = Schema.decodeUnknownSync(Destroyed)(body);
+    if (destroyed.peonId !== peonId) {
+      throw new Error("Destroy response names a different peon.");
+    }
+    return { kind: "destroyed", raw, receipt: destroyed.exportReceipt, status };
+  }
+  throw new Error(`destroyPeon HTTP ${status}: ${raw}`);
+};
 
 const request = async (url: URL, token: string, input: unknown) => {
   const response = await fetch(url, {
@@ -39,8 +67,7 @@ const request = async (url: URL, token: string, input: unknown) => {
     redirect: "error",
     signal: AbortSignal.timeout(600_000),
   });
-  const body: unknown = await response.json();
-  return { body, ok: response.ok, status: response.status };
+  return { ok: response.ok, raw: await response.text(), status: response.status };
 };
 
 export const worker = async () => {
@@ -51,51 +78,27 @@ export const worker = async () => {
   if (!("endpoint" in env)) {
     throw new Error(env.message);
   }
-  const sign = leasedSigner(env.secretName);
+  const injected = process.env.CANARY_CALLER_IDENTITY;
+  const sign = injected === undefined ? leasedSigner(env.secretName) : leasedSigner(env.secretName, () => Effect.succeed(injected));
   const call = async (method: Method, input: unknown) => {
     const signer = await Effect.runPromise(sign);
     const token = await serviceToken(signer, { aud: env.audience, lxm: `sh.mschf.mischief.${method}`, now: Math.floor(Date.now() / 1000) });
-    const response = await request(new URL(`/${method}`, env.endpoint), token, input);
+    return await request(new URL(`/${method}`, env.endpoint), token, input);
+  };
+  const checked = async (method: Exclude<Method, "destroyPeon">, input: unknown) => {
+    const response = await call(method, input);
     if (!response.ok) {
-      throw new Error(`${method} HTTP ${response.status}: ${JSON.stringify(response.body)}`);
+      throw new Error(`${method} HTTP ${response.status}: ${response.raw}`);
     }
-    return response.body;
+    const body: unknown = JSON.parse(response.raw);
+    return body;
+  };
+  const run: RunBox = {
+    inspect: async peonId => Schema.decodeUnknownSync(Inspection)(await checked("inspectPeon", { peonId })),
+    report: async (method, input) => Schema.decodeUnknownSync(Report)(await checked(method, input)),
   };
   return {
-    destroy: async (input: { peonId: string; landedHead: string; requestId: string }) => Schema.decodeUnknownSync(Destroyed)(await call("destroyPeon", input)),
-    report: async (method: Exclude<Method, "destroyPeon">, input: unknown) => Schema.decodeUnknownSync(Report)(await call(method, input)),
-  };
-};
-
-export const exporter = () => {
-  const endpoint = process.env.MISCHIEF_BOX_URL;
-  const key = process.env.MISCHIEF_BOX_KEY;
-  if (endpoint === undefined || endpoint === "" || key === undefined || key === "") {
-    throw new Error("Export needs the approved manager origin and bearer injected as MISCHIEF_BOX_URL and MISCHIEF_BOX_KEY. Stop; do not bypass the manager.");
-  }
-  const origin = new URL(endpoint);
-  if (!["http:", "https:"].includes(origin.protocol) || origin.href !== `${origin.origin}/`) {
-    throw new Error("MISCHIEF_BOX_URL must be an HTTP(S) origin without credentials, query or path.");
-  }
-  const send = async (peon: string) => await request(new URL(`/v1/boxes/${peon}/export`, origin), key, {});
-  return {
-    dry: async (peon: string) => {
-      if (process.env.CANARY_CUSTODY_OFF !== "1") {
-        throw new Error("Dry export needs operator confirmation that custody is disabled; export can write when it is enabled.");
-      }
-      const response = await send(peon);
-      const result = Schema.decodeUnknownOption(BoxError)(response.body);
-      if (response.status !== 503 || result._tag !== "Some" || result.value.error.code !== "CustodyMissing") {
-        throw new Error(`Expected CustodyMissing, got HTTP ${response.status}: ${JSON.stringify(response.body)}`);
-      }
-      return { refusal: response.body, status: response.status };
-    },
-    live: async (peon: string) => {
-      const response = await send(peon);
-      if (!response.ok) {
-        throw new Error(`Export HTTP ${response.status}: ${JSON.stringify(response.body)}`);
-      }
-      return Schema.decodeUnknownSync(BoxExport)(response.body).exportReceipt;
-    },
+    destroy: async (input: Disposition & { peonId: string; requestId: string }) => destroyReply(await call("destroyPeon", input), input.peonId),
+    run,
   };
 };

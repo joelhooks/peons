@@ -49,7 +49,8 @@ const fixture = (input: { manifest?: Partial<typeof good>; checksums?: string; r
 
 describe("canary E archive receipt", () => {
   it("checks a renamed snapshot, a live session, and non-data excluded from counts", async () => {
-    await expect(fixture().verify()).resolves.toMatchObject({ bytes: byteCount, files: 2 });
+    const inventory = [...chunks].map(([file, data]) => ({ bytes: data.byteLength, file, sha256: sha256(data) }));
+    await expect(fixture().verify()).resolves.toMatchObject({ bytes: byteCount, files: 2, inventory, manifestSha256: sha256(listed) });
   });
 
   it.each([

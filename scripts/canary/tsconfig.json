@@ -1,4 +1,4 @@
 {
   "extends": "../../tsconfig.src.json",
-  "include": ["./*.ts", "../../test/canary-receipt.test.ts"]
+  "include": ["./*.ts", "../../test/canary-*.test.ts"]
 }

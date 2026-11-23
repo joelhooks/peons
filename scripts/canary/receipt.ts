@@ -1,8 +1,11 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, statfs } from "node:fs/promises";
 import path from "node:path";
 
 import { Schema } from "effect";
+
+import { commandEnv } from "./process.ts";
 
 export const Hash = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 export const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
@@ -91,6 +94,7 @@ export const verifyReceipt = async (input: {
   }
   const listed = checksumInventory(checksums, manifest);
   let bytes = 0;
+  const inventory: { bytes: number; file: string; sha256: string }[] = [];
   for (const [name, hash] of listed) {
     // oxlint-disable-next-line no-await-in-loop -- Holding every raw session in memory at once is unnecessary.
     const content = await read(name);
@@ -98,11 +102,12 @@ export const verifyReceipt = async (input: {
       throw new Error("A session file does not match MANIFEST.sha256.");
     }
     bytes += content.byteLength;
+    inventory.push({ bytes: content.byteLength, file: name, sha256: hash });
   }
   if (!Number.isSafeInteger(bytes) || manifest.bytes !== bytes) {
     throw new Error("Manifest byte count does not match checksum-listed files.");
   }
-  return { bytes, files: listed.size, receiptSha256: sha256(receiptBytes) };
+  return { bytes, files: listed.size, inventory, manifestJsonSha256: receipt.manifestJsonSha256, manifestSha256: digest, receiptSha256: sha256(receiptBytes) };
 };
 
 export const verifyDiskReceipt = async (peon: string, receipt: typeof ExportReceipt.Type, location: string) => {
@@ -123,4 +128,82 @@ export const verifyDiskReceipt = async (peon: string, receipt: typeof ExportRece
     },
   });
   return { ...verified, root };
+};
+
+export interface ArchiveProof {
+  primary: Awaited<ReturnType<typeof verifyDiskReceipt>>;
+  receipt: typeof ExportReceipt.Type;
+  replica: Awaited<ReturnType<typeof verifyDiskReceipt>>;
+  replicaSha256sum: "pass";
+}
+
+const smb = new Set([0xff_53_4d_42, 0xfe_53_4d_42]);
+const mountedRoot = async (location: string) => {
+  const root = await realpath(location);
+  // Match the manager's mount fence: a missing mount must not look like an empty replica.
+  const { type } = await statfs(root);
+  if (!smb.has(type < 0 ? type + 0x1_00_00_00_00 : type)) {
+    throw new Error("Custody root is not an SMB mount. Ask the operator to confirm the deployed archive mount.");
+  }
+  return root;
+};
+
+const checkedDirectory = async (dir: string) => {
+  const stat = await lstat(dir);
+  if (!stat.isDirectory() || await realpath(dir) !== dir) {
+    throw new Error("Archive directories must not be symlinks.");
+  }
+};
+
+export const replicaInventory = async (location: string) => {
+  const root = await mountedRoot(location);
+  const mountOptions = execFileSync("findmnt", ["--noheadings", "--output", "VFS-OPTIONS", "--target", root], { encoding: "utf-8", env: commandEnv(), timeout: 10_000 }).trim();
+  if (!mountOptions.split(",").includes("ro")) {
+    throw new Error("The replica must be mounted read-only before custody.");
+  }
+  return {
+    entries: async (peonId: string) => {
+      const dir = path.join(root, peonId);
+      try {
+        await checkedDirectory(dir);
+        const entries = await readdir(dir);
+        return entries.toSorted();
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+          return [];
+        }
+        throw error;
+      }
+    },
+    root,
+  };
+};
+
+export const proveArchives = async (input: { peonId: string; archive: string; primaryRoot: string; replicaRoot: string }): Promise<ArchiveProof> => {
+  const { archive, peonId, primaryRoot, replicaRoot } = input;
+  const suffix = `-mischief-peon-box-${peonId}`;
+  if (!archive.endsWith(suffix) || !/^\d{8}T\d{6}(?:\.\d{3})?Z$/u.test(archive.slice(0, -suffix.length))) {
+    throw new Error("Replica entry is not a published archive for this peon.");
+  }
+  const primaryMount = await mountedRoot(primaryRoot);
+  if (primaryMount === replicaRoot || primaryMount.startsWith(`${replicaRoot}${path.sep}`) || replicaRoot.startsWith(`${primaryMount}${path.sep}`)) {
+    throw new Error("Primary and replica must be distinct archive roots.");
+  }
+  const primaryDir = path.join(primaryMount, peonId, archive);
+  const replicaDir = path.join(replicaRoot, peonId, archive);
+  await Promise.all([checkedDirectory(primaryDir), checkedDirectory(replicaDir)]);
+  const location = path.join(primaryDir, "RECEIPT.json");
+  const mirror = path.join(replicaDir, "RECEIPT.json");
+  const stat = await lstat(location);
+  if (!stat.isFile()) {
+    throw new Error("Primary RECEIPT.json is not a regular file.");
+  }
+  const header = Schema.decodeSync(Schema.fromJsonString(DiskReceipt))(await readFile(location, "utf-8"));
+  const receipt = { id: `${peonId}/${archive}`, location, mirror, sha256: header.sha256 };
+  const [primary, replica] = await Promise.all([verifyDiskReceipt(peonId, receipt, location), verifyDiskReceipt(peonId, receipt, mirror)]);
+  if (primary.receiptSha256 !== replica.receiptSha256) {
+    throw new Error("Primary and replica receipts differ.");
+  }
+  execFileSync("sha256sum", ["--strict", "-c", "MANIFEST.sha256"], { cwd: replicaDir, env: commandEnv(), timeout: 60_000 });
+  return { primary, receipt, replica, replicaSha256sum: "pass" };
 };
