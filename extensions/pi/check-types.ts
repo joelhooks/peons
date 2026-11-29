@@ -23,7 +23,14 @@ const fromLauncher = (): string | null => {
     const real = realpathSync(launcher);
     const linked = packageRoot(real);
     if (linked !== null) {return linked;}
-    const text = readFileSync(real, "utf-8").replaceAll(/\$\{HOME\}|\$HOME/gu, homedir());
+    // Expand $HOME and simple `NAME=value` assignments the launcher makes (a pinned candidate launcher
+    // sets its install root in a variable, then execs "$ROOT/.../pi-coding-agent/dist/cli.js").
+    let text = readFileSync(real, "utf-8").replaceAll(/\$\{HOME\}|\$HOME/gu, homedir());
+    for (const { groups } of text.matchAll(/^(?<name>[A-Za-z_][A-Za-z0-9_]*)=(?<value>[^\s"'$;]+)$/gmu)) {
+      const name = groups?.name;
+      const value = groups?.value;
+      if (name !== undefined && value !== undefined) {text = text.replaceAll(new RegExp(`\\$\\{${name}\\}|\\$${name}(?![A-Za-z0-9_])`, "gu"), value);}
+    }
     const named = /[^\s"'=]*@earendil-works\/pi-coding-agent/u.exec(text)?.[0];
     if (named !== undefined) {return packageRoot(named);}
   }
