@@ -58,7 +58,7 @@ export const RunReport = Schema.Struct({
 });
 export type RunReport = typeof RunReport.Type;
 
-export const ReplyLine = Schema.Struct({ body: Schema.String, replyTo: Schema.String, runId: Schema.optionalKey(MischiefRunId) });
+export const ReplyLine = Schema.Struct({ body: Schema.String, from: Schema.optionalKey(Schema.String), replyTo: Schema.String, runId: Schema.optionalKey(MischiefRunId) });
 export type ReplyLine = typeof ReplyLine.Type;
 
 // A submit the host refused: Mischief's PlanRefused errors, plus what the compile froze.
