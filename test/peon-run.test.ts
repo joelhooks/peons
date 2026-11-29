@@ -127,14 +127,16 @@ describe("peon_run idempotency on runId", () => {
 
 // A run in some state, then an answer to some message id: an ask's reply goes to deliver, an
 // escalation's choice to answer, and nothing goes anywhere unless the run awaits exactly that id.
-const AnswerCase = Arbitrary.all({ answer: pick("m", "other", "stray", "escalation"), choice: pick("pass", "maybe"), state: pick("awaiting-m", "awaiting-other", "escalated", "running", "done") });
+const AnswerCase = Arbitrary.all({ answer: pick("m", "other", "stray", "escalation"), choice: pick("pass", "maybe"), state: pick("awaiting-m", "awaiting-other", "awaiting-foreign", "escalated", "running", "done") });
 
 const answerTool = (host: RunHostPort) => toolsWith(host).peon_answer;
-const awaitedBy = { "awaiting-m": "m", "awaiting-other": "other", done: null, escalated: "escalation", running: null } as const;
+// awaiting-foreign: the run awaits m, but the ask went to another name, so this desk may not answer it.
+const awaitedBy = { "awaiting-foreign": null, "awaiting-m": "m", "awaiting-other": "other", done: null, escalated: "escalation", running: null } as const;
 const messageFor = (id: string, name: string) => (name === "escalation" ? "announce:peon_judge#1" : `${id}/peon#${name}`);
 
 const patchState = (fake: ReturnType<typeof fakeHost>, id: string, state: keyof typeof awaitedBy) => {
   if (state === "awaiting-m" || state === "awaiting-other") {fake.patch(id, { awaiting: [{ key: "peon", messageId: messageFor(id, awaitedBy[state]), to: DESK, writes: null }], status: "waiting-for-reply" });}
+  if (state === "awaiting-foreign") {fake.patch(id, { awaiting: [{ key: "peon", messageId: messageFor(id, "m"), to: "shadow/judge", writes: null }], status: "waiting-for-reply" });}
   if (state === "escalated") {fake.patch(id, { question: { answered: 0, key: "peon_judge", options: ["pass", "fail"], question: "Pass?" }, status: "waiting-for-joel" });}
   if (state === "done") {fake.patch(id, { status: "done" });}
 };
@@ -153,7 +155,7 @@ const deliversOnlyWhileAwaiting = async (answer: (host: RunHostPort) => (raw: un
     if (awaited !== c.answer || (c.answer === "escalation" && c.choice !== "pass")) {return sent === 0 && out.isError && out.text.startsWith("AnswerRefused:");}
     return c.answer === "escalation"
       ? fake.calls.answer.length === 1 && fake.calls.answer[0]?.reply === "pass" && fake.calls.deliver.length === 0 && !out.isError
-      : fake.calls.deliver.length === 1 && fake.calls.deliver[0]?.replyTo === message(c.answer) && fake.calls.answer.length === 0 && !out.isError;
+      : fake.calls.deliver.length === 1 && fake.calls.deliver[0]?.replyTo === message(c.answer) && fake.calls.deliver[0]?.from === DESK && fake.calls.answer.length === 0 && !out.isError;
   });
 
 const unchecked = (host: RunHostPort) => (raw: unknown) =>
@@ -174,7 +176,7 @@ describe("peon_answer", () => {
     const blocked = typeof status.data === "object" && status.data !== null && "result" in status.data ? status.data.result : null;
     expect(blocked).toMatchObject({ choices: [], messageId: `${id}/work#1`, question: "Which gate first?", type: "peon.blocked" });
     const answered = await run(tools.peon_answer({ answer: "yes", messageId: `${id}/work#1`, runId: "req-2" }));
-    expect(fake.calls.deliver).toEqual([{ body: "yes", replyTo: `${id}/work#1`, runId: id }]);
+    expect(fake.calls.deliver).toEqual([{ body: "yes", from: DESK, replyTo: `${id}/work#1`, runId: id }]);
     expect(answered.data).toMatchObject({ result: { status: "running" } });
     expect(await deliversOnlyWhileAwaiting(answerTool)).toBeUndefined();
   });
