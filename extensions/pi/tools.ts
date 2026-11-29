@@ -575,7 +575,17 @@ export const makeTools = (deps: ToolDeps) => {
           tag: "AnswerRefused",
           why: `the run is ${report.status} and ${open.length === 0 ? "awaits no answer" : "awaits other messages"}`,
         });}
-      const delivered = yield* host.deliver({ body: given.answer, replyTo: given.messageId, runId: id }).pipe(
+      const asked = (report.awaiting ?? []).find(({ messageId }) => messageId === given.messageId);
+      if (asked !== undefined && asked.to !== desk)
+        {return yield* prompt({
+          accepted: `an ask addressed to ${desk}`,
+          debug: `inspectRun({ runId: ${JSON.stringify(id)} })`,
+          did: `answered message ${JSON.stringify(given.messageId)} on run ${JSON.stringify(given.runId)}`,
+          fix: `ask ${asked.to} to reply to that message by Rat King mail; Mischief's Postbox delivers its signed reply`,
+          tag: "AnswerRefused",
+          why: `the ask went to ${asked.to}, so only ${asked.to} can answer it; Mischief refuses a reply sent on another name's behalf`,
+        });}
+      const delivered = yield* host.deliver({ body: given.answer, from: desk, replyTo: given.messageId, runId: id }).pipe(
         Effect.catchTag("ReplyRefused", (refused) =>
           Effect.fail(prompt({ accepted: awaiting.join(", "), debug: `inspectRun({ runId: ${JSON.stringify(id)} })`, did: `answered message ${JSON.stringify(given.messageId)}`, fix: `call peon_status({ runId: ${JSON.stringify(given.runId)} })`, tag: "AnswerRefused", why: `Mischief refused the reply: ${refused.reason}` })),
         ),

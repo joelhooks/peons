@@ -367,7 +367,7 @@ describe("workflow_run v2 adapter (fakeHost only)", () => {
     expect(status.isError).toBe(false);
     const answer = await run(tools.peon_answer({ answer: "approve", messageId: "approval", runId: id }));
     expect(answer.isError).toBe(false);
-    expect(fake.calls.deliver).toEqual([{ body: "approve", replyTo: "approval", runId: id }]);
+    expect(fake.calls.deliver).toEqual([{ body: "approve", from: DESK, replyTo: "approval", runId: id }]);
     const record = fake.runs.get(id);
     if (record === undefined) {throw new Error("missing report");}
     fake.patch(id, { docs: { ...record.report.docs, [FROZEN_DOC]: {} } });
