@@ -99,27 +99,28 @@ export const custodyPhase = async (input: Extract<Command, { action: "custody" }
   if (report.peonId !== peonId || !["idle", "suspended", "hibernated"].includes(report.state) || hasPending(report.pending)) {
     throw new Error("Peon must be idle or sleeping with no pending action. No destroy was sent.");
   }
-  const [archive] = entries;
-  if (!final && (entries.length > 0 || report.exportReceipt?.replicaState === "verified")) {
-    throw new Error("Replica evidence already exists; use --final only after Hoover's OK. No destroy was sent.");
+  if (!final) {
+    // An empty listing cannot authorize destroy: replication can finish after this read.
+    ports.print("custody_read_only", { peonId });
+    return { kind: "read-only" } as const;
   }
-  const proof = final ? await proveFinal(ports, { archive, entries, peonId, report }) : undefined;
+  const proof = await proveFinal(ports, { entries, peonId, report });
   const result = await ports.destroy(peonId, input.disposition);
   ports.print("destroyPeon", { peonId, status: result.status });
   ports.printReply(result.raw);
-  if (result.kind === "destroyed" && (proof === undefined || result.receipt.id !== proof.receipt.id || result.receipt.sha256 !== proof.receipt.sha256)) {
+  if (result.kind === "destroyed" && (result.receipt.id !== proof.receipt.id || result.receipt.sha256 !== proof.receipt.sha256)) {
     throw new Error("Destroy acknowledgement did not match preflight proof. Stop and inspect; do not retry.");
   }
   return result;
 };
 
 const proveFinal = async (ports: { prove: (peonId: string, archive: string) => Promise<ArchiveProof>; print: Log }, input: {
-  archive: string | undefined;
   entries: readonly string[];
   peonId: string;
   report: Awaited<ReturnType<RunBox["inspect"]>>;
 }) => {
-  const { archive, entries, peonId, report } = input;
+  const { entries, peonId, report } = input;
+  const [archive] = entries;
   if (entries.length !== 1 || archive === undefined) {
     throw new Error("Final destroy needs exactly one published replica export for this peon.");
   }

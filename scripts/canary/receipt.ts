@@ -189,7 +189,12 @@ export const proveArchives = async (input: { peonId: string; archive: string; pr
   if (primaryMount === replicaRoot || primaryMount.startsWith(`${replicaRoot}${path.sep}`) || replicaRoot.startsWith(`${primaryMount}${path.sep}`)) {
     throw new Error("Primary and replica must be distinct archive roots.");
   }
-  const primaryDir = path.join(primaryMount, peonId, archive);
+  return await proveArchiveCopies({ archive, peonId, primaryRoot: primaryMount, replicaRoot });
+};
+
+// The CLI calls this only after checking the deployed mount roots.
+export const proveArchiveCopies = async ({ archive, peonId, primaryRoot, replicaRoot }: { archive: string; peonId: string; primaryRoot: string; replicaRoot: string }): Promise<ArchiveProof> => {
+  const primaryDir = path.join(primaryRoot, peonId, archive);
   const replicaDir = path.join(replicaRoot, peonId, archive);
   await Promise.all([checkedDirectory(primaryDir), checkedDirectory(replicaDir)]);
   const location = path.join(primaryDir, "RECEIPT.json");

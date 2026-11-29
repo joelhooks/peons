@@ -141,29 +141,28 @@ const custody = async (input: Extract<Command, { action: "custody" }>) => {
   const box = await worker();
   const replica = await replicaInventory(absolute("CANARY_ARCHIVE_REPLICA"));
   const result = await custodyPhase(input, {
-    destroy: async (id, selected) => {
-      const requestId = `${id}-custody-${sha256(JSON.stringify(selected))}`;
-      // Reserve the first attempt before sending it. A timeout is not permission to try again.
-      if (!input.final) {
-        await save(path.join(dir, "custody-attempt.json"), { disposition: selected, requestId });
-      }
-      return await box.destroy({ ...selected, peonId: id, requestId });
-    },
+    destroy: async (id, selected) => await box.destroy({ ...selected, peonId: id, requestId: `${id}-custody-final-${sha256(JSON.stringify(selected))}` }),
     inspect: box.run.inspect,
     listReplica: replica.entries,
     print: step,
     printReply: raw => { process.stdout.write(raw.endsWith("\n") ? raw : `${raw}\n`); },
     prove: async (id, archive) => await proveArchives({ archive, peonId: id, primaryRoot: absolute("CANARY_ARCHIVE_PRIMARY"), replicaRoot: replica.root }),
   });
-  if (input.final && result.kind === "replica-pending") {
+  if (result.kind === "replica-pending") {
     process.exitCode = 1;
   }
 };
 
-try {
-  const command = parseCommand(process.argv.slice(2));
-  await (command.action === "run" ? run(command.pin) : custody(command));
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+const main = async () => {
+  try {
+    const command = parseCommand(process.argv.slice(2));
+    await (command.action === "run" ? run(command.pin) : custody(command));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+};
+
+if (import.meta.main) {
+  await main();
 }

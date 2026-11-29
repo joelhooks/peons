@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { custodyPhase, defaultPin, parseCommand, runPhase } from "../scripts/canary/phases.ts";
@@ -20,11 +22,11 @@ const runPorts = (pin: string) => {
   const report = vi.fn<RunBox["report"]>();
   const base = { ...info, fault: null, resolvedTemplate: { model: "opus", tools: "all", workspace: { repo: "joelhooks/peons", sha: pin } } } as const;
   report.mockResolvedValueOnce({ ...base, lastTurn: null });
-  report.mockResolvedValueOnce({ ...base, lastTurn: { exit: 0, model: "claude-bridge/claude-opus-5-5", output, toolCalls: ["bash"] } });
+  report.mockResolvedValue({ ...base, lastTurn: { exit: 0, model: "claude-bridge/claude-opus-5-5", output, toolCalls: ["bash"] } });
   return {
     box: { destroy: vi.fn(), inspect, report },
     checkPin: vi.fn(),
-    print: vi.fn(),
+    print: vi.fn<Parameters<typeof runPhase>[1]["print"]>(),
     record: vi.fn().mockResolvedValue({ bundleSha: "bundle-sha", packetId: "packet-id" }),
   };
 };
@@ -64,12 +66,49 @@ describe("canary run phase", () => {
     expect(ports.box.destroy).not.toHaveBeenCalled();
   });
 
-  it("reports observed custody without blocking phase 1", async () => {
-    const ports = runPorts(defaultPin);
+  it("runs the default pin in order and reports observed custody without destroy", async () => {
+    const command = parseCommand(["run"]);
+    if (command.action !== "run") {
+      throw new Error("Expected a run command");
+    }
+    const ports = runPorts(command.pin);
     ports.box.inspect.mockResolvedValue({ ...info, exportReceipt: { ...receipt, replicaState: "verified" } });
-    await runPhase({ brief: "task", peonId, pin: defaultPin }, ports);
+    await runPhase({ brief: "task", peonId, pin: command.pin }, ports);
+    const actions = [
+      ...ports.checkPin.mock.invocationCallOrder.map(order => ({ name: "pin", order })),
+      ...ports.box.report.mock.invocationCallOrder.map((order, index) => ({ name: ports.box.report.mock.calls[index]?.[0], order })),
+      ...ports.box.inspect.mock.invocationCallOrder.map(order => ({ name: "inspectPeon", order })),
+      ...ports.record.mock.invocationCallOrder.map(order => ({ name: "record", order })),
+      ...ports.print.mock.invocationCallOrder.map((order, index) => ({ name: ports.print.mock.calls[index]?.[0], order })),
+    ];
+    expect(actions.toSorted((a, b) => a.order - b.order).map(action => action.name)).toEqual(["pin", "spawnPeon", "spawn", "promptPeon", "inspectPeon", "inspect", "record", "run_complete"]);
+    expect(ports.checkPin).toHaveBeenCalledExactlyOnceWith(defaultPin);
     expect(ports.print).toHaveBeenCalledWith("inspect", { custody: "verified", ...info });
     expect(ports.box.destroy).not.toHaveBeenCalled();
+  });
+
+  it.each(["prompt", "inspect", "record"] as const)("stops at a %s failure without a completion receipt or destroy", async failure => {
+    const ports = runPorts(defaultPin);
+    const error = new Error(`${failure} failed`);
+    if (failure === "prompt") {
+      // The first call still receives the queued spawn response.
+      ports.box.report.mockRejectedValue(error);
+    } else if (failure === "inspect") {
+      ports.box.inspect.mockRejectedValueOnce(error);
+    } else {
+      ports.record.mockRejectedValueOnce(error);
+    }
+    await expect(runPhase({ brief: "task", peonId, pin: defaultPin }, ports)).rejects.toThrow(error);
+    expect(ports.box.report.mock.calls.map(([method]) => method)).toEqual(["spawnPeon", "promptPeon"]);
+    expect(ports.box.inspect).toHaveBeenCalledTimes(failure === "prompt" ? 0 : 1);
+    expect(ports.record).toHaveBeenCalledTimes(failure === "record" ? 1 : 0);
+    expect(ports.print.mock.calls.map(([event]) => event)).toEqual(failure === "record" ? ["spawn", "inspect"] : ["spawn"]);
+    expect(ports.box.destroy).not.toHaveBeenCalled();
+  });
+
+  it("imports the CLI without running it", () => {
+    const stdout = execFileSync(process.execPath, ["--input-type=module", "--eval", "await import('./scripts/canary/run.ts'); console.log('import ok')"], { encoding: "utf-8", timeout: 10_000 });
+    expect(stdout).toBe("import ok\n");
   });
 
   it("stops before spawn on a failed mirror check and never retries a refused spawn", async () => {
@@ -92,21 +131,26 @@ describe("canary custody phase", () => {
     expect(() => parseCommand(["custody", peonId, "--discard-workspace", "--landed-head", customPin])).toThrow();
   });
 
-  it("prints the empty-replica guard and exact 422 response without retrying", async () => {
-    const ports = custodyPorts({ entries: [], raw: pending, status: 422 });
-    await expect(custodyPhase(nonFinal, ports)).resolves.toMatchObject({ kind: "replica-pending" });
-    expect(ports.print).toHaveBeenCalledWith("custody_guard", { custody: "not-reported", final: false, ...info, replicaEntries: [] });
-    expect(ports.print).toHaveBeenCalledBefore(ports.destroy);
-    expect(ports.destroy).toHaveBeenCalledExactlyOnceWith(peonId, nonFinal.disposition);
-    expect(ports.print).toHaveBeenCalledWith("destroyPeon", { peonId, status: 422 });
-    expect(ports.printReply).toHaveBeenCalledExactlyOnceWith(pending);
+  it.each([{ entries: [], verified: false }, { entries: [archive], verified: true }])("dry-run custody is read-only with replica entries $entries", async ({ entries, verified }) => {
+    const ports = custodyPorts({ entries, raw: destroyed, status: 200 });
+    if (verified) {
+      ports.inspect.mockResolvedValue({ ...info, exportReceipt: { ...receipt, replicaState: "verified" } });
+    }
+    await expect(custodyPhase(nonFinal, ports)).resolves.toEqual({ kind: "read-only" });
+    expect(ports.print).toHaveBeenCalledWith("custody_guard", { custody: verified ? "verified" : "not-reported", final: false, ...info, replicaEntries: entries });
+    expect(ports.print).toHaveBeenCalledWith("custody_read_only", { peonId });
+    expect(ports.destroy).not.toHaveBeenCalled();
+    expect(ports.printReply).not.toHaveBeenCalled();
     expect(ports.prove).not.toHaveBeenCalled();
   });
 
-  it("refuses a non-final call with any replica entry", async () => {
-    const ports = custodyPorts({ entries: [archive], raw: destroyed, status: 200 });
-    await expect(custodyPhase(nonFinal, ports)).rejects.toThrow("use --final");
-    expect(ports.destroy).not.toHaveBeenCalled();
+  it("prints a worker 422 verbatim after one proved final attempt without retrying", async () => {
+    const ports = custodyPorts({ entries: [archive], raw: pending, status: 422 });
+    await expect(custodyPhase({ ...nonFinal, final: true }, ports)).resolves.toMatchObject({ kind: "replica-pending" });
+    expect(ports.prove).toHaveBeenCalledBefore(ports.destroy);
+    expect(ports.destroy).toHaveBeenCalledExactlyOnceWith(peonId, nonFinal.disposition);
+    expect(ports.print).toHaveBeenCalledWith("destroyPeon", { peonId, status: 422 });
+    expect(ports.printReply).toHaveBeenCalledExactlyOnceWith(pending);
   });
 
   it("prints Hoover's proof before one final call and prints the exact 200 receipt", async () => {

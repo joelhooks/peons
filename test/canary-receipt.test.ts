@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
-import { sha256, verifyReceipt } from "../scripts/canary/receipt.ts";
+import { describe, expect, it, vi } from "vitest";
+
+import { custodyPhase } from "../scripts/canary/phases.ts";
+import { proveArchiveCopies, sha256, verifyReceipt } from "../scripts/canary/receipt.ts";
 
 const peon = "canary-e-test";
 const box = `mischief-peon-box-${peon}`;
@@ -70,6 +75,36 @@ describe("canary E archive receipt", () => {
     { match: /different box/u, receipt: { peon: "wrong-box" } },
   ])("rejects $match", async ({ match, ...input }) => {
     await expect(fixture(input).verify()).rejects.toThrow(match);
+  });
+
+  it.each(["primary", "replica"] as const)("does not destroy when %s file verification fails", async copy => {
+    const scratch = await mkdtemp(path.join(tmpdir(), "canary-receipt-"));
+    try {
+      const archive = `${stamp}-${box}`;
+      const primaryRoot = path.join(scratch, "primary");
+      const replicaRoot = path.join(scratch, "replica");
+      const { files } = fixture();
+      const roots = { primary: primaryRoot, replica: replicaRoot };
+      await Promise.all(Object.entries(roots).flatMap(([name, root]) => [...files].map(async ([file, data]) => {
+        const dest = path.join(root, peon, archive, file);
+        await mkdir(path.dirname(dest), { recursive: true });
+        await writeFile(dest, name === copy && file === managed ? Buffer.alloc(data.byteLength) : data);
+      })));
+      const destroy = vi.fn();
+      const print = vi.fn<Parameters<typeof custodyPhase>[1]["print"]>();
+      await expect(custodyPhase({ action: "custody", disposition: { discardWorkspace: true }, final: true, peonId: peon }, {
+        destroy,
+        inspect: vi.fn().mockResolvedValue({ peonId: peon, state: "idle" }),
+        listReplica: vi.fn().mockResolvedValue([archive]),
+        print,
+        printReply: vi.fn<Parameters<typeof custodyPhase>[1]["printReply"]>(),
+        prove: async (peonId, selected) => await proveArchiveCopies({ archive: selected, peonId, primaryRoot, replicaRoot }),
+      })).rejects.toThrow(/session file does not match/u);
+      expect(destroy).not.toHaveBeenCalled();
+      expect(print.mock.calls.map(([event]) => event)).toEqual(["custody_guard"]);
+    } finally {
+      await rm(scratch, { force: true, recursive: true });
+    }
   });
 
   it("rejects altered session bytes even when the byte count still matches", async () => {
