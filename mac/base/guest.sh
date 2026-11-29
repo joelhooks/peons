@@ -61,11 +61,21 @@ AuthorizedKeysFile none
 AuthorizedKeysCommand /Library/PeonBase/authorized-key
 AuthorizedKeysCommandUser admin
 SSHD
-    entry="Include $root/sshd.conf"
-    if ! grep -Fxq "$entry" /etc/ssh/sshd_config; then
-      { printf '%s\n' "$entry"; /bin/cat /etc/ssh/sshd_config; } | sudo -n tee /etc/ssh/sshd_config >/dev/null
-    fi
-    sudo -n /usr/sbin/sshd -t
+    sudo -n /bin/bash -euo pipefail -c '
+      config=$1
+      entry=$2
+      if grep -Fxq "$entry" "$config"; then
+        /usr/sbin/sshd -t -f "$config"
+        exit
+      fi
+      tmp=$(mktemp "${config}.peon.XXXXXXXX")
+      trap '\''rm -f "$tmp"'\'' EXIT
+      { printf "%s\n" "$entry"; /bin/cat "$config"; } > "$tmp"
+      /usr/sbin/sshd -t -f "$tmp"
+      chown root:wheel "$tmp"
+      chmod 644 "$tmp"
+      mv -f "$tmp" "$config"
+    ' peon-sshd /etc/ssh/sshd_config "Include $root/sshd.conf"
     if sudo -n defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser >/dev/null 2>&1; then
       sudo -n defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser
     fi

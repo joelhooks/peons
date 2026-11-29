@@ -19,6 +19,22 @@ BASE = 'peon-mac-base'
 STAGE = BASE + '-build'
 LOCK = '/tmp/peon-mac-base-rebuild.lock'
 GUEST = Path(__file__).with_name('guest.sh')
+PIN_FIELDS = ('clt_release', 'clt_receipt', 'mise_version', 'mise_sha',
+              'node_version', 'pnpm_version', 'pi_version')
+VM_DIR = 'dir="${TART_HOME:-$HOME/.tart}/vms/$1"; '
+DISK_ID = 'test -f "$dir/disk.img" && test ! -L "$dir/disk.img" && stat -f %i "$dir/disk.img"'
+PROVENANCE = 'peon-base-provenance.json'
+
+
+def build_pins():
+    guest = GUEST.read_text()
+    pins = {'image': IMAGE, 'tart': TART_VERSION}
+    for field in PIN_FIELDS:
+        matches = re.findall(rf'^{field}=([0-9a-f.]+)$', guest, re.MULTILINE)
+        if len(matches) != 1:
+            raise RuntimeError(f'Expected exactly one literal guest pin for {field}')
+        pins[field] = matches[0]
+    return pins
 
 
 class Host:
@@ -120,7 +136,40 @@ def put_public_key(host, work, key):
                  'write-key', work, stdin=public)
 
 
+def provenance(host, name, pins, *phases, write=False):
+    # Bind the receipt to this disk: a sidecar left behind by a replacement VM
+    # must not authorize the replacement. Tart moves the entire VM on rename.
+    inode = host.output('/bin/sh', '-ec', VM_DIR + DISK_ID, 'peon-disk-id', name)
+    if not re.fullmatch(r'[0-9]+', inode):
+        raise RuntimeError(f'{name}: invalid disk identity')
+
+    def record(phase):
+        return json.dumps({'schema': 1, 'disk_inode': inode, 'phase': phase, 'pins': pins}, sort_keys=True)
+
+    if write:
+        (phase,) = phases
+        with tempfile.TemporaryFile() as payload:
+            payload.write((record(phase) + '\n').encode())
+            payload.seek(0)
+            host.run('/bin/sh', '-ec', VM_DIR + '''
+                umask 077
+                tmp=$(mktemp "$dir/.peon-provenance.XXXXXXXX")
+                trap 'rm -f "$tmp"' EXIT
+                /bin/cat > "$tmp"
+                mv -f "$tmp" "$dir/$2"
+            ''', 'peon-write-provenance', name, PROVENANCE, stdin=payload)
+    else:
+        try:
+            actual = host.output('/bin/sh', '-ec', VM_DIR + 'test ! -L "$dir/$2"; /bin/cat "$dir/$2"',
+                                 'peon-read-provenance', name, PROVENANCE)
+        except sp.CalledProcessError as exc:
+            raise RuntimeError(f'{name}: missing or unreadable provenance; left unchanged') from exc
+        if actual not in {record(phase) for phase in phases}:
+            raise RuntimeError(f'{name}: provenance does not match disk, pins or build phase; left unchanged')
+
+
 def build(args):
+    pins = build_pins()
     host = Host(args.host, args.tart)
     if host.output('uname', '-s', '-m') != 'Darwin arm64':
         raise RuntimeError('Tart build host must be Apple silicon macOS')
@@ -130,10 +179,13 @@ def build(args):
     try:
         inventory = host.inventory()
         if BASE in inventory:
-            print(f'{BASE} already exists; left unchanged (not re-verified)')
+            provenance(host, BASE, pins, 'verified')
+            print(f'{BASE} already exists with matching verified provenance; left unchanged')
             return
         if (STAGE in inventory) != args.resume:
             raise RuntimeError('Use --resume to retry only your own staging VM; no VM is overwritten or deleted')
+        if args.resume:
+            provenance(host, STAGE, pins, 'cloned', 'verified')
         host.gate()
         if host.free_kib() < 60 * 1024**2:
             raise RuntimeError('Need 60 GiB free on the Tart volume; automatic pruning is disabled')
@@ -141,6 +193,8 @@ def build(args):
         before = host.free_kib()
         if not args.resume:
             host.command('clone', IMAGE, STAGE, timeout=7200)
+            provenance(host, STAGE, pins, 'cloned', write=True)
+            provenance(host, STAGE, pins, 'cloned')
         remote_work = host.output('mktemp', '-d', '/tmp/peon-base.XXXXXXXX')
         if not re.fullmatch(r'/tmp/peon-base\.[A-Za-z0-9]{8}', remote_work):
             raise RuntimeError('Unexpected staging directory')
@@ -185,7 +239,13 @@ def build(args):
                     guest_run(ssh, work, 'bash -s -- generalize', stage='generalize')
                 if host.inventory()[STAGE]['State'] != 'stopped':
                     raise RuntimeError('The staging VM is not stopped; not publishing it')
+            provenance(host, STAGE, pins, 'cloned', 'verified')
+            provenance(host, STAGE, pins, 'verified', write=True)
+            provenance(host, STAGE, pins, 'verified')
+            if BASE in host.inventory():
+                raise RuntimeError(f'{BASE} appeared during the build; not overwriting it')
             host.command('rename', STAGE, BASE)
+            provenance(host, BASE, pins, 'verified')
         finally:
             host.run('rm', '-f', *(f'{remote_work}/{name}' for name in ('key.new', 'authorized_keys', 'CLTools.pkg')))
             host.run('rmdir', remote_work)
