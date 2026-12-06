@@ -43,7 +43,7 @@ const repoBlock = (r: RepoEntry) => {
     r.isNewRepo ? `<span class="b new">new repo</span>` : "",
     r.breaksUs ? `<span class="b warn">may break us</span>` : "",
     r.takeScore >= 2 ? `<span class="b take">worth taking</span>` : "",
-    r.judged === "fallback" ? `<span class="b dim">unjudged</span>` : "",
+    r.judged === "fallback" ? `<span class="b dim">not judged</span>` : "",
   ].join("");
   const route = r.routedTo === null ? "" : ` <span class="route">→ ${esc(r.routedTo)}${r.mailed === "held" ? " (already told)" : r.mailed === "woke" ? " (woken)" : ""}</span>`;
   return `<article><h3><a href="${esc(r.url)}">${esc(r.repo)}</a> ${badges}</h3>

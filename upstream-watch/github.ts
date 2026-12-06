@@ -7,17 +7,33 @@
 // never used.
 //
 // Every call here is a GET. Nothing creates issues, comments, stars or forks.
+//
+// Errors are loud: any status the caller did not explicitly allow throws GithubError, so a 401, 403,
+// 429 or 5xx can never read as "nothing moved" and move a cursor over unseen work.
 import { execFile } from "node:child_process";
 import { createSign } from "node:crypto";
 
 const API = "https://api.github.com";
 const UA = "shitrat-upstream-watch";
 
-const lease = (name: string): Promise<string> =>
-  new Promise((resolve, reject) => {
+export class GithubError extends Error {
+  readonly status: number;
+  readonly path: string;
+  constructor(path: string, status: number) {
+    super(`GitHub GET ${path} returned HTTP ${status}`);
+    this.path = path;
+    this.status = status;
+  }
+}
+
+const lease = async (name: string): Promise<string> =>
+  await new Promise((resolve, reject) => {
     execFile("secrets", ["lease", name, "--ttl", "5m", "--client-id", "upstream-watch"], { maxBuffer: 64 * 1024, timeout: 20_000 }, (failed, stdout) => {
-      if (failed !== null || stdout.trim() === "") reject(new Error(`agent-secrets did not lease ${name}; check the secrets user unit (secrets status)`));
-      else resolve(stdout.trim());
+      if (failed !== null || stdout.trim() === "") {
+        reject(new Error(`agent-secrets did not lease ${name}; check the secrets user unit (secrets status)`));
+      } else {
+        resolve(stdout.trim());
+      }
     });
   });
 
@@ -33,12 +49,10 @@ const appJwt = (appId: string, pem: string) => {
 };
 
 export interface Github {
-  /** GET a REST path (or absolute api.github.com URL); returns parsed JSON (null unless 200) and the headers. */
-  get: <T>(path: string, accept?: string) => Promise<{ data: T | null; headers: Headers; status: number }>;
-  /** GET every page of a list endpoint, up to maxPages. */
-  list: <T>(path: string, maxPages?: number) => Promise<T[]>;
-  /** GET raw text (diffs, changelog files). Empty unless 200. */
-  text: (path: string, accept: string) => Promise<string>;
+  /** GET JSON. Throws GithubError unless the status is 200 or listed in `allow` (then data is null). */
+  get: <T>(path: string, allow?: readonly number[]) => Promise<{ data: T | null; status: number }>;
+  /** GET every page of a list endpoint, up to maxPages. Throws on any non-200 page; `allow` statuses on the first page mean an empty list. */
+  list: <T>(path: string, options?: { maxPages?: number; allow?: readonly number[] }) => Promise<{ items: T[]; complete: boolean }>;
   readonly calls: () => number;
   readonly remaining: () => number | null;
 }
@@ -50,51 +64,64 @@ export const connect = async (): Promise<Github> => {
     headers: { accept: "application/vnd.github+json", authorization: `Bearer ${appJwt(appId, pem)}`, "user-agent": UA },
     method: "POST",
   });
-  if (!minted.ok) throw new Error(`GitHub refused the installation token (HTTP ${minted.status}); check the ShitRat app key in agent-secrets`);
+  if (!minted.ok) {
+    throw new Error(`GitHub refused the installation token (HTTP ${minted.status}); check the ShitRat app key in agent-secrets`);
+  }
   const { token } = (await minted.json()) as { token: string };
   let calls = 0;
   let remaining: number | null = null;
 
-  const request = async (path: string, accept: string) => {
+  const request = async (path: string) => {
     const url = path.startsWith("https://") ? path : `${API}${path}`;
-    if (!url.startsWith(`${API}/`)) throw new Error(`refusing a non-GitHub URL: ${url}`);
-    for (let attempt = 0; ; attempt++) {
-      calls++;
-      const res = await fetch(url, { headers: { accept, authorization: `token ${token}`, "user-agent": UA, "x-github-api-version": "2022-11-28" }, method: "GET", signal: AbortSignal.timeout(60_000) });
+    if (!url.startsWith(`${API}/`)) {
+      throw new Error(`refusing a non-GitHub URL: ${url}`);
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      calls += 1;
+      const res = await fetch(url, { headers: { accept: "application/vnd.github+json", authorization: `token ${token}`, "user-agent": UA, "x-github-api-version": "2022-11-28" }, method: "GET", signal: AbortSignal.timeout(60_000) });
       const left = res.headers.get("x-ratelimit-remaining");
-      if (left !== null) remaining = Number(left);
-      // 202 = GitHub is still computing; 5xx = transient. Retry a few times, then hand back what we have.
-      if ((res.status === 202 || res.status >= 500) && attempt < 3) {
-        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      if (left !== null) {
+        remaining = Number(left);
+      }
+      // 202 = still computing; 429 and 5xx = transient. Retry a few times, then the caller sees the error.
+      if ((res.status === 202 || res.status === 429 || res.status >= 500) && attempt < 3) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 3000 * (attempt + 1));
+        });
         continue;
       }
       return res;
     }
   };
 
-  const get: Github["get"] = async <T,>(path: string, accept = "application/vnd.github+json") => {
-    const res = await request(path, accept);
-    // 409 = empty repository, 404 = gone; callers treat a null as "nothing there".
-    const data = res.status === 200 ? ((await res.json()) as T) : null;
-    return { data, headers: res.headers, status: res.status };
-  };
-
-  const list: Github["list"] = async <T,>(path: string, maxPages = 10) => {
-    const out: T[] = [];
-    let next: string | null = path.includes("per_page=") ? path : `${path}${path.includes("?") ? "&" : "?"}per_page=100`;
-    for (let page = 0; next !== null && page < maxPages; page++) {
-      const { data, headers, status }: { data: T[] | null; headers: Headers; status: number } = await get<T[]>(next);
-      if (status !== 200 || !Array.isArray(data)) break;
-      out.push(...data);
-      next = /<([^>]+)>;\s*rel="next"/u.exec(headers.get("link") ?? "")?.[1] ?? null;
+  const get: Github["get"] = async <T,>(path: string, allow: readonly number[] = []) => {
+    const res = await request(path);
+    if (res.status === 200) {
+      return { data: (await res.json()) as T, status: 200 };
     }
-    return out;
+    if (allow.includes(res.status)) {
+      return { data: null, status: res.status };
+    }
+    throw new GithubError(path, res.status);
   };
 
-  const text: Github["text"] = async (path, accept) => {
-    const res = await request(path, accept);
-    return res.status === 200 ? await res.text() : "";
+  const list: Github["list"] = async <T,>(path: string, options: { maxPages?: number; allow?: readonly number[] } = {}) => {
+    const items: T[] = [];
+    let next: string | null = path.includes("per_page=") ? path : `${path}${path.includes("?") ? "&" : "?"}per_page=100`;
+    let page = 0;
+    for (; next !== null && page < (options.maxPages ?? 10); page += 1) {
+      const res = await request(next);
+      if (res.status !== 200) {
+        if (page === 0 && (options.allow ?? []).includes(res.status)) {
+          return { complete: true, items };
+        }
+        throw new GithubError(next, res.status);
+      }
+      items.push(...((await res.json()) as T[]));
+      next = /<(?<url>[^>]+)>;\s*rel="next"/u.exec(res.headers.get("link") ?? "")?.groups?.url ?? null;
+    }
+    return { complete: next === null, items };
   };
 
-  return { calls: () => calls, get, list, remaining: () => remaining, text };
+  return { calls: () => calls, get, list, remaining: () => remaining };
 };

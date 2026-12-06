@@ -1,19 +1,31 @@
 [Unit]
 Description=Upstream watch: daily sweep of watched GitHub orgs (peons, read-only)
 Documentation=file://%h/.local/share/upstream-watch/peons/upstream-watch/README.md
-Wants=network-online.target
-After=network-online.target
+# User-manager ordering: GitHub, Mischief and Rat King keys all lease from agent-secrets.
+Wants=agent-secrets.service
+After=agent-secrets.service
+# Retry a failed run (say, a catch-up run right after boot) at most 3 times in 6 hours.
+StartLimitIntervalSec=6h
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
-# Runs as the peons desk: signs Mischief peon runs and desk mail with peons/desk's Rat King identity.
+# Signs Mischief peon runs and desk mail as peons/desk.
 Environment=PEONS_DESK=peons/desk
-# Rat King refuses self-mail; notes for peons/desk itself are signed with this name instead.
-Environment=UPSTREAM_WATCH_SELF_AS=peons/upwatch
+# Rat King refuses self-mail, so notes for peons/desk itself are signed with this name.
+# peons/upstream-watch needs provisioning by a Rat King operator; until then those notes fail loudly (exit 3).
+Environment=UPSTREAM_WATCH_SELF_AS=peons/upstream-watch
 Environment=PATH=%h/.local/share/mise/installs/node/24/bin:%h/.local/bin:/usr/local/bin:/usr/bin
 # install.sh points this link at the peons checkout that should run.
 WorkingDirectory=%h/.local/share/upstream-watch/peons
 # The whole sweep runs fenced in fleet-workers.slice, with scratch on disk (never /tmp).
+# sweep.ts takes its own flock on ~/.local/state/upstream-watch/sweep.lock.
 ExecStart=%h/Code/joelhooks/dark-wizard/scripts/sloat-worker-scope --name upstream-watch -- node upstream-watch/sweep.ts
-TimeoutStartSec=2h
+# The sweep stops starting peons at 2.5h and each peon times out at 30 min, so it ends by about 3h10m.
+TimeoutStartSec=4h
+Restart=on-failure
+RestartSec=20min
+# 75 = another sweep holds the lock: not a failure worth retrying.
+RestartPreventExitStatus=75
+SuccessExitStatus=75
 Nice=10
