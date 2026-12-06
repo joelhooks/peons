@@ -1,7 +1,7 @@
 // What desks took from upstream. Each worth-taking finding on a repo a desk owns becomes a TakeItem
 // with a short stable id (hex-1, hex-2, …). Desks report back with `upstream-watch took`, and the
 // page shows every item's status, who took it, when, and a link to load the result.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import nodePath from "node:path";
 
 export const STATUSES = ["open", "in-progress", "taken", "declined"] as const;
@@ -167,62 +167,4 @@ export const applyTook = (takes: Takes, input: TookInput) => {
   } else {
     item.note = event.note;
   }
-};
-
-// ---------- the inbox: records made while a sweep holds the lock ----------
-const parseTook = (raw: unknown): TookInput => {
-  const o = raw as Record<string, unknown>;
-  const str = (k: string) => (typeof o[k] === "string" ? (o[k]) : undefined);
-  const [repo, id, status, by, at] = ["repo", "id", "status", "by", "at"].map(str);
-  if (repo === undefined || id === undefined || status === undefined || by === undefined || at === undefined) {
-    throw new Error("missing repo, id, status, by or at");
-  }
-  const link = str("link");
-  const note = str("note");
-  return { at, by, id, repo, status, ...(link === undefined ? {} : { link }), ...(note === undefined ? {} : { note }) };
-};
-
-export const inboxDir = (state: string) => nodePath.join(state, "took-inbox");
-
-export const queueTook = (state: string, input: TookInput) => {
-  const dir = inboxDir(state);
-  mkdirSync(dir, { recursive: true });
-  const name = `${input.at.replaceAll(/[:.]/gu, "-")}-${process.pid}.json`;
-  writeFileSync(nodePath.join(dir, `${name}.tmp`), JSON.stringify(input));
-  renameSync(nodePath.join(dir, `${name}.tmp`), nodePath.join(dir, name));
-};
-
-/**
- * Apply queued records in order (caller holds the lock). Returns how many applied and refusals.
- * A file that won't parse is moved to took-inbox/bad/ and reported, so one bad file can't stop
- * every later sweep.
- */
-export const drainInbox = (state: string, takes: Takes): { applied: number; refused: string[] } => {
-  const dir = inboxDir(state);
-  if (!existsSync(dir)) {
-    return { applied: 0, refused: [] };
-  }
-  let applied = 0;
-  const refused: string[] = [];
-  for (const file of readdirSync(dir).filter((f) => f.endsWith(".json")).toSorted()) {
-    const path = nodePath.join(dir, file);
-    let input: TookInput;
-    try {
-      input = parseTook(JSON.parse(readFileSync(path, "utf-8")));
-    } catch (error) {
-      mkdirSync(nodePath.join(dir, "bad"), { recursive: true });
-      renameSync(path, nodePath.join(dir, "bad", file));
-      refused.push(`${file}: unreadable, moved to took-inbox/bad (${String(error).slice(0, 120)})`);
-      continue;
-    }
-    const bad = checkTook(takes, input);
-    if (bad === null) {
-      applyTook(takes, input);
-      applied += 1;
-    } else {
-      refused.push(`${file}: ${bad}`);
-    }
-    rmSync(path, { force: true });
-  }
-  return { applied, refused };
 };

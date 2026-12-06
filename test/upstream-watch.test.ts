@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import nodePath from "node:path";
@@ -16,14 +16,14 @@ import { EXITS, pickExit, restartPrevent } from "../upstream-watch/exits.ts";
 import type { Cursor, RepoInfo } from "../upstream-watch/evidence.ts";
 import { GithubError } from "../upstream-watch/github.ts";
 import type { Github } from "../upstream-watch/github.ts";
-import { acquireLock, lockPaths, releaseLock } from "../upstream-watch/lock.ts";
+import { acquireLock, legacySweepRunning, lockPaths, releaseLock } from "../upstream-watch/lock.ts";
 import { deliver, planSend, sendArgv } from "../upstream-watch/mail.ts";
 import type { Runner } from "../upstream-watch/mail.ts";
 import { renderPage } from "../upstream-watch/page.ts";
 import type { RepoEntry, SweepEntry } from "../upstream-watch/page.ts";
 import { addSection, emptyState, migrate, queueQuiet, readCursorOf, sectionIdFor, settle, trouble } from "../upstream-watch/settle.ts";
 import type { PendingItem, State } from "../upstream-watch/settle.ts";
-import { addItems, applyTook, checkTook, drainInbox, emptyTakes, inboxDir, loadTakes, saveTakes } from "../upstream-watch/takes.ts";
+import { addItems, applyTook, checkTook, emptyTakes, loadTakes, saveTakes } from "../upstream-watch/takes.ts";
 import type { TookInput } from "../upstream-watch/takes.ts";
 import { decide, parseVerdict } from "../upstream-watch/verdict.ts";
 
@@ -114,6 +114,7 @@ describe("upstream-watch cursor rules", () => {
     const { movement, next } = await readMovement(gh, repo({ pushed_at: "2026-12-07T01:00:00Z" }), cursor, LOOKBACK, NOW);
     expect(movement?.commits.map((c) => c.sha)).toEqual([B]);
     expect(movement?.patches.join("")).toContain("src/a.ts");
+    expect(movement?.files).toEqual([{ additions: 3, deletions: 1, name: "src/a.ts", shown: true, status: "modified" }]);
     expect(next.headSha).toBe(B);
     expect(seen.some((p) => p.includes("since="))).toBe(false);
   });
@@ -315,7 +316,7 @@ describe("upstream-watch waking is decided in code", () => {
     const real = parseVerdict('{"headline":"h","changed":"c","take":"t","takeScore":1,"affects":"a","breaksUs":true,"breakingFiles":["src/a.ts"]}');
     expect(decide({ canWake: true, changedFiles: ["src/a.ts"], isNewRepo: false, verdict: real })).toEqual({ breaks: true, switchboard: true, wake: true });
   });
-  it.each(["pnpm-lock.yaml", "Cargo.lock", "assets/logo.png", "icons/x.svg", "dist/index.js", "vendor/lib.c", "src/__snapshots__/a.snap"])("never counts %s as a breaking source file", (file) => {
+  it.each(["assets/LOGO.PNG", "demo.gif", "Fonts/Inter.WOFF2", "pnpm-lock.yaml", "Cargo.lock", "assets/logo.png", "icons/x.svg", "dist/index.js", "vendor/lib.c", "src/__snapshots__/a.snap"])("never counts %s as a breaking source file", (file) => {
     const verdict = parseVerdict(`{"headline":"h","changed":"c","take":"t","takeScore":0,"affects":"a","breaksUs":true,"breakingFiles":["${file}"]}`);
     expect(decide({ canWake: true, changedFiles: [file], isNewRepo: false, verdict })).toEqual({ breaks: false, switchboard: false, wake: false });
   });
@@ -351,6 +352,16 @@ describe("upstream-watch mail", () => {
     expect(after.repos["acme/tool"]).toBe(cursor);
     expect(after.pending).toHaveLength(1);
   });
+  it.each(["peons/desk", "Not A Desk", "--flag", "a/b/c"])("refuses %j as the self signer, as a config error", (selfAs) => {
+    expect(planSend({ body: "b", desk: "peons/desk", selfAs, summary: "s", to: "peons/desk", wake: false }).ok).toBe(false);
+  });
+
+  it.each(["Usage: ratking send", "InvalidNames: x", "Unauthorized", "Expired lease", "Self: can't mail yourself"])("calls %j a config refusal", async (line) => {
+    const run: Runner = async () => await Promise.resolve({ code: 1, out: line });
+    const sent = await deliver(run, planSend({ body: "b", desk: "peons/desk", selfAs: "", summary: "s", to: "phone-apps/phone-apps-desk", wake: false }));
+    expect(sent).toMatchObject({ kind: "config", ok: false });
+  });
+
   it("calls a refusal it doesn't recognise transient", async () => {
     const sent = await deliver(async () => await Promise.resolve({ code: 1, out: "MailboxUnavailable: 503" }), planSend({ body: "b", desk: "peons/desk", selfAs: "x/y", summary: "s", to: "a/b", wake: false }));
     expect(sent).toMatchObject({ kind: "transient", ok: false });
@@ -463,6 +474,11 @@ describe("upstream-watch lock", () => {
     releaseLock(held);
   });
 
+  it("treats a pid file that vanishes under it as no old sweep running", () => {
+    const state = mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-mixed-"));
+    expect(legacySweepRunning(lockPaths(state).legacy)).toBe(false);
+  });
+
   it("creates a missing state dir instead of crashing", () => {
     const state = nodePath.join(mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-fresh-")), "a", "b");
     const held = acquireLock(state);
@@ -483,6 +499,7 @@ describe("upstream-watch exit codes", () => {
     [["all-unreadable", "config"], 6],
     [["config", "some-unreadable", "mail-queued"], 78],
     [["unpublished", "some-unreadable"], 2],
+    [["all-unreadable", "unpublished"], 6],
     [["some-unreadable", "none-judged"], 5],
     [["mail-queued"], 4],
     [[], 0],
@@ -503,13 +520,24 @@ describe("upstream-watch exit codes", () => {
   it("a retry after an unverified page folds into that section instead of stacking another", () => {
     const state: State = { ...emptyState(), pending: [item({ entry: sampleEntry, published: false, sweepId: "s1" })] };
     const unjudged: RepoEntry = { ...sampleEntry, judged: "fallback", repo: "acme/other" };
-    addSection(state, { at: LAST, id: "s1", repos: [sampleEntry, unjudged], reposChecked: 98, unreadable: [{ count: 1, repo: "acme/gone", since: LAST, why: "503" }], window: "since Sat" });
+    addSection(state, { at: LAST, id: "s1", note: "tool: told by hand", repos: [sampleEntry, unjudged], reposChecked: 98, unreadable: [{ count: 1, repo: "acme/gone", since: LAST, why: "503" }], window: "since Sat" });
     expect(sectionIdFor(state, "s2")).toBe("s1");
-    addSection(state, { at: NOW, id: "s1", repos: [{ ...unjudged, judged: "peon" }], reposChecked: 98, unreadable: [], window: "since Sun" });
+    // The retry judges acme/other, reads acme/tool again after it moved, and reads acme/gone fine.
+    addSection(state, { at: NOW, id: "s1", note: "other: told by hand", repos: [{ ...unjudged, judged: "peon" }, { ...sampleEntry, headline: "moved again" }], reposChecked: 98, unreadable: [], window: "since Sun" });
     expect(state.unpublished).toHaveLength(1);
-    expect(state.unpublished[0]?.repos.map((r) => `${r.repo}:${r.judged}`)).toEqual(["acme/tool:peon", "acme/other:peon"]);
-    expect(state.unpublished[0]?.unreadable).toEqual([]);
-    expect(state.unpublished[0]?.window).toBe("since Sat");
+    const [merged] = state.unpublished;
+    expect(merged?.repos.map((r) => `${r.repo}:${r.judged}:${r.headline}`)).toEqual(["acme/tool:peon:moved again", "acme/other:peon:h"]);
+    expect(merged?.unreadable).toEqual([]);
+    expect(merged?.window).toBe("since Sat");
+    expect(merged?.note).toBe("tool: told by hand; other: told by hand");
+  });
+
+  it("a retry that clears an unreadable-only section drops it", () => {
+    const state: State = emptyState();
+    addSection(state, { at: LAST, id: "s1", repos: [], reposChecked: 98, unreadable: [{ count: 1, repo: "acme/gone", since: LAST, why: "503" }], window: "w" });
+    expect(state.unpublished).toHaveLength(1);
+    addSection(state, { at: NOW, id: sectionIdFor(state, "s2"), repos: [], reposChecked: 98, unreadable: [], window: "w" });
+    expect(state.unpublished).toEqual([]);
   });
 
   it("folds repeated quiet reads into one marker behind queued work", () => {
@@ -539,6 +567,17 @@ const runCli = async (state: string, argv: readonly string[], env: Record<string
   });
   const exited: unknown[] = await once(child, "exit");
   return { code: exited.at(0), out: out.join("") };
+};
+
+const pageServer = async (wiki: string) => {
+  const server = createServer((_req, res) => {
+    res.end(readFileSync(nodePath.join(wiki, "build", "upstream", "index.html")));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  const port = typeof address === "object" && address !== null ? address.port : 0;
+  return { server, url: `http://127.0.0.1:${port}/` };
 };
 
 describe("upstream-watch took", () => {
@@ -571,28 +610,6 @@ describe("upstream-watch took", () => {
     applyTook(takes, input);
     expect(takes.items[0]).toMatchObject({ at: NOW, by: "phone-apps/phone-apps-desk", link: "https://jex.example.dev/builds/42", status: "taken" });
     expect(takes.items[0]?.history).toHaveLength(1);
-  });
-
-  it("queues a record while a sweep holds the lock, and the sweep applies it", async () => {
-    const state = mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-took-"));
-    saveTakes(nodePath.join(state, "takes.json"), fresh());
-    const held = acquireLock(state);
-    expect(held.held).toBe(true);
-    const child = spawn(process.execPath, [CLI, "took", "anomalyco/hex", "hex-2", "--status", "in-progress", "--by", "phone-apps/phone-apps-desk"], { env: { ...process.env, UPSTREAM_WATCH_STATE: state, UPSTREAM_WATCH_TOOK_WAIT: "1" }, stdio: ["ignore", "pipe", "inherit"] });
-    const out: string[] = [];
-    child.stdout.on("data", (chunk: Buffer) => {
-      out.push(chunk.toString());
-    });
-    const exited: unknown[] = await once(child, "exit");
-    const code: unknown = exited.at(0);
-    releaseLock(held);
-    expect(code).toBe(0);
-    expect(out.join("")).toContain("queued hex-2");
-    const takes = loadTakes(nodePath.join(state, "takes.json"));
-    expect(takes.items[1]?.status).toBe("open");
-    expect(drainInbox(state, takes)).toEqual({ applied: 1, refused: [] });
-    expect(takes.items[1]?.status).toBe("in-progress");
-    expect(drainInbox(state, takes).applied).toBe(0);
   });
 
   it("renders each status, and lists open and in-progress items at the top", () => {
@@ -646,43 +663,56 @@ describe("upstream-watch took", () => {
     expect(checkTook(fresh(), { ...base, link })).toContain(why);
   });
 
-  it("moves an unreadable inbox file aside instead of failing every sweep", () => {
-    const state = mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-inbox-"));
-    mkdirSync(inboxDir(state), { recursive: true });
-    writeFileSync(nodePath.join(inboxDir(state), "1-bad.json"), "{not json");
-    writeFileSync(nodePath.join(inboxDir(state), "2-good.json"), JSON.stringify({ ...base, status: "in-progress" }));
-    const takes = fresh();
-    const drained = drainInbox(state, takes);
-    expect(drained.applied).toBe(1);
-    expect(drained.refused[0]).toContain("1-bad.json: unreadable");
-    expect(readdirSync(nodePath.join(inboxDir(state), "bad"))).toEqual(["1-bad.json"]);
-    expect(takes.items[0]?.status).toBe("in-progress");
-  });
-
-  it("the CLI applies queued records first, records its own, and republishes", async () => {
+  it("took waits for the lock, records, and republishes the page", async () => {
     const state = mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-cli-"));
     const wiki = mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-wiki-"));
     saveTakes(nodePath.join(state, "takes.json"), fresh());
-    mkdirSync(inboxDir(state), { recursive: true });
-    writeFileSync(nodePath.join(inboxDir(state), "1.json"), JSON.stringify({ ...base, id: "hex-2", note: "not for Jex", status: "declined" }));
-    const server = createServer((_req, res) => {
-      res.end(readFileSync(nodePath.join(wiki, "build", "upstream", "index.html")));
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    const address = server.address();
-    const port = typeof address === "object" && address !== null ? address.port : 0;
-    const result = await runCli(state, ["took", "anomalyco/hex", "hex-1", "--status", "taken", "--link", "https://jex.example.dev/builds/44", "--by", "phone-apps/phone-apps-desk"], { UPSTREAM_WATCH_VERIFY_URL: `http://127.0.0.1:${port}/`, WIKI_DIR: wiki });
+    const { server, url } = await pageServer(wiki);
+    // A sweep holds the lock for a moment; took waits for it rather than queueing.
+    const held = acquireLock(state);
+    const running = runCli(state, ["took", "anomalyco/hex", "hex-1", "--status", "taken", "--link", "https://jex.example.dev/builds/44", "--note=- shipped in 44", "--by", "phone-apps/phone-apps-desk"], { UPSTREAM_WATCH_VERIFY_URL: url, WIKI_DIR: wiki });
+    await sleep(1000);
+    expect(loadTakes(nodePath.join(state, "takes.json")).items[0]?.status).toBe("open");
+    releaseLock(held);
+    const result = await running;
     server.close();
-    expect(result.out).toContain("applied 1 queued record(s) first");
+    expect(result.out).toContain("waiting up to 240 min");
     expect(result.out).toContain("updated, HTTP 200");
     expect(result.code).toBe(0);
-    const { items } = loadTakes(nodePath.join(state, "takes.json"));
-    expect(items.map((i) => i.status)).toEqual(["taken", "declined"]);
-    expect(readdirSync(inboxDir(state))).toEqual([]);
+    expect(loadTakes(nodePath.join(state, "takes.json")).items[0]).toMatchObject({ link: "https://jex.example.dev/builds/44", note: "- shipped in 44", status: "taken" });
     const page = readFileSync(nodePath.join(wiki, "static", "upstream", "index.html"), "utf-8");
     expect(page).toContain('<a href="https://jex.example.dev/builds/44">load it</a>');
-    expect(page).toContain("not for Jex");
+    expect(existsSync(nodePath.join(state, "took-inbox"))).toBe(false);
+  });
+
+  it("took fails loudly and saves nothing when it can't get the lock", async () => {
+    const state = mkdtempSync(nodePath.join(process.env.TMPDIR ?? tmpdir(), "upwatch-cli-"));
+    saveTakes(nodePath.join(state, "takes.json"), fresh());
+    const held = acquireLock(state);
+    const result = await runCli(state, ["took", "anomalyco/hex", "hex-1", "--status", "taken", "--by", "phone-apps/phone-apps-desk"], { UPSTREAM_WATCH_TOOK_WAIT: "1" });
+    releaseLock(held);
+    expect(result.code).toBe(75);
+    expect(result.out).toContain("NOT RECORDED");
+    expect(loadTakes(nodePath.join(state, "takes.json")).items[0]?.status).toBe("open");
+  });
+
+  it("escapes every field it renders, and drops a non-https link that was edited into takes.json", () => {
+    const evil = '<script>alert(1)</script>"&>';
+    // A link someone edited into takes.json by hand, past the CLI's checks.
+    const scriptUrl = ["javascript", "alert(1)"].join(":");
+    const takes = emptyTakes();
+    addItems(takes, { at: LAST, desk: "phone-apps/phone-apps-desk", items: [{ title: evil, why: evil }], repo: "anomalyco/hex", sweepId: "s1" });
+    applyTook(takes, { ...base, note: evil, status: "taken" });
+    const [first] = takes.items;
+    if (first !== undefined) {
+      first.link = scriptUrl;
+    }
+    const entry: RepoEntry = { ...sampleEntry, affects: evil, changed: evil, headline: evil, repo: "anomalyco/hex", take: evil };
+    const sweep: SweepEntry = { at: LAST, id: "s1", note: evil, repos: [entry], reposChecked: 1, unreadable: [{ count: 3, repo: "acme/x", since: LAST, why: evil }], window: evil };
+    const html = renderPage({ checkedAt: NOW, checkedId: evil, reposChecked: 98, sources: [evil], sweeps: [sweep], takes: takes.items });
+    expect(html).not.toContain("<script>alert");
+    expect(html).not.toContain(scriptUrl);
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;&gt;");
   });
 
   it("the CLI refuses cleanly on a fresh state dir and on dash-led text", async () => {

@@ -11,7 +11,7 @@
 // So the flock lives on its own path, `sweep.flock`, and this module never creates `sweep.lock`. It
 // still respects a live 1cd4ea6 sweep: a `sweep.lock` naming a running `sweep.ts` process counts as
 // busy. An empty or garbled `sweep.lock` is the 0af842e leftover, and is removed.
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import nodePath from "node:path";
 
@@ -23,24 +23,34 @@ export const lockPaths = (stateDir: string) => ({ flock: nodePath.join(stateDir,
 
 export type Lock = { readonly held: true; readonly fd: number } | { readonly held: false; readonly by: "flock" | "legacy-sweep" };
 
-/** Is a 1cd4ea6 sweep running? Its pid file names a live process whose command line runs sweep.ts. */
+/**
+ * Is a 1cd4ea6 sweep running? Its pid file names a live process whose command line runs sweep.ts.
+ * The old sweep deletes its pid file when it finishes, so the file can vanish between any two reads
+ * here: a missing file at any point means it isn't running.
+ */
 export const legacySweepRunning = (legacyPath: string): boolean => {
-  if (!existsSync(legacyPath)) {
-    return false;
+  let text: string;
+  let size: number;
+  try {
+    text = readFileSync(legacyPath, "utf-8").trim();
+    ({ size } = statSync(legacyPath));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
   }
-  const text = readFileSync(legacyPath, "utf-8").trim();
   const pid = /^\d+$/u.test(text) ? Number(text) : 0;
   if (pid <= 0 || pid === process.pid) {
-    // Empty or garbled: the 0af842e leftover that silences 1cd4ea6. Only clear a file that's that
-    // leftover (zero bytes or non-numeric), never a pid file a live old sweep might be writing.
-    if (statSync(legacyPath).size === 0 || pid === 0) {
+    // Empty or garbled: the 0af842e leftover that silences 1cd4ea6. Clear only that leftover (zero
+    // bytes or not a pid), never a pid file a live old sweep might be writing.
+    if (size === 0 || pid === 0) {
       rmSync(legacyPath, { force: true });
     }
     return false;
   }
   try {
-    const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf-8");
-    return cmdline.includes("sweep.ts");
+    return readFileSync(`/proc/${pid}/cmdline`, "utf-8").includes("sweep.ts");
   } catch {
     return false;
   }
@@ -51,20 +61,25 @@ export const acquireLock = (stateDir: string, waitSeconds = 0): Lock => {
   mkdirSync(stateDir, { recursive: true });
   const { flock, legacy } = lockPaths(stateDir);
   const fd = openSync(flock, "a");
-  const wait = waitSeconds > 0 ? ["--wait", String(waitSeconds)] : ["--nonblock"];
-  const result = spawnSync("flock", [...wait, "--conflict-exit-code", String(LOCK_BUSY), "3"], { stdio: ["ignore", "ignore", "inherit", fd] });
-  if (result.status !== 0) {
-    closeSync(fd);
+  try {
+    const wait = waitSeconds > 0 ? ["--wait", String(waitSeconds)] : ["--nonblock"];
+    const result = spawnSync("flock", [...wait, "--conflict-exit-code", String(LOCK_BUSY), "3"], { stdio: ["ignore", "ignore", "inherit", fd] });
     if (result.status === LOCK_BUSY) {
+      closeSync(fd);
       return { by: "flock", held: false };
     }
-    throw new Error(`flock failed on ${flock}: ${result.error?.message ?? `exit ${String(result.status)}`}`);
-  }
-  if (legacySweepRunning(legacy)) {
+    if (result.status !== 0) {
+      throw new Error(`flock failed on ${flock}: ${result.error?.message ?? `exit ${String(result.status)}`}`);
+    }
+    if (legacySweepRunning(legacy)) {
+      closeSync(fd);
+      return { by: "legacy-sweep", held: false };
+    }
+    return { fd, held: true };
+  } catch (error) {
     closeSync(fd);
-    return { by: "legacy-sweep", held: false };
+    throw error;
   }
-  return { fd, held: true };
 };
 
 export const releaseLock = (lock: Lock) => {

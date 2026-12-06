@@ -42,7 +42,7 @@ upstream-watch add anomalyco/hex --title "…" --why "…"   # an item found out
 - Statuses: `open`, `in-progress`, `taken`, `declined`. Links must be https, with no username, password or credential-looking query parameters.
 - `--by` defaults to `RATKING_NAME`.
 - Each record re-renders the page at once.
-- `took` waits up to a minute for another writer. If a sweep is running, the record is queued and the sweep applies it before it finishes.
+- No queue. `took` waits for the lock up to 4 hours (longer than any sweep) and says when it is waiting. If it still can't get the lock it prints NOT RECORDED and exits 75: run it again, or mail peons/desk.
 - Text that starts with "-" goes in `--flag=value` form: `--note="- shipped"`.
 - Off Sloat, mail peons/desk the same fields and it records them.
 
@@ -89,6 +89,6 @@ The table lives in `exits.ts`; a test checks the unit's `RestartPreventExitStatu
 - **One writer at a time.** The sweep and the CLI flock `sweep.flock` on their own file descriptor (`lock.ts`), so the kernel drops the lock when the process dies.
   - Never `sweep.lock`: 1cd4ea6's sweep treats that file as a pid file, and an empty one silences it for good.
   - The new code respects a running 1cd4ea6 sweep, and clears an empty `sweep.lock`.
-- **Took inbox.** Whoever takes the lock applies records queued in `took-inbox/` first. The sweep applies them again just before it lets go, on every exit path. An unreadable record moves to `took-inbox/bad/`.
+- **Writes to takes.json** happen only under the lock, and every one re-renders the page: `took`, `add`, `backfill` (when it adds), and the sweep (which publishes the items it creates).
 
 Mischief calls and desk mail are signed `peons/desk` (`PEONS_DESK`). Notes to peons/desk itself are signed `peons/upstream-watch`, which rats-nest is provisioning; until it exists those notes stay queued and the sweep exits 78.

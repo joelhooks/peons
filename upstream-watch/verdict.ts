@@ -1,7 +1,8 @@
 // The judge's answer, and the decisions code makes from it. Upstream text can steer a model, so no
 // free-form model output decides who gets woken or told:
 // - a desk wakes only if owners.json marks the repo canWake AND the judge flags breaksUs AND it
-//   names changed source files that really are in this sweep's diff (not docs or notes);
+//   names changed source files whose patches it was shown in this sweep (not docs, lockfiles,
+//   images or other binaries);
 // - Switchboard hears only about such validated breaks, or a new repo appearing in a watched org,
 //   which is a fact read from GitHub, not from the judge.
 import { SKIP_PATCH } from "./evidence.ts";

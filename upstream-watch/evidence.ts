@@ -82,13 +82,14 @@ export interface Movement {
   readonly releases: readonly { id: number; tag: string; name: string; url: string; date: string; body: string; prerelease: boolean }[];
   readonly newTags: readonly string[];
   readonly compareUrl: string | null;
-  readonly files: readonly { name: string; status: string; additions: number; deletions: number }[];
+  /** `shown`: the judge saw this file's patch. Only shown files can be cited as a break. */
+  readonly files: readonly { name: string; status: string; additions: number; deletions: number; shown: boolean }[];
   readonly patches: readonly string[];
   readonly notes: readonly string[];
   readonly truncated: boolean;
 }
 
-export const SKIP_PATCH = /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|bun\.lockb?|yarn\.lock|Cargo\.lock|go\.sum|[^/]*\.snap|[^/]*\.min\.(?:js|css)|[^/]*\.svg|[^/]*\.png|[^/]*\.jpg|[^/]*\.lock)$|(?:^|\/)(?:dist|vendor|generated|__snapshots__)\//u;
+export const SKIP_PATCH = /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|bun\.lockb?|yarn\.lock|Cargo\.lock|go\.sum|[^/]*\.snap|[^/]*\.min\.(?:js|css)|[^/]*\.(?:svg|png|jpe?g|gif|webp|ico|icns|pdf|woff2?|ttf|otf|zip|gz|tgz|wasm|mp3|mp4|mov|wav|onnx|mlmodel|bin)|[^/]*\.lock)$|(?:^|\/)(?:dist|vendor|generated|__snapshots__)\//iu;
 const PATCH_BUDGET = 140_000;
 const ROOT_COMMIT_READS = 30;
 const MAX_TAG_PAGES = 20;
@@ -105,6 +106,7 @@ export const defuse = (text: string) => text.replaceAll(/`{3,}/gu, (run) => "ˋ"
 export const randomFence = () => randomBytes(6).toString("hex");
 
 const patchesOf = (files: readonly CompareFile[]) => {
+  const shown = new Set<string>();
   const out: string[] = [];
   let used = 0;
   let dropped = false;
@@ -117,8 +119,9 @@ const patchesOf = (files: readonly CompareFile[]) => {
     }
     used += chunk.length;
     out.push(chunk);
+    shown.add(f.filename);
   }
-  return { dropped, patches: out };
+  return { dropped, patches: out, shown };
 };
 
 const shape = (c: Commit) => {
@@ -268,12 +271,12 @@ export const readMovement = async (gh: Github, repo: RepoInfo, cursor: Cursor | 
   if (read.commits.length === 0 && releases.length === 0 && newTags.length === 0 && !isNewRepo && !read.forced) {
     return { movement: null, next };
   }
-  const { dropped, patches } = patchesOf(read.files);
+  const { dropped, patches, shown } = patchesOf(read.files);
   return {
     movement: {
       commits: read.commits.map(shape),
       compareUrl: read.compareUrl,
-      files: read.files.map((f) => ({ additions: f.additions, deletions: f.deletions, name: f.filename, status: f.status })),
+      files: read.files.map((f) => ({ additions: f.additions, deletions: f.deletions, name: f.filename, shown: shown.has(f.filename), status: f.status })),
       isNewRepo,
       newTags,
       notes: read.notes,

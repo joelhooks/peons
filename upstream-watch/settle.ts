@@ -78,7 +78,7 @@ export const trouble = (map: Record<string, Trouble>, repo: string, now: string,
   const old = map[repo];
   const lastAt = old?.last ?? old?.since;
   const counts = old === undefined || lastAt === undefined || Date.parse(now) - Date.parse(lastAt) >= TROUBLE_GAP_MS;
-  next[repo] = { count: (old?.count ?? 0) + (counts ? 1 : 0), last: counts ? now : (old?.last ?? now), since: old?.since ?? now, why };
+  next[repo] = { count: (old?.count ?? 0) + (counts ? 1 : 0), last: counts ? now : (old?.last ?? old?.since ?? now), since: old?.since ?? now, why };
   return next;
 };
 
@@ -111,21 +111,33 @@ export const queueQuiet = (state: State, repo: string, next: Cursor, sweepId: st
 
 /**
  * Add a sweep's section. While an earlier section is still unpublished (its run's page didn't
- * verify and this is the retry), fold into it instead of stacking a second section: the retry's
- * view replaces that section's unqueued entries (unjudged repos it tried again) and its unreadable
- * list. Queued entries stay as they were.
+ * verify and this is the retry, writing under the same id), fold into it instead of stacking a
+ * second section:
+ * - a repo the retry read again replaces its entry in place (one entry per repo; its queued items
+ *   keep their own entries for mail);
+ * - the unreadable list is this run's, since this run's reads are the latest word;
+ * - notes are combined;
+ * - a section left with no repos and nothing unreadable is dropped.
  */
 export const addSection = (state: State, section: SweepEntry) => {
   const open = state.unpublished.at(-1);
   if (open === undefined || open.id !== section.id) {
-    state.unpublished.push(section);
+    if (section.repos.length > 0 || (section.unreadable?.length ?? 0) > 0) {
+      state.unpublished.push(section);
+    }
     return;
   }
-  const queued = (repo: string) => state.pending.some((p) => p.sweepId === open.id && p.repo === repo && p.entry !== null);
-  const fresh = new Set(section.repos.map((r) => r.repo));
-  const kept = open.repos.filter((r) => queued(r.repo) || !fresh.has(r.repo));
-  const merged: SweepEntry = { ...open, ...section, at: open.at, repos: [...kept, ...section.repos], window: open.window };
-  state.unpublished[state.unpublished.length - 1] = merged;
+  const fresh = new Map(section.repos.map((r) => [r.repo, r]));
+  const repos = [...open.repos.map((r) => fresh.get(r.repo) ?? r), ...section.repos.filter((r) => !open.repos.some((o) => o.repo === r.repo))];
+  const notes = [...new Set([open.note, section.note].filter((n): n is string => n !== undefined && n !== ""))];
+  const unreadable = section.unreadable ?? [];
+  const { note: _dropped, ...rest } = open;
+  const merged: SweepEntry = { ...rest, ...(notes.length > 0 ? { note: notes.join("; ") } : {}), reposChecked: section.reposChecked, repos, unreadable };
+  if (repos.length === 0 && unreadable.length === 0) {
+    state.unpublished.pop();
+  } else {
+    state.unpublished[state.unpublished.length - 1] = merged;
+  }
 };
 
 /** The section id a sweep writes to: the open unpublished section's, if a retry, else its own. */

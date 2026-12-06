@@ -7,10 +7,11 @@
 //
 // Text starting with "-" goes in --flag=value form: --note="- shipped".
 //
-// Writes go under the sweep's lock (lock.ts). Whoever holds the lock first applies records queued in
-// took-inbox/. `took` waits up to a minute for another CLI; if a sweep holds the lock longer, the
-// record is queued and the sweep applies it before it lets go. A change re-renders the page at once.
-// Exit codes: 0 ok (or queued) · 2 saved but the page didn't verify · 64 refused · 75 lock busy (add/backfill).
+// Every write goes under the sweep's lock (lock.ts), saves takes.json, and re-renders the page. There
+// is no queue: `took` waits for the lock for up to 4 hours (longer than any sweep; the unit's own
+// limit is 4h), and if it still can't get it, it says so and exits 75. Retry, or mail peons/desk.
+// Exit codes: 0 ok · 2 saved but the page didn't verify (the next write or sweep re-renders it)
+// · 64 refused · 75 couldn't get the lock, nothing saved.
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import nodePath from "node:path";
@@ -21,13 +22,13 @@ import { RATKING_NAME } from "./mail.ts";
 import type { RepoEntry } from "./page.ts";
 import { normalizeDigest, publish, renderFrom } from "./publish.ts";
 import { migrate } from "./settle.ts";
-import { addItems, applyTook, checkTook, drainInbox, loadTakes, queueTook, saveTakes } from "./takes.ts";
+import { addItems, applyTook, checkTook, loadTakes, saveTakes } from "./takes.ts";
 import type { Takes, TookInput } from "./takes.ts";
 
 const HERE = import.meta.dirname;
 const STATE = process.env.UPSTREAM_WATCH_STATE ?? nodePath.join(homedir(), ".local", "state", "upstream-watch");
 const TAKES = nodePath.join(STATE, "takes.json");
-const TOOK_WAIT_SECONDS = Number(process.env.UPSTREAM_WATCH_TOOK_WAIT ?? "60");
+const TOOK_WAIT_SECONDS = Number(process.env.UPSTREAM_WATCH_TOOK_WAIT ?? String(4 * 3600));
 const readJson = (path: string): unknown => (existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : null);
 const say = (line: string) => {
   process.stdout.write(`${line}\n`);
@@ -72,26 +73,19 @@ const rerender = async (reason: string, takes: Takes): Promise<number> => {
   return result === "ok" ? 0 : 2;
 };
 
-/** Run `f` under the lock with the inbox applied first. -1 when the lock stayed busy. */
+/** Run `f` under the lock, waiting up to `waitSeconds`. -1 when the lock stayed busy. */
 const withLock = async (waitSeconds: number, f: (takes: Takes) => Promise<number>): Promise<number> => {
   mkdirSync(STATE, { recursive: true });
-  const lock = acquireLock(STATE, waitSeconds);
+  let lock = acquireLock(STATE);
+  if (!lock.held && waitSeconds > 0) {
+    say(`a sweep or another write holds the lock; waiting up to ${Math.round(waitSeconds / 60)} min for it to finish…`);
+    lock = acquireLock(STATE, waitSeconds);
+  }
   if (!lock.held) {
     return -1;
   }
   try {
-    const takes = loadTakes(TAKES);
-    const drained = drainInbox(STATE, takes);
-    if (drained.applied > 0) {
-      say(`applied ${drained.applied} queued record(s) first`);
-    }
-    for (const why of drained.refused) {
-      process.stderr.write(`upstream-watch: queued record refused: ${why}\n`);
-    }
-    if (drained.applied > 0 || drained.refused.length > 0) {
-      saveTakes(TAKES, takes);
-    }
-    return await f(takes);
+    return await f(loadTakes(TAKES));
   } finally {
     releaseLock(lock);
   }
@@ -118,12 +112,7 @@ const took = async () => {
     say(`recorded ${input.id} (${input.repo}) as ${input.status} by ${input.by}`);
     return await rerender("took", takes);
   });
-  if (code === -1) {
-    queueTook(STATE, input);
-    say(`a sweep is running; queued ${input.id} as ${input.status}. The sweep records it and updates the page before it finishes.`);
-    return 0;
-  }
-  return code;
+  return code === -1 ? fail(`NOT RECORDED: couldn't get the lock in ${Math.round(TOOK_WAIT_SECONDS / 60)} min. Run the same command again, or mail peons/desk with ${input.id}, its status and link.`, 75) : code;
 };
 
 const list = () => {
@@ -176,9 +165,12 @@ const backfill = async () => {
         added += 1;
       }
     }
-    saveTakes(TAKES, takes);
     say(`${added} item(s) added`);
-    return added > 0 ? await rerender("backfill", takes) : 0;
+    if (added === 0) {
+      return 0;
+    }
+    saveTakes(TAKES, takes);
+    return await rerender("backfill", takes);
   });
   return code === -1 ? fail("another writer holds the lock; try again when it finishes", 75) : code;
 };

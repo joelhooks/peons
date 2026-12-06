@@ -2,6 +2,7 @@
 // Summaries only: no raw diffs, no tokens, no machine topology. The page states intent ("note for
 // desk X"), never delivery; delivery lives in each sweep's receipt. Worth-taking items (takes.ts)
 // show their status, who took them, when, and a link to load the result.
+import { checkLink } from "./takes.ts";
 import type { TakeItem } from "./takes.ts";
 
 export interface RepoEntry {
@@ -54,7 +55,8 @@ const STATUS_LABEL = { declined: "declined", "in-progress": "in progress", open:
 
 const itemLine = (i: TakeItem) => {
   const who = i.by === undefined || i.at === undefined || i.status === "open" ? "" : ` by ${esc(i.by)}, ${esc(pacific(i.at))}`;
-  const load = i.link === undefined ? "" : ` · <a href="${esc(i.link)}">load it</a>`;
+  // takes.ts checks links when written; check again here, since takes.json is a file anyone can edit.
+  const load = i.link === undefined || checkLink(i.link) !== null ? "" : ` · <a href="${esc(i.link)}">load it</a>`;
   const note = i.note === undefined ? "" : ` <span class="dim">(${esc(i.note)})</span>`;
   return `<li data-take="${esc(i.id)}"><span class="b st-${esc(i.status)}">${STATUS_LABEL[i.status]}</span> <code>${esc(i.id)}</code> ${esc(i.title)}${who}${load}${note}</li>`;
 };
