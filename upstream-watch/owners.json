@@ -1,0 +1,25 @@
+{
+  "$comment": "Which desk hears about which upstream repo. Keys are owner/repo or owner/prefix* globs; the first match wins. Unmatched repos go on the digest page only. Names checked against the Rat King directory on 2026-12-06. No Postshiba or voice-agent desk exists yet, so nightmail, crypt and phonecall route to peons/desk until one does.",
+  "routes": [
+    { "match": "anomalyco/browse", "desk": "agent-browser/agent-browser-desk" },
+    { "match": "anomalyco/browser-control", "desk": "agent-browser/agent-browser-desk" },
+    { "match": "anomalyco/terminal-control", "desk": "agent-browser/agent-browser-desk" },
+    { "match": "anomalyco/deadbolt", "desk": "secret-cell/secret-desk" },
+    {
+      "match": "anomalyco/hex",
+      "desk": "phone-apps/phone-apps-desk",
+      "note": "Jex is built from the private joelhooks/hex-joel, which started from hex. Say what moved upstream so the desk can merge and ship."
+    },
+    { "match": "anomalyco/transcribe.cpp", "desk": "phone-apps/phone-apps-desk", "note": "hex's transcription engine; Jex inherits it." },
+    { "match": "anomalyco/rift", "desk": "fleet-compute/fleet-desk" },
+    { "match": "anomalyco/opencode*", "desk": "peons/desk" },
+    { "match": "anomalyco/opentui*", "desk": "peons/desk" },
+    { "match": "anomalyco/psychoscript", "desk": "peons/desk" },
+    { "match": "anomalyco/models.dev", "desk": "peons/desk" },
+    { "match": "anomalyco/phonecall", "desk": "peons/desk", "note": "Voice-agent owner unclear; peons/desk holds it until a desk claims it." },
+    { "match": "anomalyco/bellhop", "desk": "front-desk/front-desk-desk" },
+    { "match": "anomalyco/nightmail", "desk": "peons/desk", "note": "Postshiba owner unclear; peons/desk holds it until a desk claims it." },
+    { "match": "anomalyco/crypt", "desk": "peons/desk", "note": "Postshiba owner unclear; peons/desk holds it until a desk claims it." }
+  ],
+  "switchboard": "switchboard"
+}

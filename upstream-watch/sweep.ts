@@ -1,0 +1,384 @@
+// The daily upstream sweep. Run by the upstream-watch systemd user timer on Sloat; no Pi session needed.
+//
+//   node upstream-watch/sweep.ts [--lookback-days 7] [--held <owner/repo,...>] [--no-mail] [--no-publish] [--only <owner/repo,...>]
+//
+// 1. find what moved per repo since its cursor (GitHub, read-only, ShitRat app token);
+// 2. write each moved repo's evidence (commits, releases, patches) to the state dir;
+// 3. one Sol peon per moved repo answers: what changed, should we take it, does it affect us;
+// 4. mail each owning desk quietly (wake only when something breaks what it runs; switchboard only for Joel-worthy news);
+// 5. put the sweep on top of the digest page on the Brain paper and verify HTTP 200;
+// 6. advance the cursors.
+// Env: PEONS_DESK (who signs Mischief calls and mail, default peons/desk), UPSTREAM_WATCH_STATE, WIKI_DIR, UPSTREAM_WATCH_MODEL (sol|opus).
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import nodePath from "node:path";
+import { parseArgs } from "node:util";
+
+import { evidenceDoc, readMovement } from "./evidence.ts";
+import type { Cursor, Movement, RepoInfo } from "./evidence.ts";
+import { connect } from "./github.ts";
+import { renderPage } from "./page.ts";
+import type { RepoEntry, SweepEntry } from "./page.ts";
+import { connectPeons } from "./peons.ts";
+import type { Peons } from "./peons.ts";
+
+const HERE = nodePath.dirname(new URL(import.meta.url).pathname);
+const STATE = process.env.UPSTREAM_WATCH_STATE ?? nodePath.join(homedir(), ".local", "state", "upstream-watch");
+const WIKI = process.env.WIKI_DIR ?? nodePath.join(homedir(), "Code", "joelhooks", "joelclaw-wiki");
+const PAGE_PATH = "upstream";
+const PAGE_URL = `https://brain.joelclaw.com/${PAGE_PATH}/`;
+const DESK = (process.env.PEONS_DESK ??= "peons/desk");
+const MODEL = process.env.UPSTREAM_WATCH_MODEL === "opus" ? "opus" : "sol";
+const PEON_CONCURRENCY = 8;
+const PEON_TIMEOUT_MS = 50 * 60_000;
+
+const { values: args } = parseArgs({
+  options: {
+    held: { default: "", type: "string" },
+    "lookback-days": { default: "7", type: "string" },
+    "no-mail": { default: false, type: "boolean" },
+    "no-publish": { default: false, type: "boolean" },
+    only: { default: "", type: "string" },
+  },
+});
+const csv = (s: string) => new Set(s.split(",").map((x) => x.trim()).filter(Boolean));
+const HELD = csv(args.held);
+// A one-shot hold list: repos whose desks were already told by hand. Put on the page, not mailed, then consumed.
+const HELD_ONCE = nodePath.join(STATE, "held-once.json");
+if (existsSync(HELD_ONCE)) for (const repo of JSON.parse(readFileSync(HELD_ONCE, "utf8")) as string[]) HELD.add(repo);
+const ONLY = csv(args.only);
+
+const log = (...parts: unknown[]) => {
+  const line = `${new Date().toISOString()} ${parts.map((p) => (typeof p === "string" ? p : JSON.stringify(p))).join(" ")}`;
+  console.log(line);
+  appendFileSync(nodePath.join(STATE, "sweep.log"), `${line}\n`);
+};
+
+// ---------- state ----------
+interface Watchlist {
+  readonly orgs: readonly string[];
+  readonly repos: readonly string[];
+}
+interface Owners {
+  readonly routes: readonly { match: string; desk: string; note?: string }[];
+  readonly switchboard: string;
+}
+interface State {
+  version: 1;
+  repos: Record<string, Cursor>;
+  orgsSeen: string[];
+}
+const readJson = <T,>(path: string, fallback: T): T => (existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as T) : fallback);
+const writeAtomic = (path: string, text: string) => {
+  mkdirSync(nodePath.dirname(path), { recursive: true });
+  writeFileSync(`${path}.tmp`, text);
+  renameSync(`${path}.tmp`, path);
+};
+
+const routeOf = (owners: Owners, repo: string) =>
+  owners.routes.find((r) => (r.match.endsWith("*") ? repo.startsWith(r.match.slice(0, -1)) : repo === r.match)) ?? null;
+
+// ---------- peon judgment ----------
+interface Verdict {
+  headline: string;
+  changed: string;
+  take: string;
+  takeScore: number;
+  affects: string;
+  breaksUs: boolean;
+  interestsJoel: boolean;
+}
+
+const BRIEF = (repo: string, route: { desk: string; note?: string } | null) => `You are reading one upstream GitHub repository, ${repo}, for Joel's agent fleet. The doc "evidence" holds its commits, releases, tags, changed files and the largest patches since the last sweep. The doc "ecosystem" says what our fleet runs. ${route === null ? "No desk owns this repo; it only goes on the digest page." : `The ${route.desk} desk owns our side of it.${route.note ? ` ${route.note}` : ""}`}
+
+Read the real changes, not just the commit subjects. Then answer three plain questions:
+1. What changed? Concrete: name the feature, fix or refactor and where it lives. Group small commits; skip version bumps and chores unless that is all there is.
+2. Is there something we should take? An idea, a fix, a library, a pattern, or a merge into our fork. Name it and say why in one line. If nothing, say "Nothing."
+3. Does it affect something we run (per the ecosystem doc)? Name the thing and how. If not, say "No."
+
+Rules: claim only what the evidence shows. Plain English, short sentences, no hype. If the evidence is truncated, say so.
+
+Reply with ONLY one JSON object in a \`\`\`json fence, with exactly these keys:
+{"headline": "<one line, at most 15 words>", "changed": "<2 to 4 sentences>", "take": "<1 to 2 sentences, or Nothing.>", "takeScore": <0 nothing, 1 minor, 2 worth a look, 3 take it>, "affects": "<1 to 2 sentences, or No.>", "breaksUs": <true only if this change likely breaks or changes the behavior of something we run>, "interestsJoel": <true only for something Joel himself would want to hear about: a big launch, a new product, a security issue, or a breaking change to something we run>}`;
+
+const parseVerdict = (text: string): Verdict | null => {
+  const blocks = [...text.matchAll(/```json\s*([\s\S]*?)```/gu)].map((m) => m[1] ?? "");
+  for (const raw of [...blocks.toReversed(), text]) {
+    try {
+      const v = JSON.parse(raw.trim()) as Partial<Verdict>;
+      if (typeof v.headline === "string" && typeof v.changed === "string" && typeof v.take === "string" && typeof v.affects === "string")
+        return { affects: v.affects, breaksUs: v.breaksUs === true, changed: v.changed, headline: v.headline, interestsJoel: v.interestsJoel === true, take: v.take, takeScore: Math.max(0, Math.min(3, Number(v.takeScore) || 0)) };
+    } catch {
+      // try the next candidate
+    }
+  }
+  return null;
+};
+
+const fallbackVerdict = (m: Movement, why: string): Verdict => ({
+  affects: "Not judged.",
+  breaksUs: false,
+  changed: m.commits.length === 0 ? `No commits on ${m.repo.default_branch}; ${m.releases.length} release(s), ${m.newTags.length} new tag(s).` : `${m.commits.length} commit(s), including: ${m.commits.slice(0, 4).map((c) => c.subject).join("; ")}.`,
+  headline: m.releases[0]?.name ?? m.commits[0]?.subject ?? "Activity without commits",
+  interestsJoel: false,
+  take: `Not judged: ${why}.`,
+  takeScore: 0,
+});
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const judge = async (peons: Peons, runId: string, repo: string, route: { desk: string; note?: string } | null, evidence: string, ecosystem: string): Promise<{ verdict: Verdict | null; why: string }> => {
+  const started = await peons.run({ brief: BRIEF(repo, route), docs: { ecosystem, evidence }, model: MODEL, runId });
+  if (started.isError) return { verdict: null, why: `peon refused: ${started.text.split("\n")[0] ?? ""}` };
+  const deadline = Date.now() + PEON_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const status = await peons.status(runId);
+    const run = (status.data as { run?: { status?: string; state?: string } } | undefined)?.run;
+    if (run?.status === "done") {
+      if (run.state === "rejected") return { verdict: null, why: "the peon run was rejected" };
+      const read = await peons.read(runId);
+      const path = (read.data as { path?: string | null } | undefined)?.path;
+      const text = typeof path === "string" && existsSync(path) ? readFileSync(path, "utf8") : read.text;
+      const verdict = parseVerdict(text);
+      return verdict === null ? { verdict: null, why: "the peon's answer did not parse" } : { verdict, why: "" };
+    }
+    if (status.isError && !/running|waiting/u.test(status.text)) return { verdict: null, why: `status failed: ${status.text.split("\n")[0] ?? ""}` };
+    if (run?.status !== undefined && ["failed", "aborted", "refused", "cancelled"].includes(run.status)) return { verdict: null, why: `the peon run ${run.status}` };
+    await sleep(20_000);
+  }
+  return { verdict: null, why: "the peon did not finish in time" };
+};
+
+const pool = async <T, R>(items: readonly T[], n: number, f: (item: T) => Promise<R>): Promise<R[]> => {
+  const out: R[] = Array.from({ length: items.length });
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await f(items[i] as T);
+    }
+  }));
+  return out;
+};
+
+// ---------- mail ----------
+// Rat King refuses mail to your own name, so the signing desk's own notes go out under a second name.
+const SELF_AS = process.env.UPSTREAM_WATCH_SELF_AS ?? "";
+const ratkingSend = (to: string, summary: string, body: string, quiet: boolean): Promise<string> =>
+  new Promise((resolve) => {
+    const as = to === DESK ? SELF_AS : DESK;
+    if (as === "") {
+      resolve("NOT SENT: the note is for the signing desk itself and UPSTREAM_WATCH_SELF_AS is unset");
+      return;
+    }
+    const argv = ["send", "--as", as, "--to", to, "--summary", summary, "--body", body, ...(quiet ? ["--quiet"] : [])];
+    execFile("ratking", argv, { maxBuffer: 1024 * 1024, timeout: 120_000 }, (failed, stdout, stderr) => {
+      resolve(failed === null ? "sent" : `NOT SENT: ${(stderr || stdout).split("\n")[0] ?? failed.message}`);
+    });
+  });
+
+const mailBody = (entries: readonly RepoEntry[], sweepId: string) =>
+  [
+    "Upstream watch: what moved upstream in repos you own. Read-only notes; you decide what to take.",
+    "",
+    ...entries.flatMap((e) => [
+      `## ${e.repo}${e.breaksUs ? " (may break what you run)" : ""}`,
+      `What changed: ${e.changed}`,
+      `Worth taking: ${e.take}`,
+      `Affects us: ${e.affects}`,
+      `Links: ${[e.compareUrl, ...e.releaseUrls.map((r) => r.url)].filter(Boolean).join(" ") || e.url}`,
+      "",
+    ]),
+    `Full digest: ${PAGE_URL}#sweep-${sweepId}`,
+  ].join("\n");
+
+// ---------- publish ----------
+const publish = async (html: string, sweepId: string): Promise<{ status: number; ok: boolean }> => {
+  const exclude = nodePath.join(WIKI, ".git", "info", "exclude");
+  if (existsSync(nodePath.dirname(exclude))) {
+    const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    if (!current.split("\n").includes(`/static/${PAGE_PATH}/`)) appendFileSync(exclude, `${current === "" || current.endsWith("\n") ? "" : "\n"}# upstream-watch digest, rebuilt daily by peons/upstream-watch; never commit\n/static/${PAGE_PATH}/\n`);
+  }
+  for (const root of ["static", "build"]) {
+    const dir = nodePath.join(WIKI, root, PAGE_PATH);
+    mkdirSync(dir, { recursive: true });
+    writeAtomic(nodePath.join(dir, "index.html"), html);
+    writeAtomic(nodePath.join(dir, "version.json"), `${JSON.stringify({ builtAt: new Date().toISOString(), sweep: sweepId })}\n`);
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(`${PAGE_URL}?v=${encodeURIComponent(sweepId)}`, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+      const text = await res.text();
+      if (res.status === 200 && text.includes(`data-sweep="${sweepId}"`)) return { ok: true, status: 200 };
+      log("publish: verify attempt", attempt + 1, "got HTTP", res.status);
+    } catch (error) {
+      log("publish: verify attempt", attempt + 1, "failed", String(error));
+    }
+    await sleep(5000);
+  }
+  return { ok: false, status: 0 };
+};
+
+// ---------- main ----------
+const main = async () => {
+  mkdirSync(STATE, { recursive: true });
+  const lock = nodePath.join(STATE, "sweep.lock");
+  if (existsSync(lock)) {
+    const pid = Number(readFileSync(lock, "utf8"));
+    let alive = false;
+    try {
+      process.kill(pid, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    if (alive) {
+      log(`another sweep (pid ${pid}) is running; this one stands down`);
+      return;
+    }
+  }
+  writeFileSync(lock, String(process.pid));
+  try {
+    await sweep();
+  } finally {
+    rmSync(lock, { force: true });
+  }
+};
+
+const sweep = async () => {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const sweepId = nowIso.slice(0, 16).replaceAll(":", "").replace("T", "-");
+  const dir = nodePath.join(STATE, "sweeps", sweepId);
+  mkdirSync(nodePath.join(dir, "evidence"), { recursive: true });
+  const watch = readJson<Watchlist>(nodePath.join(HERE, "watchlist.json"), { orgs: [], repos: [] });
+  const owners = readJson<Owners>(nodePath.join(HERE, "owners.json"), { routes: [], switchboard: "switchboard" });
+  const ecosystem = readFileSync(nodePath.join(HERE, "ecosystem.md"), "utf8");
+  const statePath = nodePath.join(STATE, "state.json");
+  const state = readJson<State>(statePath, { orgsSeen: [], repos: {}, version: 1 });
+  const lookback = new Date(now.getTime() - Number(args["lookback-days"]) * 86_400_000).toISOString();
+  log(`sweep ${sweepId} start · desk ${DESK} · model ${MODEL} · lookback ${lookback}`);
+
+  const gh = await connect();
+  const repos = new Map<string, RepoInfo>();
+  for (const org of watch.orgs) for (const r of await gh.list<RepoInfo>(`/orgs/${org}/repos?type=public&sort=pushed`)) repos.set(r.full_name, r);
+  for (const full of watch.repos) {
+    const { data } = await gh.get<RepoInfo>(`/repos/${full}`);
+    if (data !== null) repos.set(data.full_name, data);
+  }
+  const targets = [...repos.values()].filter((r) => ONLY.size === 0 || ONLY.has(r.full_name));
+  log(`${targets.length} repos to check; GitHub budget left ${gh.remaining()}`);
+
+  // 1. what moved
+  const moved: { m: Movement; since: string }[] = [];
+  const nextCursors: Record<string, Cursor> = {};
+  for (const repo of targets) {
+    const cursor = state.repos[repo.full_name];
+    const since = cursor?.checkedAt ?? lookback;
+    if (cursor !== undefined && (repo.pushed_at ?? "") <= since) {
+      nextCursors[repo.full_name] = { ...cursor, checkedAt: nowIso };
+      continue;
+    }
+    try {
+      const { movement, next } = await readMovement(gh, repo, cursor, since, nowIso);
+      nextCursors[repo.full_name] = next;
+      if (movement !== null) moved.push({ m: movement, since });
+    } catch (error) {
+      log(`read ${repo.full_name} failed; cursor kept`, String(error));
+    }
+  }
+  log(`${moved.length} repos moved; GitHub calls ${gh.calls()}, budget left ${gh.remaining()}`);
+
+  // 2-3. evidence and judgment
+  const peons = moved.length > 0 ? await connectPeons(dir) : null;
+  const entries = await pool(moved, PEON_CONCURRENCY, async ({ m, since }): Promise<RepoEntry & { interestsJoel: boolean }> => {
+    const name = m.repo.full_name;
+    const slug = name.replace("/", "__");
+    const evidence = evidenceDoc(m, since);
+    writeFileSync(nodePath.join(dir, "evidence", `${slug}.md`), evidence);
+    const route = routeOf(owners, name);
+    const runId = `upwatch-${sweepId}-${slug.replaceAll(/[^a-z0-9-]/giu, "-").toLowerCase()}`.slice(0, 120);
+    const { verdict, why } = peons === null ? { verdict: null, why: "no peons" } : await judge(peons, runId, name, route, evidence, ecosystem);
+    if (verdict === null) log(`judge ${name}: ${why}`);
+    const v = verdict ?? fallbackVerdict(m, why);
+    writeFileSync(nodePath.join(dir, "evidence", `${slug}.verdict.json`), `${JSON.stringify({ judged: verdict === null ? "fallback" : "peon", runId, verdict: v, why }, null, 2)}\n`);
+    return {
+      affects: v.affects,
+      breaksUs: v.breaksUs,
+      changed: v.changed,
+      commits: m.commits.length,
+      compareUrl: m.compareUrl,
+      headline: v.headline,
+      interestsJoel: v.interestsJoel,
+      isNewRepo: m.isNewRepo,
+      judged: verdict === null ? "fallback" : "peon",
+      mailed: "none",
+      releaseUrls: m.releases.map((r) => ({ name: r.name, url: r.url })),
+      repo: name,
+      routedTo: route?.desk ?? null,
+      take: v.take,
+      takeScore: v.takeScore,
+      url: m.repo.html_url,
+    };
+  });
+
+  // 4. route
+  const byDesk = new Map<string, (typeof entries)[number][]>();
+  for (const e of entries) {
+    if (e.routedTo === null) continue;
+    if (HELD.has(e.repo)) {
+      (e as { mailed: RepoEntry["mailed"] }).mailed = "held";
+      continue;
+    }
+    byDesk.set(e.routedTo, [...(byDesk.get(e.routedTo) ?? []), e]);
+  }
+  const mailLog: { to: string; repos: string[]; quiet: boolean; result: string }[] = [];
+  for (const [desk, list] of byDesk) {
+    const breaks = list.filter((e) => e.breaksUs);
+    const quiet = breaks.length === 0;
+    const names = list.map((e) => e.repo.split("/")[1] ?? e.repo);
+    const summary = quiet ? `Upstream: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""} moved; notes on what to take` : `Upstream change in ${breaks.map((e) => e.repo).join(", ")} may break what you run`;
+    const result = args["no-mail"] ? "skipped (--no-mail)" : await ratkingSend(desk, summary, mailBody(list, sweepId), quiet);
+    for (const e of list) (e as { mailed: RepoEntry["mailed"] }).mailed = result === "sent" ? (quiet ? "quiet" : "woke") : "none";
+    mailLog.push({ quiet, repos: list.map((e) => e.repo), result, to: desk });
+    log(`mail ${desk} (${quiet ? "quiet" : "WAKE"}): ${result}`);
+  }
+  const forJoel = entries.filter((e) => e.interestsJoel);
+  if (forJoel.length > 0) {
+    const summary = `Upstream ${watch.orgs.join(", ")}: ${forJoel.length} change${forJoel.length === 1 ? "" : "s"} Joel may want to hear about`;
+    const body = [`Today's upstream sweep found ${forJoel.length} item(s) that may interest Joel. Your call whether to pass them on.`, "", ...forJoel.map((e) => `- ${e.repo}: ${e.headline} ${e.compareUrl ?? e.url}`), "", `Digest: ${PAGE_URL}#sweep-${sweepId}`].join("\n");
+    const result = args["no-mail"] ? "skipped (--no-mail)" : await ratkingSend(owners.switchboard, summary, body, true);
+    mailLog.push({ quiet: true, repos: forJoel.map((e) => e.repo), result, to: owners.switchboard });
+    log(`mail ${owners.switchboard}: ${result}`);
+  }
+
+  // 5. digest page
+  const digestPath = nodePath.join(STATE, "digest.json");
+  const digest = readJson<SweepEntry[]>(digestPath, []);
+  const entry: SweepEntry = {
+    at: nowIso,
+    id: sweepId,
+    ...(HELD.size > 0 ? { note: `${[...HELD].map((r) => r.split("/")[1]).join(", ")}: their desks were already told by hand this week, so not mailed again` } : {}),
+    repos: entries.map(({ interestsJoel: _drop, ...rest }) => rest),
+    reposChecked: targets.length,
+    window: moved.length === 0 ? `since ${lookback.slice(0, 10)}` : `${[...new Set(moved.map((x) => x.since.slice(0, 16).replace("T", " ")))].toSorted()[0]} UTC to now`,
+  };
+  const nextDigest = [entry, ...digest.filter((d) => d.id !== sweepId)].slice(0, 90);
+  writeAtomic(digestPath, `${JSON.stringify(nextDigest, null, 2)}\n`);
+  let published = { ok: false, status: 0 };
+  if (!args["no-publish"]) {
+    published = await publish(renderPage(nextDigest, watch.orgs), sweepId);
+    log(`publish ${PAGE_URL}: ${published.ok ? "HTTP 200, sweep present" : "NOT VERIFIED"}`);
+  }
+
+  // 6. cursors
+  writeAtomic(statePath, `${JSON.stringify({ ...state, orgsSeen: [...new Set([...state.orgsSeen, ...watch.orgs])], repos: { ...state.repos, ...nextCursors } }, null, 2)}\n`);
+  const receipt = { at: nowIso, desk: DESK, github: { calls: gh.calls(), remaining: gh.remaining() }, judged: entries.filter((e) => e.judged === "peon").length, mail: mailLog, model: MODEL, moved: entries.length, page: { status: published.status, url: PAGE_URL, verified: published.ok }, reposChecked: targets.length, sweepId, unjudged: entries.filter((e) => e.judged === "fallback").map((e) => e.repo) };
+  writeFileSync(nodePath.join(dir, "receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`);
+  if (existsSync(HELD_ONCE) && !args["no-mail"]) renameSync(HELD_ONCE, nodePath.join(dir, "held-once.consumed.json"));
+  log(`sweep ${sweepId} done`, receipt);
+  if (!args["no-publish"] && !published.ok) process.exitCode = 2;
+};
+
+await main();

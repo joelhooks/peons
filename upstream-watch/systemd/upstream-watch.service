@@ -1,0 +1,19 @@
+[Unit]
+Description=Upstream watch: daily sweep of watched GitHub orgs (peons, read-only)
+Documentation=file://%h/.local/share/upstream-watch/peons/upstream-watch/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Runs as the peons desk: signs Mischief peon runs and desk mail with peons/desk's Rat King identity.
+Environment=PEONS_DESK=peons/desk
+# Rat King refuses self-mail; notes for peons/desk itself are signed with this name instead.
+Environment=UPSTREAM_WATCH_SELF_AS=peons/upwatch
+Environment=PATH=%h/.local/share/mise/installs/node/24/bin:%h/.local/bin:/usr/local/bin:/usr/bin
+# install.sh points this link at the peons checkout that should run.
+WorkingDirectory=%h/.local/share/upstream-watch/peons
+# The whole sweep runs fenced in fleet-workers.slice, with scratch on disk (never /tmp).
+ExecStart=%h/Code/joelhooks/dark-wizard/scripts/sloat-worker-scope --name upstream-watch -- node upstream-watch/sweep.ts
+TimeoutStartSec=2h
+Nice=10
