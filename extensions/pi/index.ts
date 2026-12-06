@@ -20,6 +20,8 @@ import type { FleetConfig, LiveOptions } from "./live-host.ts";
 import type { RunHostPort } from "./host.ts";
 import { makeTools } from "./tools.ts";
 import type { Files, ToolOutput } from "./tools.ts";
+import { deskOf, liveHost as liveHostWatch } from "../../host-watch/cli.ts";
+import { makeHostWatchTool } from "./host-watch-tool.ts";
 import { makeWatchTools } from "./watch-tools.ts";
 import { makeUntilReader } from "./watch-until.ts";
 import type { UntilContext } from "./watch-until.ts";
@@ -82,13 +84,23 @@ const fleetConfig: Effect.Effect<FleetConfig, Prompt> = files.read(CONFIG_PATH).
 );
 
 const deskName = (env: NodeJS.ProcessEnv): Effect.Effect<string, Prompt> => {
-  const name = env.PEONS_DESK ?? (env.RATKING_NAME === "off" ? undefined : env.RATKING_NAME);
+  const name = deskOf(env);
   return name !== undefined && Schema.is(PeonRequest.fields.desk)(name)
     ? Effect.succeed(name)
     : Effect.fail(prompt({ accepted: "PEONS_DESK=<this desk's Rat King name, like agent-graph/desk>", debug: DEBUG, did: "called a peons tool that addresses a desk", fix: "export PEONS_DESK in the desk's environment, /reload, then call the tool again", tag: "DeskUnset", why: name === undefined ? "neither PEONS_DESK nor RATKING_NAME is set" : "PEONS_DESK is not a Rat King desk name" }));
 };
 
 const WATCH_TOOLS = ["watch_arm", "watch_list", "watch_status", "watch_cancel", "watch_complete"] as const;
+const HOST_WATCH = "host_watch";
+
+/** The session's own Rat King name, which host_watch signs mail as by default. */
+const sessionName = (env: NodeJS.ProcessEnv): Effect.Effect<string, Prompt> => {
+  // Same precedence as deskName: PEONS_DESK, then RATKING_NAME.
+  const name = deskOf(env);
+  return name !== undefined && /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9][a-z0-9-]*)?$/u.test(name)
+    ? Effect.succeed(name)
+    : Effect.fail(prompt({ accepted: "RATKING_NAME=<this desk's Rat King name>", debug: DEBUG, did: "called host_watch", fix: "run the desk with RATKING_NAME (or PEONS_DESK) set, /reload, then call host_watch again", tag: "DeskUnset", why: "this session has no Rat King name to sign watch mail as" }));
+};
 const Condition = Type.Union([
   Type.Object({
     expect: Type.Object({ equals: Type.Optional(Type.Unknown()), jsonPath: Type.Optional(Type.String()), regex: Type.Optional(Type.String()), status: Type.Optional(Type.Integer()) }),
@@ -105,15 +117,24 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
   const reader = makeUntilReader();
   pi.on("session_start", reader.clear);
   pi.on("tool_result", reader.observe);
+  // ctx.executeTool returns Pi's AgentToolCallOutcome; the tool's details are under result.
+  const untilPort = (ctx: ExtensionToolContext) => reader.port({
+    appendEntry: (type, data) => {pi.appendEntry(type, data);},
+    executeTool: async (tool, args) => {
+      const outcome: Awaited<ReturnType<UntilContext["executeTool"]>> = await ctx.executeTool(tool, args);
+      return outcome;
+    },
+    sessionManager: ctx.sessionManager,
+  });
+  const hostWatch = async (_id: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ExtensionToolContext) => {
+    const run = makeHostWatchTool({ cwd: ctx.cwd, host: liveHostWatch(), self: sessionName(process.env), until: untilPort(ctx) });
+    const exit = await Effect.runPromiseExit(run(params), signal === undefined ? undefined : { signal });
+    return Exit.isSuccess(exit)
+      ? { content: [{ text: exit.value.text, type: "text" as const }], details: exit.value.data, isError: exit.value.isError }
+      : { content: [{ text: "HostWatchInterrupted: host_watch stopped without a confirmed result. Call host_watch list before retrying.", type: "text" as const }], details: { tag: "HostWatchInterrupted" }, isError: true };
+  };
   const execute = (name: typeof WATCH_TOOLS[number]) => async (_id: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ExtensionToolContext) => {
-    const until = reader.port({
-      appendEntry: (type, data) => {pi.appendEntry(type, data);},
-      executeTool: async (tool, args) => {
-        const result: Awaited<ReturnType<UntilContext["executeTool"]>> = await ctx.executeTool(tool, args);
-        return result;
-      },
-      sessionManager: ctx.sessionManager,
-    });
+    const until = untilPort(ctx);
     const tools = makeWatchTools({ desk: desk(), host: liveOptions(name).pipe(Effect.map(liveWatchHost)), until });
     const exit = await Effect.runPromiseExit(tools[name](params), signal === undefined ? undefined : { signal });
     return Exit.isSuccess(exit)
@@ -122,7 +143,7 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
   };
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Arm a Mischief durable HTTP or peon watch with a stable requestId and secret-free Rat King message. Or pass fromUntil to move an active, unfired session watch; the local watch is cancelled only after Mischief acknowledges the arm.",
+    description: "Arm a Mischief durable HTTP or peon watch with a stable requestId and secret-free Rat King message. Or pass fromUntil to move an active, unfired session watch; the local watch is cancelled only after Mischief acknowledges the arm. Use watch_arm for HTTP status/JSON/body and peon-state conditions, run by Mischief. For shell commands, ssh checks, files, cursor scripts or a plain cadence, use host_watch (systemd user timers on this host).",
     execute: execute("watch_arm"),
     label: "Arm durable watch",
     name: "watch_arm",
@@ -162,7 +183,39 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
     description: "Mark a durable watch complete and stop further checks. Owner or Switchboard only.",
     execute: execute("watch_complete"), label: "Complete durable watch", name: "watch_complete", parameters: Mutate,
   });
-  return WATCH_TOOLS;
+  pi.registerTool({
+    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
+    description: "Durable host watches: a shell condition (optionally over ssh), a cursor script, or a plain cadence, run by a systemd user timer on this host and mailed over Rat King as the owner. Survives Pi restarts, logout and reboot. Use host_watch for shell, ssh, files and plain cadences; use watch_arm for HTTP and peon conditions run by Mischief. arm: { summary, message, intervalSeconds (a value that repeats evenly in an hour or a day) | onCalendar, condition?, host?, fire: success|failure|always, kind: once|repeat, to?, cc?, quiet?, timeoutSeconds? }; with no condition it mails every interval. fire=failure suits liveness checks. Repeats mail only when the outcome changes unless fire=always or dedupe=false. Evidence (exit code, last 12 lines) is credential-scanned; never put secrets in the message. arm { fromUntil } moves a live pi-until watch here and then cancels the session copy. owner defaults to this session's Rat King name. Only the owner, peons/desk or switchboard may arm, cancel or read status for an owner, and only peons/desk or switchboard may set cc; list shows other desks' watches as id, owner, label and next run only. These checks keep defaults safe; they are not a security boundary, since every desk runs as the same Unix user.",
+    execute: hostWatch,
+    label: "Host watch",
+    name: HOST_WATCH,
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("arm"), Type.Literal("list"), Type.Literal("status"), Type.Literal("cancel")]),
+      cc: Type.Optional(Type.Array(Type.String(), { description: "Quiet copies; never woken. Only peons/desk and switchboard may set cc.", maxItems: 8 })),
+      checkTimeoutSeconds: Type.Optional(Type.Integer({ description: "Per-check timeout. Default 60.", maximum: 3600, minimum: 1 })),
+      condition: Type.Optional(Type.String({ description: "Shell command; exit status decides. Omit for a plain cadence. $HOSTWATCH_STATE_DIR is a private dir for a cursor file." })),
+      cwd: Type.Optional(Type.String()),
+      dedupe: Type.Optional(Type.Boolean({ description: "Default true: a repeat mails only when the outcome changes." })),
+      fire: Type.Optional(Type.Union([Type.Literal("success"), Type.Literal("failure"), Type.Literal("always")], { description: "success (exit 0, default), failure (nonzero or timeout), always (heartbeat)." })),
+      first: Type.Optional(Type.Union([Type.Literal("now"), Type.Literal("afterInterval")])),
+      fromUntil: Type.Optional(Type.String({ description: "pi-until watch id to move here; then supply only timeoutSeconds or owner." })),
+      heavy: Type.Optional(Type.Boolean({ description: "Fence the condition with the host's worker scope ($HOSTWATCH_SCOPE)." })),
+      host: Type.Optional(Type.String({ description: "Run the condition over ssh -o BatchMode=yes on this host. Mail still sends locally." })),
+      id: Type.Optional(Type.String({ description: "For status/cancel; optional stable id for arm (idempotent)." })),
+      intervalSeconds: Type.Optional(Type.Integer({ description: "One of 60, 120, 180, 240, 300, 360, 600, 720, 900, 1200, 1800, 3600, 7200, 10800, 14400, 21600, 28800, 43200, 86400 (repeats evenly in an hour or a day); use onCalendar otherwise.", minimum: 60 })),
+      kind: Type.Optional(Type.Union([Type.Literal("once"), Type.Literal("repeat")], { description: "once disables after the first mail. Default repeat." })),
+      label: Type.Optional(Type.String()),
+      message: Type.Optional(Type.String({ maxLength: 20_000 })),
+      onCalendar: Type.Optional(Type.String({ description: "systemd OnCalendar spec, instead of intervalSeconds, for clock gates." })),
+      owner: Type.Optional(Type.String({ description: "Rat King name the mail signs as. Default: this session. Only peons/desk and switchboard may set another." })),
+      quiet: Type.Optional(Type.Boolean({ description: "Deliver without waking." })),
+      summary: Type.Optional(Type.String({ maxLength: 280 })),
+      timeoutSeconds: Type.Optional(Type.Integer({ description: "Expiry; the owner gets one 'watch expired' mail.", minimum: 1 })),
+      to: Type.Optional(Type.Array(Type.String(), { description: "Default: [owner].", maxItems: 4 })),
+    }),
+    reachesTools: () => ["until"],
+  });
+  return [...WATCH_TOOLS, HOST_WATCH];
 };
 
 export default function peons(pi: ExtensionAPI) {

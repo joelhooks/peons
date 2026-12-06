@@ -56,10 +56,12 @@ export const convertUntilCondition = (raw: string): Conversion => {
 
 const ContextRefs = Schema.Array(Schema.Unknown);
 const Snapshot = Schema.Struct({ contextRefs: ContextRefs, instruction: Schema.String, quickRef: Schema.String });
+// pi-until builds receipts in memory with present-but-undefined optional keys (expiresAt: undefined,
+// quickRef: undefined). Schema.optional accepts those; optionalKey refused them and failed the list.
 const Receipt = Schema.Struct({
   deliveries: Schema.Int,
   deliveryPending: Schema.Boolean,
-  expiresAt: Schema.optionalKey(Schema.String),
+  expiresAt: Schema.optional(Schema.String),
   id: Schema.String,
   intervalMs: Schema.Int,
   kind: Schema.Literals(["until", "recurring"]),
@@ -72,48 +74,71 @@ const Journal = Schema.Struct({
   v: Schema.Literal(3),
   watches: Schema.Array(Schema.Struct({
     definition: Schema.Struct({
-      first: Schema.optionalKey(Schema.Literals(["now", "afterInterval"])),
-      gate: Schema.optionalKey(Schema.Struct({ command: Schema.String })),
-      snapshot: Schema.optionalKey(Snapshot),
+      first: Schema.optional(Schema.Literals(["now", "afterInterval"])),
+      gate: Schema.optional(Schema.Struct({ checkTimeoutMs: Schema.optional(Schema.Finite), command: Schema.String, cwd: Schema.optional(Schema.String) })),
+      snapshot: Schema.optional(Snapshot),
     }),
     facts: Schema.Struct({ id: Schema.String }),
   })),
 });
 const StartInput = Schema.Struct({
   action: Schema.Literals(["start", "repeat"]),
-  condition: Schema.optionalKey(Schema.String),
-  contextRefs: Schema.optionalKey(ContextRefs),
-  immediate: Schema.optionalKey(Schema.Boolean),
-  instruction: Schema.optionalKey(Schema.String),
-  quickRef: Schema.optionalKey(Schema.String),
+  checkTimeoutSeconds: Schema.optional(Schema.Finite),
+  condition: Schema.optional(Schema.String),
+  contextRefs: Schema.optional(ContextRefs),
+  cwd: Schema.optional(Schema.String),
+  immediate: Schema.optional(Schema.Boolean),
+  instruction: Schema.optional(Schema.String),
+  quickRef: Schema.optional(Schema.String),
 });
-interface Definition {
+export interface UntilDefinition {
   readonly command?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly checkTimeoutMs?: number | undefined;
   readonly immediate: boolean;
   readonly contextRefs?: readonly unknown[] | undefined;
   readonly instruction?: string | undefined;
   readonly quickRef?: string | undefined;
 }
+type Definition = UntilDefinition;
 interface UntilResult { readonly details?: unknown; readonly isError?: boolean }
+/** Pi's ctx.executeTool() outcome (AgentToolCallOutcome): the tool's details sit under result, not on top. */
+export interface UntilOutcome { readonly isError: boolean; readonly result: { readonly details?: unknown } }
 export interface UntilContext {
   readonly appendEntry: (type: string, data: unknown) => void;
   readonly sessionManager: {
     readonly getSessionId: () => string;
     readonly getBranch: () => readonly { readonly type: string; readonly customType?: string; readonly data?: unknown }[];
   };
-  readonly executeTool: (name: "until", args: { readonly action: "list" } | { readonly action: "cancel"; readonly id: string }) => Promise<UntilResult>;
+  readonly executeTool: (name: "until", args: { readonly action: "list" } | { readonly action: "cancel"; readonly id: string }) => Promise<UntilOutcome>;
 }
+export type UntilReceipt = typeof Receipt.Type;
+/** A live pi-until watch and its definition, for a mover that needs more than watch_arm's typed conditions. */
+export interface MovableUntil { readonly receipt: UntilReceipt; readonly definition: UntilDefinition; readonly sessionId: string }
 export interface UntilPort {
   readonly read: (id: string, desk: string, timeoutSeconds?: number) => Effect.Effect<typeof ArmWatch.Type, Prompt>;
-  readonly cancelIfRunning: (id: string) => Effect.Effect<"cancelled" | "settled" | "unconfirmed">;
+  /**
+   * Cancel the session copy after a move. Mischief moves (watch_arm) carry no delivery cursor, so a
+   * watch that already delivered stays put. A host-watch move takes over a recurring watch's cadence
+   * (allowDelivered), so only a pending wake blocks it.
+   */
+  readonly cancelIfRunning: (id: string, options?: { readonly allowDelivered?: boolean }) => Effect.Effect<"cancelled" | "settled" | "unconfirmed">;
   readonly remember: (input: typeof ArmWatch.Type) => Effect.Effect<void, Prompt>;
+  /** The running watch and its definition, unconverted. */
+  /** tool names the caller in refusals: watch_arm (Mischief) or host_watch. */
+  readonly movable: (id: string, tool?: MoveTool) => Effect.Effect<MovableUntil, Prompt>;
 }
 
-export const untilRefusal = (reason: string) => prompt({
-  accepted: "an active, unfired pi-until watch with a supported predicate and no session-local context",
+export type MoveTool = "watch_arm" | "host_watch";
+export const untilRefusal = (reason: string, tool: MoveTool = "watch_arm") => prompt({
+  accepted: tool === "watch_arm"
+    ? "an active, unfired pi-until watch with a supported predicate and no session-local context"
+    : "an active pi-until watch in this session with no pending wake, and an interval of at least 60s and at most a day",
   debug: "read extensions/pi/watch-until.ts in joelhooks/peons",
-  did: "called watch_arm with fromUntil",
-  fix: "leave it in pi-until, or call watch_arm with an explicit typed condition and a secret-free message",
+  did: `called ${tool} with fromUntil`,
+  fix: tool === "watch_arm"
+    ? "leave it in pi-until, or call watch_arm with an explicit typed condition and a secret-free message"
+    : "leave it in pi-until, or call host_watch arm with the same condition, cwd and message",
   tag: "UntilNotMigrated",
   why: `${reason}; stays in pi-until`,
 });
@@ -128,20 +153,25 @@ const journalDefinition = (session: UntilContext["sessionManager"], id: string):
     const stored = parsed.success.watches.find((watch) => watch.facts.id === id);
     if (stored !== undefined) {
       const { gate, first, snapshot } = stored.definition;
-      return { command: gate?.command, immediate: first === "now", ...snapshot };
+      return { checkTimeoutMs: gate?.checkTimeoutMs, command: gate?.command, cwd: gate?.cwd, immediate: first === "now", ...snapshot };
     }
   }
   return undefined;
 };
 
-const LiveList = Schema.Struct({ watches: Schema.Array(Receipt) });
+const LiveList = Schema.Struct({ watches: Schema.Array(Schema.Unknown) });
 const Cancelled = Schema.Struct({ id: Schema.String, status: Schema.Literal("cancelled") });
 
-const listWatches = (ctx: UntilContext): Effect.Effect<typeof LiveList.Type, Prompt> => Effect.gen(function* listUntilGen() {
-  const result = yield* Effect.tryPromise({ catch: () => untilRefusal("the session's until list call failed"), try: async () => await ctx.executeTool("until", { action: "list" }) });
-  const decoded = Schema.decodeUnknownResult(LiveList)(result.details);
-  if (result.isError === true || Result.isFailure(decoded)) {return yield* untilRefusal("the session's until list did not return live receipts");}
-  return decoded.success;
+const listWatches = (ctx: UntilContext, tool: MoveTool = "watch_arm"): Effect.Effect<{ readonly watches: readonly UntilReceipt[] }, Prompt> => Effect.gen(function* listUntilGen() {
+  const outcome = yield* Effect.tryPromise({ catch: () => untilRefusal("the session's until list call failed", tool), try: async () => await ctx.executeTool("until", { action: "list" }) });
+  const decoded = Schema.decodeUnknownResult(LiveList)(outcome.result.details);
+  if (outcome.isError || Result.isFailure(decoded)) {return yield* untilRefusal("the session's until list did not return live receipts", tool);}
+  // Decode receipts one by one: a finished or newer-shaped receipt must not hide the running ones.
+  const watches = decoded.success.watches.flatMap((raw) => {
+    const receipt = Schema.decodeUnknownResult(Receipt)(raw);
+    return Result.isSuccess(receipt) ? [receipt.success] : [];
+  });
+  return { watches };
 });
 
 const ATTEMPT_ENTRY = "peons-watch-arm-attempt";
@@ -181,26 +211,31 @@ export const makeUntilReader = (now: () => number = Date.now) => {
     if (receipt.success.status !== "running") {definitions.delete(receipt.success.id); return;}
     const input = Schema.decodeUnknownResult(StartInput)(event.input);
     if (Result.isSuccess(input)) {
-      const { condition, contextRefs, immediate, instruction, quickRef } = input.success;
-      definitions.set(receipt.success.id, { command: condition, contextRefs, immediate: immediate === true, instruction, quickRef });
+      const { checkTimeoutSeconds, condition, contextRefs, cwd, immediate, instruction, quickRef } = input.success;
+      definitions.set(receipt.success.id, { checkTimeoutMs: checkTimeoutSeconds === undefined ? undefined : checkTimeoutSeconds * 1000, command: condition, contextRefs, cwd, immediate: immediate === true, instruction, quickRef });
     }
   };
+  const movable = (ctx: UntilContext, id: string, tool: MoveTool = "watch_arm") => Effect.gen(function* movableGen() {
+    const { watches } = yield* listWatches(ctx, tool);
+    const receipt = watches.find((watch) => watch.id === id && watch.status === "running");
+    if (receipt === undefined) {return yield* untilRefusal("that id is not running in this session (including handoff-pending watches)", tool);}
+    const definition = definitions.get(id) ?? journalDefinition(ctx.sessionManager, id);
+    if (definition === undefined) {return yield* untilRefusal("no live start or suspension record has the predicate; /reload to journal the active watch before retrying", tool);}
+    return { definition, receipt, sessionId: ctx.sessionManager.getSessionId() };
+  });
   const port = (ctx: UntilContext): UntilPort => ({
-    cancelIfRunning: (id) => Effect.gen(function* cancelUntilGen() {
+    cancelIfRunning: (id, options = {}) => Effect.gen(function* cancelUntilGen() {
       const { watches } = yield* listWatches(ctx);
       const active = watches.find((watch) => watch.id === id && watch.status === "running");
       if (active === undefined) {return "settled" as const;}
-      if (active.deliveryPending || active.deliveries > 0) {return "unconfirmed" as const;}
-      const result = yield* Effect.tryPromise({ catch: () => untilRefusal("the post-arm until cancel call failed"), try: async () => await ctx.executeTool("until", { action: "cancel", id }) });
-      const decoded = Schema.decodeUnknownResult(Cancelled)(result.details);
-      return result.isError !== true && Result.isSuccess(decoded) && decoded.success.id === id ? "cancelled" as const : "unconfirmed" as const;
+      if (active.deliveryPending || (active.deliveries > 0 && options.allowDelivered !== true)) {return "unconfirmed" as const;}
+      const outcome = yield* Effect.tryPromise({ catch: () => untilRefusal("the post-arm until cancel call failed"), try: async () => await ctx.executeTool("until", { action: "cancel", id }) });
+      const decoded = Schema.decodeUnknownResult(Cancelled)(outcome.result.details);
+      return !outcome.isError && Result.isSuccess(decoded) && decoded.success.id === id ? "cancelled" as const : "unconfirmed" as const;
     }).pipe(Effect.orElseSucceed(() => "unconfirmed" as const)),
+    movable: (id, tool) => movable(ctx, id, tool),
     read: (id, desk, timeout) => Effect.gen(function* readUntilGen() {
-      const { watches } = yield* listWatches(ctx);
-      const receipt = watches.find((watch) => watch.id === id && watch.status === "running");
-      if (receipt === undefined) {return yield* untilRefusal("that id is not running in this session (including handoff-pending watches)");}
-      const definition = definitions.get(id) ?? journalDefinition(ctx.sessionManager, id);
-      if (definition === undefined) {return yield* untilRefusal("no live start or suspension record has the predicate; /reload to journal the active watch before retrying");}
+      const { receipt, definition } = yield* movable(ctx, id);
       const converted = migratableCondition(receipt, definition);
       if ("reason" in converted) {return yield* untilRefusal(converted.reason);}
       const intervalSeconds = Math.ceil(receipt.intervalMs / 1000);
