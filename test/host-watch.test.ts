@@ -1,0 +1,1023 @@
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
+import nodePath from "node:path";
+
+import { Effect } from "effect";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, status } from "../host-watch/cli.ts";
+import type { Caller, Exec, ExecResult, Host, Lock } from "../host-watch/cli.ts";
+import {
+  NotAllowedError, RefusedError, armRequestFrom, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
+  looksLikeCredential, queue, roundInterval, serviceUnit, settle, timerUnit,
+} from "../host-watch/core.ts";
+import type { ArmRequest, Definition, Mail } from "../host-watch/core.ts";
+import { makeHostWatchTool, requestFromUntil } from "../extensions/pi/host-watch-tool.ts";
+import { makeUntilReader } from "../extensions/pi/watch-until.ts";
+import type { MovableUntil, UntilContext, UntilPort } from "../extensions/pi/watch-until.ts";
+
+/** Credential-shaped fixtures are joined at run time, so no credential-looking string sits in the source. */
+const frag = (...parts: readonly string[]) => parts.join("");
+const T0 = Date.parse("2026-12-06T15:39:09.000Z");
+const base: ArmRequest = { intervalSeconds: 120, message: "Run your sweep.", owner: "switchboard/ea", summary: "Sweep due" };
+const def = (extra: Partial<ArmRequest> = {}) => define({ ...base, ...extra }, T0, "hw-test01");
+const ok = (stdout = ""): ExecResult => ({ code: 0, stderr: "", stdout, timedOut: false });
+const fail = (code: number, stdout = ""): ExecResult => ({ code, stderr: "", stdout, timedOut: false });
+
+const dirs: string[] = [];
+afterEach(async () => {await Promise.all(dirs.splice(0).map(async (dir) => {await rm(dir, { force: true, recursive: true });}));});
+const tempDir = async () => {
+  const dir = await mkdtemp(nodePath.join(tmpdir(), "host-watch-test-"));
+  dirs.push(dir);
+  return dir;
+};
+
+const OP: Caller = { kind: "operator" };
+const desk = (name: string): Caller => ({ kind: "desk", name });
+
+/** An in-memory lock with the same contract as flockLock. */
+const memoryLock = (): Lock & { readonly held: Set<string> } => {
+  const held = new Set<string>();
+  const lock = async (file: string) => {
+    await Promise.resolve();
+    if (held.has(file)) {return null;}
+    held.add(file);
+    return { lost: new AbortController().signal, release: async () => {await Promise.resolve(); held.delete(file);} };
+  };
+  return Object.assign(lock, { held });
+};
+
+interface Fake {
+  readonly host: Host;
+  readonly calls: (readonly string[])[];
+  readonly checks: ExecResult[];
+  readonly sends: (ExecResult | Error)[];
+  readonly clock: { now: number };
+}
+
+const fake = async (lock: Lock = memoryLock()): Promise<Fake> => {
+  const dir = await tempDir();
+  const calls: (readonly string[])[] = [];
+  const checks: ExecResult[] = [];
+  const sends: (ExecResult | Error)[] = [];
+  const clock = { now: T0 };
+  const exec: Exec = async (argv) => {
+    await Promise.resolve();
+    calls.push(argv);
+    const [command] = argv;
+    if (command === "ratking") {
+      const next = sends.shift() ?? ok();
+      if (next instanceof Error) {throw next;}
+      return next;
+    }
+    if (command === "bash" || command === "ssh" || command === "scope") {return checks.shift() ?? ok();}
+    if (command === "/usr/bin/node") {return ok("v26.12.0");}
+    return ok();
+  };
+  const host: Host = {
+    bins: { node: "/usr/bin/node", ratking: "ratking", scope: "scope", shell: "bash", ssh: "ssh", systemctl: "systemctl" },
+    exec, hostname: "worker-host", installBase: nodePath.join(dir, "share"), lock,
+    now: () => clock.now, path: "/usr/bin:/bin",
+    root: nodePath.join(dir, "state"), sourceDir: nodePath.resolve("host-watch"), tmpDir: nodePath.join(dir, "tmp"), unitDir: nodePath.join(dir, "units"),
+  };
+  return { calls, checks, clock, host, sends };
+};
+const modeOf = async (path: string) => {
+  const info = await stat(path);
+  return info.mode % 0o1000;
+};
+const sendsIn = (f: Fake) => f.calls.filter(([command]) => command === "ratking");
+const checksIn = (f: Fake) => f.calls.filter(([command]) => command === "bash");
+const flag = (argv: readonly string[], name: string) => argv.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+const flags = (argv: readonly string[], name: string) => argv.filter((arg) => arg.startsWith(`${name}=`)).map((arg) => arg.slice(name.length + 1));
+const route = (argv: readonly string[]) => `${flag(argv, "--as") ?? "?"}>${flag(argv, "--to") ?? "?"}`;
+const exists = async (path: string) => await stat(path).then(() => true, () => false);
+/** Alive and not a zombie. */
+const alive = async (pid: number) => {
+  const procStat = await readFile(`/proc/${pid}/stat`, "utf-8").catch(() => "");
+  return procStat !== "" && !/^\d+ \(.*\) Z /u.test(procStat);
+};
+
+/** Run decide/queue/settle as if every delivery landed. */
+const tick = (made: Definition, results: readonly (ExecResult | null)[]) => {
+  let state = initialState;
+  const mailed: boolean[] = [];
+  for (const result of results) {
+    const decided = decide(made, state, result === null ? null : { exitCode: result.code, output: result.stdout, timedOut: result.timedOut }, "worker-host", T0);
+    ({ state } = decided);
+    if (decided.mail !== null) {
+      const queued = queue(state, decided.mail);
+      state = settle(made, { ...queued, pending: { delivered: deliveries(made, decided.mail).map((each) => each.key), mail: decided.mail } }, T0);
+    }
+    mailed.push(decided.mail !== null);
+  }
+  return { mailed, state };
+};
+
+describe("define", () => {
+  it("defaults to a repeat, success-fired, deduped watch that mails its owner through the fixed relay", () => {
+    expect(def({ condition: "true" })).toMatchObject({ checkTimeoutSeconds: 60, dedupe: true, fire: "success", first: "now", kind: "repeat", relay: "peons/desk", to: ["switchboard/ea"] });
+    expect(def({ owner: "peons/desk" }).relay).toBe("peons/hostwatch");
+    expect(def()).toMatchObject({ first: "afterInterval" });
+  });
+
+  it("refuses what systemd or Rat King would choke on, with a fix", () => {
+    expect(() => def({ intervalSeconds: 30 })).toThrow(RefusedError);
+    expect(() => def({ intervalSeconds: 90 })).toThrow(/repeat evenly/u);
+    for (const [asked, nearest] of [[90, "use 60 or 120,"], [5000, "use 3600 or 7200,"], [100_000, "use 86400,"]] as const) {
+      let fix = "";
+      try {def({ intervalSeconds: asked });} catch (error) {fix = error instanceof RefusedError ? error.fix : "";}
+      expect(fix, `${asked}`).toContain(nearest);
+    }
+    expect(() => def({ intervalSeconds: undefined })).toThrow(/exactly one of intervalSeconds or onCalendar/u);
+    expect(() => def({ onCalendar: "Mon *-*-* 08:00" })).toThrow(/exactly one/u);
+    expect(() => def({ to: ["joel-phone"] })).toThrow(/phone/u);
+    expect(() => def({ condition: "true", host: "-oProxyCommand=evil" })).toThrow(/ssh destination/u);
+    expect(() => def({ host: "build-host" })).toThrow(/without a condition/u);
+    expect(() => def({ condition: "true", cwd: "/x", host: "build-host" })).toThrow(/remote/u);
+    expect(() => def({ cc: Array.from({ length: 9 }, (_, index) => `desk/n${index}`) })).toThrow(/cc/u);
+    expect(() => def({ id: "Bad Id" })).toThrow(/id/u);
+  });
+
+  it("never lets a request choose its relay", () => {
+    expect(() => armRequestFrom({ ...base, relay: "switchboard" })).toThrow(/relay/u);
+    expect(() => armRequestFrom({ ...base, intervalSeconds: "60" })).toThrow(/intervalSeconds must be a number/u);
+    expect(armRequestFrom({ ...base, to: ["switchboard"] })).toMatchObject({ owner: "switchboard/ea", to: ["switchboard"] });
+  });
+});
+
+describe("credential scan", () => {
+  it("catches prefixed env vars, Basic auth, URL credentials and PGP keys", () => {
+    for (const secret of [
+      frag("STRIPE_SECRET=", "abcdefgh12345678"), frag("GITHUB_TOKEN=", "1234567890abcdef"), frag("DB_PASSWORD=", "supersecretpassword"), frag("MY_API_KEY=", "1234567890abcdef"),
+      frag("export AWS_SECRET_ACCESS_KEY=", "abcdefghijklmnop"), frag("Authorization: Bas", "ic dXNlcjpwYXNzMTIzNDU="), frag("https://user:", "supersecret@example.com/api"),
+      frag("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"), frag("-----BEGIN ", "OPENSSH PRIVATE KEY-----"), frag("gh", "p_abcdefghijklmnopqrstuvwxyz0123456789"),
+      frag("Authorization: Bea", "rer abcdefghijklmnopqrstuvwxyz012345"), frag("xo", "xb-1234567890-abcdef"), frag("password: ", "hunter2hunter2"),
+      frag("authorization: bas", "ic dXNlcjpwYXNzMTIzNDU="), frag("curl -u admin:", "supersecret https://example.com"), frag("curl --user=admin:", "hunter2 https://x"),
+      frag("DB_PASSWORD=", "$uperSecret123"), frag("PASSWORD=", "$2b$10$abcdefghijklmnopqrstuv"),
+      frag("curl -uadmin:", "supersecret https://example.com"), frag("curl -u :", "supersecret123 https://api.example.com"), frag("https://:", "supersecret123@api.example.com/v1"),
+      frag("Bas", "ic dXNlcjpwYXNz"),
+    ]) {
+      expect(looksLikeCredential(secret), secret).toBe(true);
+    }
+  });
+  it("lets a $reference and ordinary prose through", () => {
+    for (const fine of [
+      "curl -H \"Authorization: Bearer $TOKEN\" https://x", ["GITHUB_TOKEN=$", "{GITHUB_TOKEN}"].join(""), "GITHUB_TOKEN=$GITHUB_TOKEN", "the token is checked hourly",
+      "HTTP/2 200\nx-robots-tag: noindex", "Basic authentication failed", "Basic configuration check", "Basic troubleshooting guide",
+      "PWD=/home/user/project", "pwd: /home/user/project", "curl -u \"$API_USER:$API_PASS\" https://x", "sort -u names.txt",
+      "docker run -u 1000:1000 alpine echo ok", "docker exec --user root:root web nginx -t", "chpst -u joel:joel /usr/bin/check",
+      "TOKEN=$MY_TOKEN; curl -s https://example.com", ["TOKEN=$", "{MY_TOKEN}; curl -s https://example.com"].join(""), "curl -u $API_USER:$API_PASS; echo done",
+      "SECRET_NAME=example_api_key sc fetch", "API_KEY_FILE=/run/secrets/key ./check.sh", "TOKEN_PATH=/home/user/.cache/token ./check.sh",
+      "tokenizer: cl100k_base", "total_tokens: 12345678", "basic /usr/local/bin/check", "Check basic /var/log/syslog",
+      "curl https://admin:$API_PASS@example.com/health", "basic scripts/check-health.sh", "Run basic tests/integration",
+      '{"secretName": "example_api_key"}', '{"tokenCount": 12345678}', '{"tokenUrl": "https://auth.example.com/token"}', ["curl https://$", "{USER}:$", "{PASS}@example.com/health"].join(""),
+    ]) {
+      expect(looksLikeCredential(fine), fine).toBe(false);
+    }
+  });
+  it("scans every field that reaches mail, a unit file or status", () => {
+    for (const extra of [{ label: frag("deploy DB_PASSWORD=", "hunter2hunter2") }, { condition: frag("curl -u admin:", "supersecret https://x | grep ok") }, { message: frag("use STRIPE_SECRET=", "abcdefgh12345678") }, { summary: frag("MY_API_KEY=", "1234567890abcdef") }]) {
+      expect(() => def(extra), JSON.stringify(extra)).toThrow(/credential/u);
+    }
+  });
+  it("withholds the whole evidence tail on a match and keeps 12 lines under 2 KB otherwise", () => {
+    expect(evidence(frag("ok\nDB_PASSWORD=", "supersecretpassword\nmore"))).toBe("[evidence withheld: the output matched a credential pattern]");
+    const lines = Array.from({ length: 40 }, (_, index) => `line ${index}`).join("\n");
+    expect(evidence(lines).split("\n")).toEqual(Array.from({ length: 12 }, (_, index) => `line ${index + 28}`));
+    expect(new TextEncoder().encode(evidence("x".repeat(9000))).length).toBeLessThanOrEqual(2048);
+  });
+});
+
+describe("check argv", () => {
+  const place = { scope: "/x/worker-scope", shell: "/bin/bash", ssh: "/usr/bin/ssh" };
+  it("runs locally under bash with the condition as one argument", () => {
+    expect(checkArgv(def({ condition: "curl -sI x | grep -q y" }), place)).toEqual(["/bin/bash", "-c", "curl -sI x | grep -q y"]);
+  });
+  it("wraps ssh in BatchMode with the command as one remote argument", () => {
+    expect(checkArgv(def({ condition: ". ~/.env && bank-cli balance", host: "build-host" }), place)).toEqual(["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", "build-host", ". ~/.env && bank-cli balance"]);
+  });
+  it("fences heavy checks in the host's worker scope", () => {
+    expect(checkArgv(def({ condition: "make", heavy: true }), place)).toEqual(["/x/worker-scope", "--name", "hostwatch", "--", "/bin/bash", "-c", "make"]);
+    expect(() => checkArgv(def({ condition: "make", heavy: true }), { shell: "bash", ssh: "ssh" })).toThrow(/worker scope/u);
+  });
+});
+
+describe("fire modes and dedupe", () => {
+  it("success mails on exit 0, once per outcome change", () => {
+    expect(tick(def({ condition: "c" }), [fail(1), ok(), ok(), fail(1), ok()]).mailed).toEqual([false, true, false, false, true]);
+  });
+  it("failure mails on nonzero or timeout, for liveness", () => {
+    const timeout: ExecResult = { code: null, stderr: "", stdout: "", timedOut: true };
+    expect(tick(def({ condition: "c", fire: "failure" }), [ok(), fail(2), fail(2), ok(), timeout]).mailed).toEqual([false, true, false, false, true]);
+  });
+  it("always is a heartbeat and dedupe false mails every matching tick", () => {
+    expect(tick(def({ condition: "c", fire: "always" }), [ok(), fail(1), ok()]).mailed).toEqual([true, true, true]);
+    expect(tick(def({ condition: "c", dedupe: false }), [ok(), ok(), fail(1), ok()]).mailed).toEqual([true, true, false, true]);
+    expect(tick(def(), [null, null]).mailed).toEqual([true, true]);
+  });
+  it("a once watch is done after its first mail", () => {
+    expect(tick(def({ condition: "c", kind: "once" }), [fail(1), ok()]).state).toMatchObject({ fires: 1, status: "done" });
+  });
+});
+
+describe("deliveries", () => {
+  const mail: Mail = { body: "b", kind: "fire", summary: "s" };
+  it("signs as the owner, except mail to the owner, which the relay signs with no cc", () => {
+    const sends = deliveries(def({ cc: ["fleet/desk"], to: ["switchboard/ea", "switchboard"] }), mail);
+    expect(sends.map(({ key, cc, quiet }) => ({ cc, key, quiet }))).toEqual([
+      { cc: [], key: "peons/desk>switchboard/ea", quiet: false },
+      { cc: ["fleet/desk"], key: "switchboard/ea>switchboard", quiet: false },
+    ]);
+  });
+  it("gives cc its own quiet owner-signed copy when the owner only mails itself", () => {
+    expect(deliveries(def({ cc: ["fleet/desk"] }), mail).map(({ key, cc, quiet }) => ({ cc, key, quiet }))).toEqual([
+      { cc: [], key: "peons/desk>switchboard/ea", quiet: false },
+      { cc: [], key: "switchboard/ea>fleet/desk", quiet: true },
+    ]);
+  });
+  it("expiry is one quiet mail to the owner, and peons/desk's own expiry is signed by its relay", () => {
+    const expiry: Mail = { body: "b", kind: "expired", summary: "s" };
+    expect(deliveries(def({ cc: ["fleet/desk"], to: ["switchboard"] }), expiry).map((each) => each.key)).toEqual(["peons/desk>switchboard/ea"]);
+    expect(deliveries(def({ owner: "peons/desk", to: ["switchboard/ea"] }), expiry).map((each) => each.key)).toEqual(["peons/hostwatch>peons/desk"]);
+  });
+  it("sends every value as --flag=value so a markdown list is never read as flags", () => {
+    const [delivery] = deliveries(def({ to: ["switchboard"] }), mail);
+    if (delivery === undefined) {throw new Error("no delivery");}
+    const argv = sendArgv("ratking", delivery, { body: "- Check dashboard\n- Restart worker\n---", kind: "fire", summary: "-leading dash" });
+    expect(argv).toEqual(["ratking", "send", "--as=switchboard/ea", "--to=switchboard", "--summary=-leading dash", "--body=- Check dashboard\n- Restart worker\n---"]);
+    expect(argv).not.toContain("--allow-secret");
+  });
+});
+
+describe("schedule and units", () => {
+  it("anchors interval calendars at the watch's creation time, in UTC", () => {
+    expect(intervalCalendar(600, "2026-12-06T15:39:09.000Z")).toBe("*-*-* *:09/10:09 UTC");
+    expect(intervalCalendar(120, "2026-12-06T15:39:09.000Z")).toBe("*-*-* *:01/2:09 UTC");
+    expect(intervalCalendar(3600, "2026-12-06T15:39:09.000Z")).toBe("*-*-* 00/1:39:09 UTC");
+    expect(intervalCalendar(14_400, "2026-12-06T15:39:09.000Z")).toBe("*-*-* 03/4:39:09 UTC");
+    expect(intervalCalendar(86_400, "2026-12-06T15:36:33.460Z")).toBe("*-*-* 15:36:33 UTC");
+    // Over a day there is nothing to round up to: rounding down would run the watch more often than asked.
+    expect([roundInterval(90), roundInterval(600), roundInterval(1000), roundInterval(86_400), roundInterval(100_000)]).toEqual([120, 600, 1200, 86_400, undefined]);
+  });
+  it("gives every timer one calendar trigger that catches up after a reboot", () => {
+    const timer = timerUnit(def({ condition: "c" }));
+    expect(timer).toContain("OnCalendar=*-*-* *:01/2:09 UTC\nPersistent=true");
+    expect(timer).not.toMatch(/OnActiveSec|OnUnitActiveSec/u);
+    expect(timerUnit(def({ intervalSeconds: undefined, kind: "once", onCalendar: "2026-12-07 09:00:00" }))).toContain("OnCalendar=2026-12-07 09:00:00\nPersistent=true");
+  });
+  it("runs a stable node with an EnvironmentFile and a start budget that covers every send", () => {
+    const made = def({ condition: "c", label: "50% done\nnext", to: ["switchboard", "fleet/desk"] });
+    const unit = serviceUnit(made, { cli: "/home/u/.local/share/host-watch/runner-abc/cli.ts", envFile: "/home/u/.local/state/host-watch/hw-test01/unit.env", node: "/usr/bin/node" });
+    expect(unit).toContain("ExecStart=/usr/bin/node /home/u/.local/share/host-watch/runner-abc/cli.ts run hw-test01");
+    expect(unit).toContain("EnvironmentFile=/home/u/.local/state/host-watch/hw-test01/unit.env");
+    expect(unit).not.toContain("Environment=PATH");
+    expect(unit).toContain("Description=host-watch hw-test01: 50%% done next");
+    const budget = Number(/TimeoutStartSec=(?<seconds>\d+)/u.exec(unit)?.groups?.seconds);
+    expect(budget).toBeGreaterThanOrEqual(60 + 3 * 3 * 60);
+  });
+  it("refuses unit values that would need quoting instead of quoting them", () => {
+    expect(() => envFile({ HOSTWATCH_ROOT: "/home/u/$foo" })).toThrow(/quoting/u);
+    expect(() => envFile({ TMPDIR: "/tmp/a\nb" })).toThrow(/quoting/u);
+    expect(() => serviceUnit(def(), { cli: "/x y/cli.ts", envFile: "/e", node: "/usr/bin/node" })).toThrow(/quoting/u);
+    expect(envFile({ PATH: "/home/u/.local/share/mise/shims:/usr/bin", TMPDIR: "/home/u/.cache/host-watch/tmp" })).toBe("PATH=/home/u/.local/share/mise/shims:/usr/bin\nTMPDIR=/home/u/.cache/host-watch/tmp\n");
+  });
+});
+
+describe("runner", () => {
+  it("arms with private state, an env file and an enabled timer, then fires and mails", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "curl -sI x", id: "hw-proof1", quiet: true, to: ["switchboard"] }, OP);
+    const dir = nodePath.join(f.host.root, "hw-proof1");
+    expect(await modeOf(dir)).toBe(0o700);
+    const modes = await Promise.all(["definition.json", "state.json", "unit.env"].map(async (file) => await modeOf(nodePath.join(dir, file))));
+    expect(modes).toEqual([0o600, 0o600, 0o600]);
+    expect(f.calls).toContainEqual(["systemctl", "--user", "enable", "--now", "hostwatch-hw-proof1.timer"]);
+    expect(f.calls).toContainEqual(["systemctl", "--user", "start", "--no-block", "hostwatch-hw-proof1.service"]);
+    f.checks.push(ok("HTTP/2 200"));
+    expect(await run(f.host, "hw-proof1")).toBe("fired");
+    expect(await modeOf(nodePath.join(dir, "lock"))).toBe(0o600);
+    const [send = []] = sendsIn(f);
+    expect(route(send)).toBe("switchboard/ea>switchboard");
+    expect(send).toContain("--quiet");
+    expect(flag(send, "--body")).toContain("Check exited 0. Output tail:\n```\nHTTP/2 200\n```");
+    f.checks.push(ok("HTTP/2 200"));
+    expect(await run(f.host, "hw-proof1")).toBe("checked");
+    expect(sendsIn(f)).toHaveLength(1);
+  });
+
+  it("refuses a node too old to strip types", async () => {
+    const f = await fake();
+    const old: Host = { ...f.host, exec: async (argv, options) => (argv[0] === "/usr/bin/node" ? ok("v20.11.0") : await f.host.exec(argv, options)) };
+    await expect(arm(old, { ...base, id: "hw-oldnode" }, OP)).rejects.toThrow(/node 22.18/u);
+    expect(await exists(nodePath.join(f.host.root, "hw-oldnode"))).toBe(false);
+  });
+
+  it("retries only the recipients a partial failure missed, and counts one fire", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "c", id: "hw-partial", to: ["switchboard", "fleet/desk", "switchboard/ea"] }, OP);
+    f.sends.push(ok(), fail(1));
+    expect(await run(f.host, "hw-partial")).toBe("sendFailed");
+    await expect(loadState(f.host, "hw-partial")).resolves.toMatchObject({ pending: { delivered: ["switchboard/ea>switchboard"] } });
+    expect(await run(f.host, "hw-partial")).toBe("fired");
+    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>fleet/desk", "switchboard/ea>fleet/desk", "peons/desk>switchboard/ea"]);
+    expect(await loadState(f.host, "hw-partial")).toMatchObject({ fires: 1, pending: null });
+    // The retry tick delivered and did not also check.
+    expect(checksIn(f)).toHaveLength(1);
+  });
+
+  it("keeps a delivery that landed before a crash, so the next tick does not re-send it", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "c", id: "hw-crash01", to: ["switchboard", "fleet/desk"] }, OP);
+    f.sends.push(ok(), new Error("killed by TimeoutStartSec"));
+    await expect(run(f.host, "hw-crash01")).rejects.toThrow(/killed/u);
+    await expect(loadState(f.host, "hw-crash01")).resolves.toMatchObject({ pending: { delivered: ["switchboard/ea>switchboard"] } });
+    expect(await run(f.host, "hw-crash01")).toBe("fired");
+    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>fleet/desk", "switchboard/ea>fleet/desk"]);
+  });
+
+  it("a once watch mails exactly once, removes its units in that run, and never re-checks while a send is pending", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "c", id: "hw-once01", kind: "once" }, OP);
+    f.sends.push(fail(1));
+    expect(await run(f.host, "hw-once01")).toBe("sendFailed");
+    expect(await run(f.host, "hw-once01")).toBe("fired");
+    expect(checksIn(f)).toHaveLength(1);
+    expect(await loadState(f.host, "hw-once01")).toMatchObject({ fires: 1, status: "done" });
+    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-once01.timer"))).toBe(false);
+    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-once01.service"))).toBe(false);
+    expect(await run(f.host, "hw-once01")).toBe("stopped");
+    expect(sendsIn(f)).toHaveLength(2);
+  });
+
+  it("delivers a fire mail still pending at expiry before the expiry mail", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "c", id: "hw-expire", timeoutSeconds: 300, to: ["switchboard"] }, OP);
+    f.sends.push(fail(1));
+    expect(await run(f.host, "hw-expire")).toBe("sendFailed");
+    f.clock.now = T0 + 301_000;
+    expect(await run(f.host, "hw-expire")).toBe("expired");
+    const sends = sendsIn(f);
+    expect(sends.map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>switchboard", "peons/desk>switchboard/ea"]);
+    const expiry = sends.at(-1) ?? [];
+    expect(flag(expiry, "--summary")).toBe("Watch expired: Sweep due");
+    expect(flag(expiry, "--body")).toContain("It fired 1 time(s)");
+    expect(expiry).toContain("--quiet");
+    expect(flags(expiry, "--cc")).toEqual([]);
+    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-expire.timer"))).toBe(false);
+  });
+
+  it("expires a peons/desk watch through its own relay instead of looping on a self-send", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, id: "hw-deskexp", owner: "peons/desk", timeoutSeconds: 60, to: ["switchboard/ea"] }, OP);
+    f.clock.now = T0 + 61_000;
+    expect(await run(f.host, "hw-deskexp")).toBe("expired");
+    expect(sendsIn(f).map(route)).toEqual(["peons/hostwatch>peons/desk"]);
+  });
+
+  it("returns busy without checking while another tick holds the lock", async () => {
+    const lock = memoryLock();
+    const f = await fake(lock);
+    await arm(f.host, { ...base, condition: "c", id: "hw-busy01" }, OP);
+    lock.held.add(nodePath.join(f.host.root, "hw-busy01", "lock"));
+    expect(await run(f.host, "hw-busy01")).toBe("busy");
+    expect(checksIn(f)).toHaveLength(0);
+  });
+
+  it("fails a check whose cwd is gone instead of running it elsewhere", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "./sweep.sh", cwd: "/nonexistent/host-watch-cwd", fire: "failure", id: "hw-cwdgone" }, OP);
+    expect(await run(f.host, "hw-cwdgone")).toBe("fired");
+    expect(checksIn(f)).toHaveLength(0);
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("cwd /nonexistent/host-watch-cwd does not exist");
+  });
+
+  it("is idempotent on the same id and definition, and refuses a different one", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, id: "hw-same01" }, OP);
+    const again = await arm(f.host, { ...base, id: "hw-same01" }, OP);
+    expect(again.created).toBe(false);
+    await expect(arm(f.host, { ...base, id: "hw-same01", summary: "Other" }, OP)).rejects.toThrow(RefusedError);
+  });
+
+  it("refreshes onto the current runner and keeps state; cancel removes units and stays listed", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "c", id: "hw-refresh" }, OP);
+    await run(f.host, "hw-refresh");
+    const before = await loadState(f.host, "hw-refresh");
+    const done = await refresh(f.host, "hw-refresh", OP);
+    expect(done.runner).toContain(f.host.installBase);
+    expect(await loadState(f.host, "hw-refresh")).toEqual(before);
+    await cancel(f.host, "hw-refresh", OP);
+    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-refresh.timer"))).toBe(false);
+    const listed = await list(f.host, OP);
+    expect(listed.watches.map((entry) => [entry.definition.id, entry.state.status])).toEqual([["hw-refresh", "cancelled"]]);
+    expect(await run(f.host, "hw-refresh")).toBe("stopped");
+    const shown = await status(f.host, "hw-refresh", OP);
+    expect(shown.state.status).toBe("cancelled");
+    await expect(refresh(f.host, "hw-refresh", OP)).rejects.toThrow(/not active/u);
+  });
+
+  it("enforces caller authority on arm and cancel", async () => {
+    const f = await fake();
+    await expect(arm(f.host, { ...base, id: "hw-auth01" }, { kind: "desk", name: "other/desk" })).rejects.toThrow(/may not arm/u);
+    await arm(f.host, { ...base, id: "hw-auth01" }, { kind: "desk", name: "switchboard" });
+    await expect(cancel(f.host, "hw-auth01", { kind: "desk", name: "other/desk" })).rejects.toThrow(/may not cancel/u);
+    await cancel(f.host, "hw-auth01", { kind: "desk", name: "switchboard/ea" });
+  });
+
+  it("runs a real check with a timeout and kills the process group", async () => {
+    const started = Date.now();
+    const result = await execLive(["bash", "-c", "echo before; sleep 30 & wait"], { timeoutMs: 300 });
+    expect(result.timedOut).toBe(true);
+    expect(result.stdout).toContain("before");
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+});
+
+describe("flock", () => {
+  const lock = flockLock("/usr/bin/flock");
+
+  it("is exclusive, and released by the holder or by its death", async () => {
+    const file = nodePath.join(await tempDir(), "lock");
+    const first = await lock(file, 0);
+    expect(first).not.toBeNull();
+    expect(await lock(file, 0)).toBeNull();
+    await first?.release();
+    const second = await lock(file, 0);
+    expect(second).not.toBeNull();
+    await second?.release();
+    // A holder that dies without releasing (a crash, a reboot) leaves nothing stale behind.
+    const holder = spawn("/usr/bin/flock", [file, "sleep", "30"], { detached: true, stdio: "ignore" });
+    await vi.waitUntil(async () => {
+      const probe = await lock(file, 0);
+      if (probe !== null) {await probe.release(); return false;}
+      return true;
+    }, { interval: 20, timeout: 3000 });
+    // flock forks the command, which inherits the fd; kill the whole group, as a crash or reboot would.
+    if (holder.pid !== undefined) {process.kill(-holder.pid, "SIGKILL");}
+    await vi.waitUntil(async () => {
+      const probe = await lock(file, 0);
+      if (probe === null) {return false;}
+      await probe.release();
+      return true;
+    }, { interval: 20, timeout: 3000 });
+  });
+
+  it("cancel waits out a tick in flight, and the tick cannot resurrect the watch", async () => {
+    const f = await fake(lock);
+    await arm(f.host, { ...base, condition: "c", id: "hw-race01" }, OP);
+    const gate = Promise.withResolvers<boolean>();
+    const slow: Host = { ...f.host, exec: async (argv, options) => {
+      if (argv[0] === "bash") {await gate.promise; return ok();}
+      return await f.host.exec(argv, options);
+    } };
+    const ticking = run(slow, "hw-race01");
+    await vi.waitUntil(() => f.calls.length > 0 && checksIn(f).length === 0, { timeout: 2000 });
+    await sleep(100);
+    const cancelling = cancel(f.host, "hw-race01", OP);
+    await sleep(150);
+    await expect(loadState(f.host, "hw-race01")).resolves.toMatchObject({ status: "active" });
+    gate.resolve(true);
+    expect(await ticking).toBe("fired");
+    await cancelling;
+    await expect(loadState(f.host, "hw-race01")).resolves.toMatchObject({ status: "cancelled" });
+  });
+});
+
+describe("authority", () => {
+  it("callerOf: a desk is PEONS_DESK then RATKING_NAME; an operator only with HOST_WATCH_OPERATOR=1 and no name", () => {
+    expect(callerOf({ PEONS_DESK: "other/desk", RATKING_NAME: "switchboard" })).toEqual(desk("other/desk"));
+    expect(callerOf({ RATKING_NAME: "switchboard/ea" })).toEqual(desk("switchboard/ea"));
+    expect(callerOf({ HOST_WATCH_OPERATOR: "1" })).toEqual(OP);
+    expect(callerOf({ HOST_WATCH_OPERATOR: "1", RATKING_NAME: "other/desk" })).toEqual(desk("other/desk"));
+    // An empty PEONS_DESK is unset, so it can't hide RATKING_NAME (or let the operator flag through).
+    expect(callerOf({ HOST_WATCH_OPERATOR: "1", PEONS_DESK: "", RATKING_NAME: "other/desk" })).toEqual(desk("other/desk"));
+    expect(cleanEnv({ HOST_WATCH_OPERATOR: "1", PATH: "/usr/bin", RATKING_NAME: "x/y" })).not.toHaveProperty("HOST_WATCH_OPERATOR");
+    for (const env of [{}, { RATKING_NAME: "off" }, { HOST_WATCH_OPERATOR: "yes" }, { CLAUDECODE: "1" }]) {
+      expect(() => callerOf(env), JSON.stringify(env)).toThrow(NotAllowedError);
+    }
+  });
+
+  it("refuses status, refresh, cancel and cc to a plain desk, and lists others' watches as briefs", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "curl -s https://internal.example/private-check", id: "hw-auth02", message: "Private steps." }, desk("switchboard/ea"));
+    const other = desk("other/desk");
+    await expect(status(f.host, "hw-auth02", other)).rejects.toThrow(NotAllowedError);
+    await expect(refresh(f.host, "hw-auth02", other)).rejects.toThrow(NotAllowedError);
+    await expect(cancel(f.host, "hw-auth02", other)).rejects.toThrow(NotAllowedError);
+    await expect(arm(f.host, { ...base, cc: ["switchboard"], id: "hw-auth03", owner: "other/desk" }, other)).rejects.toThrow(/may not add cc/u);
+    const listing = await list(f.host, other);
+    expect(listing).toEqual({ others: [{ id: "hw-auth02", label: "Sweep due", next: null, owner: "switchboard/ea" }], watches: [] });
+    expect(JSON.stringify(listing)).not.toMatch(/private/u);
+    const own = await list(f.host, desk("switchboard/ea"));
+    expect(own.watches).toHaveLength(1);
+    await expect(status(f.host, "hw-auth02", desk("switchboard"))).resolves.toMatchObject({ definition: { id: "hw-auth02" } });
+    await expect(arm(f.host, { ...base, cc: ["fleet/desk"], id: "hw-auth04" }, desk("peons/desk"))).resolves.toMatchObject({ created: true });
+  });
+});
+
+describe("lock and signals", () => {
+  const lock = flockLock("/usr/bin/flock");
+
+  it("an aborted cancel stops waiting and cancels nothing later", async () => {
+    const f = await fake(lock);
+    await arm(f.host, { ...base, id: "hw-abort1" }, OP);
+    const holding = await lock(nodePath.join(f.host.root, "hw-abort1", "lock"), 0);
+    const controller = new AbortController();
+    const cancelling = cancel(f.host, "hw-abort1", OP, controller.signal);
+    await sleep(200);
+    controller.abort();
+    await expect(cancelling).rejects.toThrow(/aborted while waiting.*nothing changed/u);
+    await holding?.release();
+    await sleep(300);
+    await expect(loadState(f.host, "hw-abort1")).resolves.toMatchObject({ status: "active" });
+    const probe = await lock(nodePath.join(f.host.root, "hw-abort1", "lock"), 0);
+    expect(probe).not.toBeNull();
+    await probe?.release();
+  });
+
+  it("an abort that lands after the lock is taken releases it and changes nothing", async () => {
+    const f = await fake(lock);
+    await arm(f.host, { ...base, id: "hw-abort2" }, OP);
+    const controller = new AbortController();
+    const slow: Host = { ...f.host, lock: async (file, wait, signal) => {
+      const held = await lock(file, wait, signal);
+      controller.abort();
+      return held;
+    } };
+    await expect(cancel(slow, "hw-abort2", OP, controller.signal)).rejects.toThrow(/aborted; nothing changed/u);
+    await expect(loadState(f.host, "hw-abort2")).resolves.toMatchObject({ status: "active" });
+  });
+
+  it("notices its flock holder dying while the lock is held", async () => {
+    const file = nodePath.join(await tempDir(), "lock");
+    const held = await lock(file, 0);
+    if (held === null) {throw new Error("not locked");}
+    const found = await execLive(["pgrep", "-f", file]);
+    const pids = found.stdout.trim().split("\n").map(Number);
+    const children = await Promise.all(pids.map(async (pid) => await execLive(["pgrep", "-P", String(pid)])));
+    for (const pid of [...pids, ...children.flatMap((each) => each.stdout.trim().split("\n").filter((line) => line !== "").map(Number))]) {process.kill(pid, "SIGKILL");}
+    await vi.waitUntil(() => held.lost.aborted, { interval: 20, timeout: 3000 });
+    await held.release();
+  });
+
+  it("cancel and refresh change nothing once the lock is lost", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, id: "hw-lost02" }, OP);
+    const lost = new AbortController();
+    lost.abort(new Error("holder died"));
+    const host: Host = { ...f.host, lock: async () => {
+      await Promise.resolve();
+      return { lost: lost.signal, release: async () => {await Promise.resolve();} };
+    } };
+    await expect(cancel(host, "hw-lost02", OP)).rejects.toThrow(/holder died/u);
+    await expect(refresh(host, "hw-lost02", OP)).rejects.toThrow(/holder died/u);
+    await expect(loadState(f.host, "hw-lost02")).resolves.toMatchObject({ status: "active" });
+  });
+
+  it("an aborted refresh stops waiting and changes nothing", async () => {
+    const f = await fake(lock);
+    await arm(f.host, { ...base, id: "hw-abort3" }, OP);
+    const before = await readFile(nodePath.join(f.host.unitDir, "hostwatch-hw-abort3.service"), "utf-8");
+    const holding = await lock(nodePath.join(f.host.root, "hw-abort3", "lock"), 0);
+    const controller = new AbortController();
+    const refreshing = refresh(f.host, "hw-abort3", OP, controller.signal);
+    await sleep(200);
+    controller.abort();
+    await expect(refreshing).rejects.toThrow(/nothing changed/u);
+    await holding?.release();
+    await expect(readFile(nodePath.join(f.host.unitDir, "hostwatch-hw-abort3.service"), "utf-8")).resolves.toBe(before);
+  });
+
+  it("reads \"locked\" across split output chunks", async () => {
+    const dir = await tempDir();
+    const split = nodePath.join(dir, "split-flock");
+    await writeFile(split, "#!/bin/sh\nprintf loc\nsleep 0.2\nprintf 'ked\\n'\nexec cat >/dev/null\n");
+    await chmod(split, 0o755);
+    const held = await flockLock(split)(nodePath.join(dir, "lock"), 0);
+    expect(held).not.toBeNull();
+    await held?.release();
+  });
+
+  it("a run that loses its lock kills the check and stops without saving", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, condition: "c", id: "hw-lost01" }, OP);
+    const losing = new AbortController();
+    const host: Host = {
+      ...f.host,
+      exec: async (argv, options) => {
+        if (argv[0] !== "bash") {return await f.host.exec(argv, options);}
+        losing.abort(new Error("holder died"));
+        expect(options?.signal?.aborted).toBe(true);
+        return { code: null, stderr: "", stdout: "", timedOut: false };
+      },
+      lock: async () => {
+        await Promise.resolve();
+        return { lost: losing.signal, release: async () => {await Promise.resolve();} };
+      },
+    };
+    await expect(run(host, "hw-lost01")).rejects.toThrow(/holder died/u);
+    await expect(loadState(f.host, "hw-lost01")).resolves.toMatchObject({ lastCheck: null, ticks: 0 });
+  });
+});
+
+describe("stored files and units", () => {
+  it("validates stored definitions and state field by field", () => {
+    const good = def({ condition: "c" });
+    expect(isDefinition(good)).toBe(true);
+    for (const bad of [{ createdAt: "not-a-date" }, { to: ["--bad-flag"] }, { cc: ["not valid name"] }, { host: "-oProxyCommand=x" }, { host: "-Jjump@build-host" }, { cwd: "relative" }]) {
+      expect(isDefinition({ ...good, ...bad }), JSON.stringify(bad)).toBe(false);
+    }
+    expect(isState({ ...initialState, lastCheck: {} })).toBe(false);
+    expect(isState({ ...initialState, lastCheck: { at: "2026-12-06T15:00:00Z", exitCode: 0, matched: true, timedOut: false } })).toBe(true);
+  });
+
+  it("migrates a first-runner state whose pending is a bare mail", async () => {
+    const f = await fake();
+    await arm(f.host, { ...base, id: "hw-migr01" }, OP);
+    const mail: Mail = { body: "b", kind: "fire", summary: "s" };
+    await writeFile(nodePath.join(f.host.root, "hw-migr01", "state.json"), JSON.stringify({ ...initialState, pending: mail }));
+    await expect(loadState(f.host, "hw-migr01")).resolves.toMatchObject({ pending: { delivered: [], mail } });
+    expect(await run(f.host, "hw-migr01")).toBe("fired");
+  });
+
+  it("never splits an escaped %% or ends a Description in a backslash", () => {
+    const paths = { cli: "/r/cli.ts", envFile: "/s/unit.env", node: "/usr/bin/node" };
+    const cut = serviceUnit(def({ label: `${"a".repeat(199)}%done` }), paths);
+    expect(/^Description=host-watch hw-test01: (?<text>.*)$/mu.exec(cut)?.groups?.text?.replaceAll("%%", "")).not.toContain("%");
+    expect(serviceUnit(def({ label: "trailing\\\\" }), paths)).toMatch(/^Description=host-watch hw-test01: trailing$/mu);
+  });
+
+  it("refuses unit values that start with a systemd prefix", () => {
+    expect(() => envFile({ TMPDIR: "-/a" })).toThrow(/quoting/u);
+    for (const paths of [{ cli: "/r/cli.ts", envFile: "-/s/unit.env", node: "/usr/bin/node" }, { cli: "/r/cli.ts", envFile: "/s/unit.env", node: "-/usr/bin/node" }, { cli: "@/r/cli.ts", envFile: "/s/unit.env", node: "/usr/bin/node" }]) {
+      expect(() => serviceUnit(def(), paths), JSON.stringify(paths)).toThrow(/quoting/u);
+    }
+  });
+
+  it("removes any unit files when arm fails part-way through installing them", async () => {
+    const f = await fake();
+    let reloads = 0;
+    const host: Host = { ...f.host, exec: async (argv, options) => {
+      if (argv.includes("daemon-reload")) {
+        reloads += 1;
+        if (reloads === 1) {throw new Error("bus went away");}
+      }
+      return await f.host.exec(argv, options);
+    } };
+    await expect(arm(host, { ...base, id: "hw-undo01" }, OP)).rejects.toThrow(/bus went away/u);
+    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-undo01.service"))).toBe(false);
+    expect(await exists(nodePath.join(f.host.root, "hw-undo01"))).toBe(false);
+  });
+});
+
+const cliSetup = async () => {
+  const dir = await tempDir();
+  const ratking = nodePath.join(dir, "fake-ratking");
+  const sent = nodePath.join(dir, "sent.log");
+  await writeFile(ratking, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\0' "$arg"; done >> "${sent}"\nprintf '\\001' >> "${sent}"\n`);
+  await chmod(ratking, 0o755);
+  return {
+    env: { HOSTWATCH_INSTALL_BASE: nodePath.join(dir, "share"), HOSTWATCH_RATKING: ratking, HOSTWATCH_ROOT: nodePath.join(dir, "state"), HOSTWATCH_SYSTEMCTL: "/bin/true", HOSTWATCH_UNIT_DIR: nodePath.join(dir, "units") },
+    sent,
+  };
+};
+
+const cliEnv = (env: Record<string, string>) => ({ HOME: process.env.HOME ?? "/tmp", PATH: "/usr/bin:/bin", ...env });
+const operator = (env: Record<string, string>) => ({ ...env, HOST_WATCH_OPERATOR: "1" });
+const exited = async (child: ChildProcess) => {
+  // It may already have gone; once() would then wait forever.
+  if (child.exitCode === null && child.signalCode === null) {await once(child, "exit");}
+  return { code: child.exitCode, signal: child.signalCode };
+};
+
+const mails = async (sent: string) => {
+  const text = await readFile(sent, "utf-8").catch(() => "");
+  return text.split("\u0001").filter((each) => each !== "");
+};
+
+describe("cli end to end", () => {
+  const cli = nodePath.resolve("host-watch/cli.ts");
+  const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive(["/usr/bin/node", cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+
+  it("arms from an operator shell, runs a tick, and passes a markdown body through ratking intact", async () => {
+    const { env, sent } = await cliSetup();
+    const request = JSON.stringify({ ...base, condition: "echo checked", fire: "always", id: "hw-cli01", message: "- Check dashboard\n- Restart worker", to: ["switchboard"] });
+    const armed = await runCli(["arm", "--request", request], operator(env));
+    expect(armed.stderr).toBe("");
+    expect(armed.stdout).toContain("Armed hw-cli01");
+    const unit = await readFile(nodePath.join(env.HOSTWATCH_UNIT_DIR, "hostwatch-hw-cli01.service"), "utf-8");
+    expect(unit).toContain("ExecStart=/usr/bin/node ");
+    // run is what the timer calls, with no caller identity at all.
+    const ticked = await runCli(["run", "hw-cli01"], env);
+    expect(ticked.stdout).toContain("hw-cli01: fired");
+    const log = await readFile(sent, "utf-8");
+    const [args = ""] = log.split("\u0001");
+    const argv = args.split("\0").filter((arg) => arg !== "");
+    expect(argv.slice(0, 3)).toEqual(["send", "--as=switchboard/ea", "--to=switchboard"]);
+    expect(flag(argv, "--body")).toMatch(/^- Check dashboard\n- Restart worker\n\nCheck exited 0/u);
+    const shown = await runCli(["status", "hw-cli01", "--json"], { ...env, RATKING_NAME: "switchboard/ea" });
+    expect(JSON.parse(shown.stdout)).toMatchObject({ definition: { id: "hw-cli01" }, state: { fires: 1 } });
+  });
+
+  it("arms from stdin", async () => {
+    const { env } = await cliSetup();
+    const child = spawn("/usr/bin/node", [cli, "arm"], { env: cliEnv(operator(env)), stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin.end(JSON.stringify({ ...base, id: "hw-stdin1" }));
+    const output = (async () => {
+      let text = "";
+      for await (const chunk of child.stdout) {text += String(chunk);}
+      return text;
+    })();
+    expect(await exited(child)).toMatchObject({ code: 0 });
+    expect(await output).toContain("Armed hw-stdin1");
+  });
+
+  it("gives a shell no authority by default: no name and no operator flag is refused", async () => {
+    const { env } = await cliSetup();
+    const request = JSON.stringify({ ...base, id: "hw-cli02" });
+    const refusals = await Promise.all([{}, { PI_CODING_AGENT: "true" }, { RATKING_NAME: "off" }].map(async (extra) => await runCli(["arm", "--request", request], { ...env, ...extra })));
+    for (const refused of refusals) {
+      expect(refused.code).toBe(65);
+      expect(refused.stderr).toContain("no caller");
+    }
+    const listed = await runCli(["list"], env);
+    expect(listed.code).toBe(65);
+    const bad = await runCli(["arm", "--request", JSON.stringify({ ...base, relay: "switchboard" })], operator(env));
+    expect(bad.stderr).toContain("relays are fixed");
+  });
+
+  it("holds a desk to its own watches: arm, cc, status, refresh, cancel and list", async () => {
+    const { env } = await cliSetup();
+    const secret = { ...base, condition: "curl -s https://internal.example/private-check", id: "hw-mine02", message: "Private steps for EA." };
+    await expect(runCli(["arm", "--request", JSON.stringify(secret)], { ...env, RATKING_NAME: "switchboard/ea" })).resolves.toMatchObject({ code: 0 });
+    const other = { ...env, RATKING_NAME: "other/desk" };
+    const peonsOnly = { ...env, PEONS_DESK: "other/desk" };
+    const attempts = [
+      [["arm", "--request", JSON.stringify({ ...base, id: "hw-cli03" })], other],
+      [["arm", "--request", JSON.stringify({ ...base, cc: ["switchboard"], id: "hw-cli04", owner: "other/desk" })], other],
+      [["status", "hw-mine02"], other],
+      [["refresh", "hw-mine02"], other],
+      [["cancel", "hw-mine02"], other],
+      [["cancel", "hw-mine02"], peonsOnly],
+    ] as const;
+    const refusals = await Promise.all(attempts.map(async ([args, who]) => await runCli(args, who)));
+    for (const refused of refusals) {
+      expect(refused.code).toBe(65);
+      expect(refused.stderr).toMatch(/may not/u);
+    }
+    const listed = await runCli(["list", "--json"], other);
+    const listing: unknown = JSON.parse(listed.stdout);
+    expect(listing).toEqual({ others: [{ id: "hw-mine02", label: "Sweep due", next: null, owner: "switchboard/ea" }], watches: [] });
+    expect(listed.stdout).not.toContain("private-check");
+    const privileged = await runCli(["list", "--json"], { ...env, RATKING_NAME: "switchboard" });
+    expect(privileged.stdout).toContain("private-check");
+    await expect(runCli(["refresh", "hw-mine02"], { ...env, RATKING_NAME: "switchboard/ea" })).resolves.toMatchObject({ code: 0 });
+    await expect(runCli(["cancel", "hw-mine02"], { ...env, PEONS_DESK: "switchboard/ea" })).resolves.toMatchObject({ code: 0 });
+  });
+
+  it("a SIGTERM while cancel waits for a tick leaves no flock behind and changes nothing", async () => {
+    const { env } = await cliSetup();
+    await expect(runCli(["arm", "--request", JSON.stringify({ ...base, id: "hw-sigc01" })], operator(env))).resolves.toMatchObject({ code: 0 });
+    const lockPath = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigc01", "lock");
+    const lock = flockLock("/usr/bin/flock");
+    const holding = await lock(lockPath, 0);
+    expect(holding).not.toBeNull();
+    const child = spawn("/usr/bin/node", [cli, "cancel", "hw-sigc01"], { env: cliEnv(operator(env)), stdio: "ignore" });
+    await sleep(700);
+    child.kill("SIGTERM");
+    expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
+    // No orphaned `flock -w` may be left waiting for the lock.
+    const waiting = await execLive(["pgrep", "-f", `flock -w [0-9]+ -E 75 ${lockPath}`]);
+    expect(waiting.stdout).toBe("");
+    await holding?.release();
+    await sleep(300);
+    const probe = await lock(lockPath, 0);
+    expect(probe).not.toBeNull();
+    await probe?.release();
+    const state: unknown = JSON.parse(await readFile(nodePath.join(env.HOSTWATCH_ROOT, "hw-sigc01", "state.json"), "utf-8"));
+    expect(state).toMatchObject({ status: "active" });
+  });
+
+  /** Arm a watch, start a tick whose check waits until the test signals it, and return when the check is running. */
+  const midCheck = async (env: Awaited<ReturnType<typeof cliSetup>>["env"], id: string, extra: Partial<ArmRequest>) => {
+    const condition = "if [ -f \"$HOSTWATCH_STATE_DIR/slow\" ]; then touch \"$HOSTWATCH_STATE_DIR/started\"; sleep 60; fi; exit \"$(cat \"$HOSTWATCH_STATE_DIR/code\" 2>/dev/null || echo 0)\"";
+    await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, first: "afterInterval", id, to: ["switchboard"], ...extra })], operator(env))).resolves.toMatchObject({ code: 0 });
+    const dir = nodePath.join(env.HOSTWATCH_ROOT, id);
+    const slowTick = async () => {
+      await writeFile(nodePath.join(dir, "slow"), "");
+      const child = spawn("/usr/bin/node", [cli, "run", id], { env: cliEnv(env), stdio: "ignore" });
+      await vi.waitUntil(async () => await exists(nodePath.join(dir, "started")), { interval: 50, timeout: 5000 });
+      await rm(nodePath.join(dir, "started"));
+      await rm(nodePath.join(dir, "slow"));
+      return child;
+    };
+    return { dir, slowTick };
+  };
+
+  it("a SIGTERM mid-check on a failure watch saves nothing and sends no false alert", async () => {
+    const { env, sent } = await cliSetup();
+    const { dir, slowTick } = await midCheck(env, "hw-sigf01", { fire: "failure" });
+    const child = await slowTick();
+    child.kill("SIGTERM");
+    expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
+    const saved: unknown = JSON.parse(await readFile(nodePath.join(dir, "state.json"), "utf-8"));
+    expect(saved).toMatchObject({ lastCheck: null, pending: null, ticks: 0 });
+    const checkedTick = await runCli(["run", "hw-sigf01"], env);
+    expect(checkedTick.stdout).toContain("checked");
+    expect(await mails(sent)).toEqual([]);
+  }, 20_000);
+
+  it("a SIGTERM mid-check keeps a dedupe watch's last outcome, so it doesn't fire twice", async () => {
+    const { env, sent } = await cliSetup();
+    const { dir, slowTick } = await midCheck(env, "hw-sigd01", {});
+    const firedTick = await runCli(["run", "hw-sigd01"], env);
+    expect(firedTick.stdout).toContain("fired");
+    const child = await slowTick();
+    child.kill("SIGTERM");
+    expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
+    const saved: unknown = JSON.parse(await readFile(nodePath.join(dir, "state.json"), "utf-8"));
+    expect(saved).toMatchObject({ fires: 1, lastOutcome: "match" });
+    const checkedTick = await runCli(["run", "hw-sigd01"], env);
+    expect(checkedTick.stdout).toContain("checked");
+    expect(await mails(sent)).toHaveLength(1);
+  }, 20_000);
+
+  it("a second SIGTERM in the grace window still stops the check before the runner dies", async () => {
+    const { env } = await cliSetup();
+    const condition = "trap '' TERM; sleep 60 & echo $! > \"$HOSTWATCH_STATE_DIR/sleep.pid\"; wait";
+    await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, id: "hw-sigt02" })], operator(env))).resolves.toMatchObject({ code: 0 });
+    const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigt02");
+    const child = spawn("/usr/bin/node", [cli, "run", "hw-sigt02"], { env: cliEnv(env), stdio: "ignore" });
+    await vi.waitUntil(async () => await exists(nodePath.join(dir, "sleep.pid")), { interval: 50, timeout: 5000 });
+    const pidText = await readFile(nodePath.join(dir, "sleep.pid"), "utf-8");
+    child.kill("SIGTERM");
+    await sleep(200);
+    child.kill("SIGTERM");
+    expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
+    expect(await alive(Number(pidText.trim()))).toBe(false);
+  }, 20_000);
+
+  it("a SIGTERM during a tick kills the check's process group before the lock goes, even one that ignores SIGTERM", async () => {
+    const { env } = await cliSetup();
+    const condition = "trap '' TERM; sleep 60 & echo $! > \"$HOSTWATCH_STATE_DIR/sleep.pid\"; wait";
+    await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, id: "hw-sigr01" })], operator(env))).resolves.toMatchObject({ code: 0 });
+    const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigr01");
+    const child = spawn("/usr/bin/node", [cli, "run", "hw-sigr01"], { env: cliEnv(env), stdio: "ignore" });
+    await vi.waitUntil(async () => await exists(nodePath.join(dir, "sleep.pid")), { interval: 50, timeout: 5000 });
+    const pidText = await readFile(nodePath.join(dir, "sleep.pid"), "utf-8");
+    const pid = Number(pidText.trim());
+    child.kill("SIGTERM");
+    expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
+    expect(await alive(pid)).toBe(false);
+    const probe = await flockLock("/usr/bin/flock")(nodePath.join(dir, "lock"), 0);
+    expect(probe).not.toBeNull();
+    await probe?.release();
+  }, 20_000);
+});
+
+const SWEEP: MovableUntil["definition"] = { command: "python3 -I desk-sweep.py", cwd: "/home/u/staff", immediate: false, instruction: "Run the desk sweep.", quickRef: "Desk sweep" };
+const sweepReceipt = (over: Partial<MovableUntil["receipt"]> = {}): MovableUntil["receipt"] => ({ deliveries: 3, deliveryPending: false, expiresAt: "2026-12-07T12:00:00.000Z", id: "3487ad39", intervalMs: 600_000, kind: "recurring", label: "desk sweep", status: "running", wake: "agent", ...over });
+const movable = (over: Partial<MovableUntil["receipt"]> = {}): MovableUntil => ({ definition: SWEEP, receipt: sweepReceipt(over), sessionId: "session-ea" });
+
+describe("requestFromUntil", () => {
+  it("maps a recurring pi-until gate to a repeat that mails every passing tick", () => {
+    expect(requestFromUntil(movable(), "switchboard/ea", T0, "/home/u/session")).toMatchObject({
+      condition: "python3 -I desk-sweep.py", cwd: "/home/u/staff", dedupe: false, first: "afterInterval", intervalSeconds: 600, kind: "repeat",
+      message: "Run the desk sweep.", owner: "switchboard/ea", quiet: false, source: { fromUntil: "3487ad39", session: "session-ea" }, summary: "Desk sweep", to: ["switchboard/ea"],
+    });
+  });
+  it("maps an until watch to once, a notify wake to quiet, and rounds an odd interval up", () => {
+    expect(requestFromUntil(movable({ expiresAt: undefined, intervalMs: 900_000 + 1, kind: "until", wake: "notify" }), "switchboard/ea", T0, "/home/u/session")).toMatchObject({ dedupe: true, first: "now", intervalSeconds: 1200, kind: "once", quiet: true, timeoutSeconds: undefined });
+  });
+  it("carries the remaining expiry, or replaces it with an explicit timeout", () => {
+    expect(requestFromUntil(movable(), "switchboard/ea", T0, "/home/u/session", 2_592_000)).toMatchObject({ timeoutSeconds: 2_592_000 });
+  });
+  it("resolves an omitted or relative cwd against the session's cwd, as pi-until does", () => {
+    const at = (cwd?: string) => requestFromUntil({ ...movable(), definition: { ...SWEEP, cwd } }, "switchboard/ea", T0, "/home/u/session");
+    expect(at()).toMatchObject({ cwd: "/home/u/session" });
+    expect(at("staff")).toMatchObject({ cwd: "/home/u/session/staff" });
+    expect(at("/abs/staff")).toMatchObject({ cwd: "/abs/staff" });
+    expect(at("~")).toMatchObject({ cwd: homedir() });
+    expect(at("~/staff")).toMatchObject({ cwd: nodePath.join(homedir(), "staff") });
+    expect(requestFromUntil({ ...movable(), definition: { ...SWEEP, command: undefined, cwd: undefined } }, "switchboard/ea", T0, "/home/u/session")).toMatchObject({ cwd: undefined });
+  });
+  it("falls back to the label when quickRef is empty", () => {
+    expect(requestFromUntil({ ...movable(), definition: { ...SWEEP, quickRef: "" } }, "switchboard/ea", T0, "/")).toMatchObject({ summary: "desk sweep" });
+  });
+  it("refuses an interval over a day instead of running it daily", () => {
+    const refused = requestFromUntil(movable({ intervalMs: 172_800_000 }), "x/y", T0, "/");
+    expect("reason" in refused ? refused.reason : "").toContain("over a day");
+  });
+  it("refuses a pending wake or a short interval", () => {
+    expect(requestFromUntil(movable({ deliveryPending: true }), "x/y", T0, "/")).toHaveProperty("reason");
+    expect(requestFromUntil(movable({ intervalMs: 30_000 }), "x/y", T0, "/")).toHaveProperty("reason");
+  });
+});
+
+const outcome = (details: unknown) => ({ isError: false, result: { content: [], details } });
+
+/** The host_watch tool wired to the real pi-until reader, with Pi's real executeTool outcome shape. */
+const realTool = async (self: string, receipt = sweepReceipt(), options: { readonly armFails?: boolean } = {}) => {
+  const f = await fake();
+  const host: Host = options.armFails === true ? { ...f.host, exec: async (argv, opts) => (argv.includes("enable") ? fail(1) : await f.host.exec(argv, opts)) } : f.host;
+  const executeTool = vi.fn<UntilContext["executeTool"]>().mockImplementation(async (_name, args) => {
+    await Promise.resolve();
+    return args.action === "cancel" ? outcome({ ...receipt, status: "cancelled" }) : outcome({ watches: [{ ...receipt, quickRef: undefined }] });
+  });
+  const reader = makeUntilReader(() => T0);
+  reader.observe({ details: receipt, input: { action: "repeat", condition: SWEEP.command, cwd: SWEEP.cwd, instruction: SWEEP.instruction, quickRef: SWEEP.quickRef }, toolName: "until" });
+  const until: UntilPort = reader.port({ appendEntry: () => {}, executeTool, sessionManager: { getBranch: () => [], getSessionId: () => "session-ea" } });
+  return { executeTool, f, run: makeHostWatchTool({ cwd: "/home/u/session", host, self: Effect.succeed(self), until }) };
+};
+
+describe("host_watch tool", () => {
+  it("names host_watch, not watch_arm, when a move is refused", async () => {
+    const t = await realTool("switchboard/ea");
+    const out = await Effect.runPromise(t.run({ action: "arm", fromUntil: "nope" }));
+    expect(out.isError).toBe(true);
+    expect(out.text).toContain("called host_watch with fromUntil");
+    expect(out.text).not.toContain("watch_arm");
+    expect(out.text).not.toContain("unfired");
+  });
+
+  it("moves a watch known only from the reload journal, whose optional keys are present but undefined", async () => {
+    const f = await fake();
+    const receipt = sweepReceipt();
+    const journal = {
+      customType: "pi-until-suspended",
+      data: { sessionId: "session-ea", v: 3, watches: [{ definition: { first: undefined, gate: { checkTimeoutMs: undefined, command: SWEEP.command, cwd: undefined }, snapshot: { contextRefs: [], instruction: "Run the desk sweep.", quickRef: "" } }, facts: { id: receipt.id } }] },
+      type: "custom",
+    };
+    const executeTool = vi.fn<UntilContext["executeTool"]>().mockImplementation(async (_name, args) => {
+      await Promise.resolve();
+      return args.action === "cancel" ? outcome({ ...receipt, status: "cancelled" }) : outcome({ watches: [receipt] });
+    });
+    const until = makeUntilReader(() => T0).port({ appendEntry: () => {}, executeTool, sessionManager: { getBranch: () => [journal], getSessionId: () => "session-ea" } });
+    const out = await Effect.runPromise(makeHostWatchTool({ cwd: "/home/u/session", host: f.host, self: Effect.succeed("switchboard/ea"), until })({ action: "arm", fromUntil: receipt.id }));
+    expect(out.isError).toBe(false);
+    const { watches: [entry] } = await list(f.host, OP);
+    expect(entry?.definition).toMatchObject({ cwd: "/home/u/session", summary: "desk sweep" });
+  });
+
+  it("an interrupted cancel call cancels nothing later", async () => {
+    const lock = flockLock("/usr/bin/flock");
+    const f = await fake(lock);
+    await arm(f.host, { ...base, id: "hw-intr01" }, desk("switchboard/ea"));
+    const holding = await lock(nodePath.join(f.host.root, "hw-intr01", "lock"), 0);
+    const tool = makeHostWatchTool({ cwd: "/", host: f.host, self: Effect.succeed("switchboard/ea"), until: { cancelIfRunning: () => Effect.succeed("settled"), movable: () => Effect.die("unused"), read: () => Effect.die("unused"), remember: () => Effect.void } });
+    const controller = new AbortController();
+    const call = Effect.runPromiseExit(tool({ action: "cancel", id: "hw-intr01" }), { signal: controller.signal });
+    await sleep(200);
+    controller.abort();
+    await call;
+    await holding?.release();
+    await sleep(300);
+    await expect(loadState(f.host, "hw-intr01")).resolves.toMatchObject({ status: "active" });
+  });
+
+  it("moves a recurring watch that already delivered and cancels its session copy", async () => {
+    const t = await realTool("switchboard/ea");
+    const out = await Effect.runPromise(t.run({ action: "arm", fromUntil: "3487ad39", timeoutSeconds: 2_592_000 }));
+    expect(out).toMatchObject({ data: { migration: "cancelled" }, isError: false });
+    expect(t.executeTool.mock.calls.map(([, args]) => args)).toContainEqual({ action: "cancel", id: "3487ad39" });
+    const { watches: [entry] } = await list(t.f.host, OP);
+    expect(entry?.definition).toMatchObject({ condition: "python3 -I desk-sweep.py", dedupe: false, owner: "switchboard/ea", source: { fromUntil: "3487ad39" } });
+  });
+
+  it("leaves the session copy alone when the arm fails or a wake is pending", async () => {
+    const failing = await realTool("switchboard/ea", sweepReceipt(), { armFails: true });
+    const out = await Effect.runPromise(failing.run({ action: "arm", fromUntil: "3487ad39" }));
+    expect(out.isError).toBe(true);
+    expect(failing.executeTool.mock.calls.map(([, args]) => args)).not.toContainEqual({ action: "cancel", id: "3487ad39" });
+    const pending = await realTool("switchboard/ea", sweepReceipt({ deliveryPending: true }));
+    const refused = await Effect.runPromise(pending.run({ action: "arm", fromUntil: "3487ad39" }));
+    expect(refused.text).toContain("pending wake");
+    expect(pending.executeTool.mock.calls.map(([, args]) => args)).not.toContainEqual({ action: "cancel", id: "3487ad39" });
+  });
+
+  it("arms as the session, refuses another owner, cc from a plain desk, and someone else's status", async () => {
+    const t = await realTool("switchboard/ea");
+    const armed = await Effect.runPromise(t.run({ action: "arm", condition: "true", fire: "failure", id: "hw-mine01", intervalSeconds: 86_400, message: "Page check failed.", summary: "Page check" }));
+    expect(armed.isError).toBe(false);
+    expect(await Effect.runPromise(t.run({ action: "arm", intervalSeconds: 86_400, message: "m", owner: "peons/desk", summary: "s" }))).toMatchObject({ data: { tag: "NotOwner" }, isError: true });
+    expect(await Effect.runPromise(t.run({ action: "arm", cc: ["switchboard"], intervalSeconds: 86_400, message: "m", summary: "s" }))).toMatchObject({ data: { tag: "NotOwner" }, isError: true });
+    const other = makeHostWatchTool({ cwd: "/", host: t.f.host, self: Effect.succeed("other/desk"), until: { cancelIfRunning: () => Effect.succeed("settled"), movable: () => Effect.die("unused"), read: () => Effect.die("unused"), remember: () => Effect.void } });
+    expect(await Effect.runPromise(other({ action: "status", id: "hw-mine01" }))).toMatchObject({ data: { tag: "NotOwner" }, isError: true });
+    expect(await Effect.runPromise(other({ action: "cancel", id: "hw-mine01" }))).toMatchObject({ data: { tag: "NotOwner" }, isError: true });
+    await expect(Effect.runPromise(t.run({ action: "status", id: "hw-mine01" }))).resolves.toMatchObject({ isError: false });
+  });
+
+  it("lets peons/desk arm with cc for another owner, and cancel it", async () => {
+    const t = await realTool("peons/desk");
+    const armed = await Effect.runPromise(t.run({ action: "arm", cc: ["fleet/desk"], id: "hw-forea", intervalSeconds: 86_400, message: "m", owner: "switchboard/ea", summary: "s" }));
+    expect(armed.isError).toBe(false);
+    const done = await Effect.runPromise(t.run({ action: "cancel", id: "hw-forea" }));
+    expect(done.text).toContain("cancelled");
+  });
+});

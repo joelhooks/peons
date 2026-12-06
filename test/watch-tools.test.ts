@@ -34,6 +34,19 @@ const inspection: typeof WatchStatus.Type = {
 };
 const acknowledge = { state: "armed" as const, watchId };
 
+/** A receipt exactly as pi-until's toReceipt builds it in memory, undefined optional keys included. */
+const untilReceipt = ({ expiresAt, kind, wake }: { readonly expiresAt: string | undefined; readonly kind: string; readonly wake: "agent" | "notify" }) => ({
+  attempts: 0, contextRefs: undefined, defect: undefined, deliveries: 0, deliveryPending: false, expiresAt, finishedAt: undefined,
+  id: localId, intervalMs: 60_000, kind, label: "Old watch", lastCheckKilled: undefined, lastCheckedAt: undefined, lastExitCode: undefined,
+  missedTicks: 0, nextDueAt: "2026-01-01T00:01:00.000Z", quickRef: undefined, reloads: 0, startedAt: "2026-01-01T00:00:00.000Z", status: "running", wake,
+});
+/** Pi's AgentToolCallOutcome for a nested ctx.executeTool call. */
+const piOutcome = (name: string, args: unknown, details: unknown) => ({
+  isError: false,
+  result: { content: [{ text: "ok", type: "text" }], details },
+  toolCall: { arguments: args, id: "call-1", name, type: "toolCall" },
+});
+
 const fixture = ({ arm = () => Effect.succeed(acknowledge), branch = [], clock = () => now, expire = true, settled = false, wake = "agent" }: {
   readonly arm?: WatchHostPort["arm"];
   readonly branch?: ReturnType<UntilContext["sessionManager"]["getBranch"]>;
@@ -43,13 +56,13 @@ const fixture = ({ arm = () => Effect.succeed(acknowledge), branch = [], clock =
   readonly wake?: "agent" | "notify";
 } = {}) => {
   const entries = [...branch];
-  const receipt = { deliveries: 0, deliveryPending: false, ...(expire ? { expiresAt: "2026-01-01T00:04:00.000Z" } : {}), id: localId, intervalMs: 60_000, kind: wake === "notify" ? "until" : "recurring", label: "Old watch", status: "running", wake };
+  const receipt = untilReceipt({ expiresAt: expire ? "2026-01-01T00:04:00.000Z" : undefined, kind: wake === "notify" ? "until" : "recurring", wake });
   let polls = 0;
-  const executeTool = vi.fn<UntilContext["executeTool"]>().mockImplementation(async (_name, args) => {
+  const executeTool = vi.fn<UntilContext["executeTool"]>().mockImplementation(async (name, args) => {
     await Promise.resolve();
-    if (args.action === "cancel") {return { details: { ...receipt, status: "cancelled" } };}
+    if (args.action === "cancel") {return piOutcome(name, args, { ...receipt, status: "cancelled" });}
     polls += 1;
-    return { details: { watches: settled && polls > 1 ? [{ ...receipt, status: "satisfied" }] : [receipt] } };
+    return piOutcome(name, args, { watches: settled && polls > 1 ? [{ ...receipt, status: "satisfied" }] : [receipt] });
   });
   const host = {
     arm: vi.fn(arm),
@@ -71,6 +84,26 @@ const fixture = ({ arm = () => Effect.succeed(acknowledge), branch = [], clock =
 };
 
 const move = { fromUntil: localId };
+
+describe("the until list as Pi really returns it", () => {
+  it("reads details under result and keeps present-but-undefined receipt keys", async () => {
+    // The refusal a desk hit: Pi's executeTool resolves { toolCall, result: { content, details }, isError },
+    // and pi-until receipts carry expiresAt/quickRef keys whose value is undefined.
+    const f = fixture({ expire: false });
+    f.observe(curl);
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...move, timeoutSeconds: 240 }));
+    expect(out.text).not.toContain("did not return live receipts");
+    expect(out).toMatchObject({ data: { migration: "cancelled" }, isError: false });
+  });
+
+  it("skips an undecodable receipt instead of refusing the whole list", async () => {
+    const f = fixture();
+    f.observe(curl);
+    f.executeTool.mockImplementationOnce(async (name, args) => await Promise.resolve(piOutcome(name, args, { watches: [{ id: "zzz", status: 7 }, untilReceipt({ expiresAt: "2026-01-01T00:04:00.000Z", kind: "recurring", wake: "agent" })] })));
+    const out = await Effect.runPromise(f.tools.watch_arm(move));
+    expect(out).toMatchObject({ isError: false });
+  });
+});
 
 describe("pi-until conversion", () => {
   it("maps an explicit curl GET status comparison", () => {
