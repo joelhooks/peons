@@ -1,30 +1,33 @@
-// One sweep at a time, by flock(1). The sweep re-executes itself under `flock --nonblock` on the lock
-// file; the kernel drops the lock when the process dies, so a crash, OOM kill or reboot can never
-// leave a stale lock behind, and an empty or garbled lock file means nothing.
+// One sweep at a time, locked on a file descriptor this process owns.
+//
+// Node has no flock(2), so we open the lock file ourselves and hand that descriptor to flock(1) as
+// fd 3. flock(2) locks the open file description, which this process shares with the child; when
+// flock(1) exits the lock stays held through our descriptor, and the kernel drops it when this
+// process dies, however it dies. No wrapper process stands between systemd's signals and the sweep,
+// and an empty or garbled lock file means nothing.
+import { closeSync, openSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
-export const LOCK_HELD_ENV = "UPSTREAM_WATCH_LOCK_HELD";
 /** Exit code when another sweep holds the lock (EX_TEMPFAIL). */
 export const LOCK_BUSY = 75;
 
-/**
- * Returns null when this process already runs under the lock (carry on). Otherwise runs `argv`
- * under the lock and returns its exit code, or LOCK_BUSY if another holder has it.
- */
-export const runUnderLock = (lockPath: string, argv: readonly string[]): number | null => {
-  if (process.env[LOCK_HELD_ENV] === lockPath) {
-    return null;
+export type Lock = { readonly held: true; readonly fd: number } | { readonly held: false };
+
+export const acquireLock = (lockPath: string): Lock => {
+  const fd = openSync(lockPath, "a");
+  const result = spawnSync("flock", ["--nonblock", "--conflict-exit-code", String(LOCK_BUSY), "3"], { stdio: ["ignore", "ignore", "inherit", fd] });
+  if (result.status === 0) {
+    return { fd, held: true };
   }
-  const [command, ...rest] = argv;
-  if (command === undefined) {
-    throw new Error("runUnderLock needs a command");
+  closeSync(fd);
+  if (result.status === LOCK_BUSY) {
+    return { held: false };
   }
-  const result = spawnSync("flock", ["--nonblock", "--conflict-exit-code", String(LOCK_BUSY), lockPath, command, ...rest], {
-    env: { ...process.env, [LOCK_HELD_ENV]: lockPath },
-    stdio: "inherit",
-  });
-  if (result.error !== undefined) {
-    throw result.error;
+  throw new Error(`flock failed on ${lockPath}: ${result.error?.message ?? `exit ${String(result.status)}`}`);
+};
+
+export const releaseLock = (lock: Lock) => {
+  if (lock.held) {
+    closeSync(lock.fd);
   }
-  return result.status ?? 1;
 };

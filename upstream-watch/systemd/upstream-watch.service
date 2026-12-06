@@ -4,28 +4,38 @@ Documentation=file://%h/.local/share/upstream-watch/peons/upstream-watch/README.
 # User-manager ordering: GitHub, Mischief and Rat King keys all lease from agent-secrets.
 Wants=agent-secrets.service
 After=agent-secrets.service
-# Retry a failed run (say, a catch-up run right after boot) at most 3 times in 6 hours.
+# A restartable failure (1, 2, 5, 6) is retried at most 3 times in 6 hours.
 StartLimitIntervalSec=6h
 StartLimitBurst=3
 
 [Service]
 Type=oneshot
+# Fenced like sloat-worker-scope's workers, but as this unit's own cgroup, so stop and timeout
+# signals reach the sweep directly (a transient scope would escape the unit's kill).
+Slice=fleet-workers.slice
+MemoryHigh=6G
+MemoryMax=8G
+MemorySwapMax=0
+TasksMax=512
+Nice=10
+# Scratch on disk, never /tmp (RAM on Sloat).
+Environment=TMPDIR=%h/.cache/fleet-workers/tmp/upstream-watch
+ExecStartPre=/usr/bin/mkdir -p %h/.cache/fleet-workers/tmp/upstream-watch
 # Signs Mischief peon runs and desk mail as peons/desk.
 Environment=PEONS_DESK=peons/desk
-# Rat King refuses self-mail, so notes for peons/desk itself are signed with this name.
-# peons/upstream-watch needs provisioning by a Rat King operator; until then those notes fail loudly (exit 3).
+# Rat King refuses self-mail, so notes for peons/desk itself are signed with this name, always quiet.
 Environment=UPSTREAM_WATCH_SELF_AS=peons/upstream-watch
 Environment=PATH=%h/.local/share/mise/installs/node/24/bin:%h/.local/bin:/usr/local/bin:/usr/bin
 # install.sh points this link at the peons checkout that should run.
 WorkingDirectory=%h/.local/share/upstream-watch/peons
-# The whole sweep runs fenced in fleet-workers.slice, with scratch on disk (never /tmp).
-# sweep.ts takes its own flock on ~/.local/state/upstream-watch/sweep.lock.
-ExecStart=%h/Code/joelhooks/dark-wizard/scripts/sloat-worker-scope --name upstream-watch -- node upstream-watch/sweep.ts
-# The sweep stops starting peons at 2.5h and each peon times out at 30 min, so it ends by about 3h10m.
+# sweep.ts takes its own flock on ~/.local/state/upstream-watch/sweep.lock (exit 75 if held).
+ExecStart=node upstream-watch/sweep.ts
+# The sweep stops starting peons at 2.5h and each peon times out at 30 min: done by about 3h10m.
 TimeoutStartSec=4h
 Restart=on-failure
 RestartSec=20min
-# 75 = another sweep holds the lock: not a failure worth retrying.
-RestartPreventExitStatus=75
+# Restart only when a retry can help: 1 (died before the checkpoint), 2 (page unverified),
+# 5 and 6 (unreadable repos). A queued note (4), nothing judged (7), lock held (75) and config
+# errors (78) wait for the next day or a human; retrying them would only repeat work.
+RestartPreventExitStatus=4 7 75 78
 SuccessExitStatus=75
-Nice=10

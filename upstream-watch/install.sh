@@ -13,6 +13,9 @@ ln -sfn "$checkout" "$HOME/.local/share/upstream-watch/peons"
 for unit in upstream-watch.service upstream-watch.timer; do
   ln -sfn "$checkout/upstream-watch/systemd/$unit" "$HOME/.config/systemd/user/$unit"
 done
+# The CLI desks use to report what they took.
+mkdir -p "$HOME/.local/bin"
+ln -sfn "$HOME/.local/share/upstream-watch/peons/upstream-watch/upstream-watch" "$HOME/.local/bin/upstream-watch"
 systemctl --user daemon-reload
 systemctl --user enable --now upstream-watch.timer
 systemctl --user list-timers upstream-watch.timer --no-pager
