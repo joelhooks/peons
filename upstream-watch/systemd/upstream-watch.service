@@ -28,14 +28,15 @@ Environment=UPSTREAM_WATCH_SELF_AS=peons/upstream-watch
 Environment=PATH=%h/.local/share/mise/installs/node/24/bin:%h/.local/bin:/usr/local/bin:/usr/bin
 # install.sh points this link at the peons checkout that should run.
 WorkingDirectory=%h/.local/share/upstream-watch/peons
-# sweep.ts takes its own flock on ~/.local/state/upstream-watch/sweep.lock (exit 75 if held).
+# sweep.ts takes its own flock on ~/.local/state/upstream-watch/sweep.flock (exit 75 if held; lock.ts).
 ExecStart=node upstream-watch/sweep.ts
 # The sweep stops starting peons at 2.5h and each peon times out at 30 min: done by about 3h10m.
 TimeoutStartSec=4h
 Restart=on-failure
 RestartSec=20min
-# Restart only when a retry can help: 1 (died before the checkpoint), 2 (page unverified),
-# 5 and 6 (unreadable repos). A queued note (4), nothing judged (7), lock held (75) and config
-# errors (78) wait for the next day or a human; retrying them would only repeat work.
-RestartPreventExitStatus=4 7 75 78
+# Restart only when a retry can help: 1 (died before the checkpoint) and 2 (page unverified; the
+# judged work is queued). Everything else waits for tomorrow's sweep, so a bad repo or a GitHub
+# outage can't stack duplicate sections. The table and the precedence live in exits.ts; a test
+# checks this line against it.
+RestartPreventExitStatus=4 5 6 7 75 78
 SuccessExitStatus=75

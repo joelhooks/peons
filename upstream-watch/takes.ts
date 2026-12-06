@@ -71,8 +71,19 @@ export const addItems = (takes: Takes, input: { repo: string; sweepId: string; d
   return added;
 };
 
-/** A link a desk may attach: https, no credentials, no secret-looking query parameters. */
+const SECRETISH = /token|secret|password|passwd|key|sig|signature|auth|credential|session|code/iu;
+
+/** The stored form of a link: what URL parsing makes of it. */
+export const normalizeLink = (raw: string) => new URL(raw).href;
+
+/** A link a desk may attach: https, no credentials, no secret-looking query or fragment parameters. */
 export const checkLink = (raw: string): string | null => {
+  if (/[\s\u0000-\u001F\u007F]/u.test(raw)) {
+    return "the link must not contain spaces or control characters";
+  }
+  if (raw.length > 2000) {
+    return "the link is longer than 2000 characters";
+  }
   let url: URL;
   try {
     url = new URL(raw);
@@ -86,9 +97,12 @@ export const checkLink = (raw: string): string | null => {
     return "the link must not carry a username or password";
   }
   for (const key of url.searchParams.keys()) {
-    if (/token|secret|password|passwd|key|sig|signature|auth|credential/iu.test(key)) {
+    if (SECRETISH.test(key)) {
       return `the link carries a credential-looking query parameter (${key})`;
     }
+  }
+  if (url.hash.includes("=") && [...new URLSearchParams(url.hash.slice(1)).keys()].some((k) => SECRETISH.test(k))) {
+    return "the link carries a credential-looking fragment";
   }
   return null;
 };
@@ -136,20 +150,38 @@ export const applyTook = (takes: Takes, input: TookInput) => {
   if (item === undefined) {
     return;
   }
-  const event: TakeEvent = { at: input.at, by: input.by, status: input.status as TakeStatus, ...(input.link === undefined ? {} : { link: input.link }), ...(input.note === undefined ? {} : { note: input.note }) };
+  const event: TakeEvent = { at: input.at, by: input.by, status: input.status as TakeStatus, ...(input.link === undefined ? {} : { link: normalizeLink(input.link) }), ...(input.note === undefined ? {} : { note: input.note }) };
   item.history.push(event);
   item.status = event.status;
   item.by = event.by;
   item.at = event.at;
-  if (event.link !== undefined) {
+  // Each record states the item's current link and note; a stale "load it" link must not survive
+  // a move from taken to declined or open.
+  if (event.link === undefined) {
+    delete item.link;
+  } else {
     item.link = event.link;
   }
-  if (event.note !== undefined) {
+  if (event.note === undefined) {
+    delete item.note;
+  } else {
     item.note = event.note;
   }
 };
 
 // ---------- the inbox: records made while a sweep holds the lock ----------
+const parseTook = (raw: unknown): TookInput => {
+  const o = raw as Record<string, unknown>;
+  const str = (k: string) => (typeof o[k] === "string" ? (o[k]) : undefined);
+  const [repo, id, status, by, at] = ["repo", "id", "status", "by", "at"].map(str);
+  if (repo === undefined || id === undefined || status === undefined || by === undefined || at === undefined) {
+    throw new Error("missing repo, id, status, by or at");
+  }
+  const link = str("link");
+  const note = str("note");
+  return { at, by, id, repo, status, ...(link === undefined ? {} : { link }), ...(note === undefined ? {} : { note }) };
+};
+
 export const inboxDir = (state: string) => nodePath.join(state, "took-inbox");
 
 export const queueTook = (state: string, input: TookInput) => {
@@ -160,7 +192,11 @@ export const queueTook = (state: string, input: TookInput) => {
   renameSync(nodePath.join(dir, `${name}.tmp`), nodePath.join(dir, name));
 };
 
-/** Apply queued records in order (caller holds the lock). Returns how many applied and refusals. */
+/**
+ * Apply queued records in order (caller holds the lock). Returns how many applied and refusals.
+ * A file that won't parse is moved to took-inbox/bad/ and reported, so one bad file can't stop
+ * every later sweep.
+ */
 export const drainInbox = (state: string, takes: Takes): { applied: number; refused: string[] } => {
   const dir = inboxDir(state);
   if (!existsSync(dir)) {
@@ -170,7 +206,15 @@ export const drainInbox = (state: string, takes: Takes): { applied: number; refu
   const refused: string[] = [];
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".json")).toSorted()) {
     const path = nodePath.join(dir, file);
-    const input = JSON.parse(readFileSync(path, "utf-8")) as TookInput;
+    let input: TookInput;
+    try {
+      input = parseTook(JSON.parse(readFileSync(path, "utf-8")));
+    } catch (error) {
+      mkdirSync(nodePath.join(dir, "bad"), { recursive: true });
+      renameSync(path, nodePath.join(dir, "bad", file));
+      refused.push(`${file}: unreadable, moved to took-inbox/bad (${String(error).slice(0, 120)})`);
+      continue;
+    }
     const bad = checkTook(takes, input);
     if (bad === null) {
       applyTook(takes, input);

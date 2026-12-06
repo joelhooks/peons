@@ -24,10 +24,16 @@ export interface PendingItem {
 }
 
 export interface Trouble {
+  /** Failed sweeps in a row, counted at most once per TROUBLE_GAP_MS. */
   readonly count: number;
   readonly since: string;
   readonly why: string;
+  /** When the count last went up. Absent on records written before it existed. */
+  readonly last?: string;
 }
+
+/** A retry or a manual re-run within this window doesn't count as another failed sweep. */
+export const TROUBLE_GAP_MS = 12 * 3_600_000;
 
 export interface State {
   version: 2;
@@ -70,7 +76,9 @@ export const trouble = (map: Record<string, Trouble>, repo: string, now: string,
     return next;
   }
   const old = map[repo];
-  next[repo] = { count: (old?.count ?? 0) + 1, since: old?.since ?? now, why };
+  const lastAt = old?.last ?? old?.since;
+  const counts = old === undefined || lastAt === undefined || Date.parse(now) - Date.parse(lastAt) >= TROUBLE_GAP_MS;
+  next[repo] = { count: (old?.count ?? 0) + (counts ? 1 : 0), last: counts ? now : (old?.last ?? now), since: old?.since ?? now, why };
   return next;
 };
 
@@ -89,3 +97,36 @@ export const settle = (state: State): State => {
   }
   return { ...state, pending, repos };
 };
+
+/** Queue a quiet read behind a repo's undelivered work, folding into a trailing quiet marker. */
+export const queueQuiet = (state: State, repo: string, next: Cursor, sweepId: string) => {
+  const marker: PendingItem = { entry: null, mail: "none", next, published: true, repo, sweepId, switchboard: "none" };
+  const last = state.pending.findLastIndex((p) => p.repo === repo);
+  if (last !== -1 && state.pending[last]?.entry === null) {
+    state.pending[last] = marker;
+  } else {
+    state.pending.push(marker);
+  }
+};
+
+/**
+ * Add a sweep's section. While an earlier section is still unpublished (its run's page didn't
+ * verify and this is the retry), fold into it instead of stacking a second section: the retry's
+ * view replaces that section's unqueued entries (unjudged repos it tried again) and its unreadable
+ * list. Queued entries stay as they were.
+ */
+export const addSection = (state: State, section: SweepEntry) => {
+  const open = state.unpublished.at(-1);
+  if (open === undefined || open.id !== section.id) {
+    state.unpublished.push(section);
+    return;
+  }
+  const queued = (repo: string) => state.pending.some((p) => p.sweepId === open.id && p.repo === repo && p.entry !== null);
+  const fresh = new Set(section.repos.map((r) => r.repo));
+  const kept = open.repos.filter((r) => queued(r.repo) || !fresh.has(r.repo));
+  const merged: SweepEntry = { ...open, ...section, at: open.at, repos: [...kept, ...section.repos], window: open.window };
+  state.unpublished[state.unpublished.length - 1] = merged;
+};
+
+/** The section id a sweep writes to: the open unpublished section's, if a retry, else its own. */
+export const sectionIdFor = (state: State, sweepId: string) => state.unpublished.at(-1)?.id ?? sweepId;

@@ -42,24 +42,29 @@ upstream-watch add anomalyco/hex --title "…" --why "…"   # an item found out
 - Statuses: `open`, `in-progress`, `taken`, `declined`. Links must be https, with no username, password or credential-looking query parameters.
 - `--by` defaults to `RATKING_NAME`.
 - Each record re-renders the page at once.
-- If a sweep is running, the record is queued and applied when the sweep finishes.
+- `took` waits up to a minute for another writer. If a sweep is running, the record is queued and the sweep applies it before it finishes.
+- Text that starts with "-" goes in `--flag=value` form: `--note="- shipped"`.
 - Off Sloat, mail peons/desk the same fields and it records them.
 
 ## Exit codes (the sweep)
 
-| Code | Meaning | Unit restarts? |
-| --- | --- | --- |
-| 0 | ok | |
-| 1 | failed before the checkpoint | yes |
-| 2 | page not verified (work stays queued) | yes |
-| 4 | a note failed and stays queued | no |
-| 5 | some repos unreadable | yes |
-| 6 | every repo unreadable: alarm | yes |
-| 7 | nothing could be judged | no |
-| 75 | another sweep holds the lock | no (counts as success) |
-| 78 | config error: mail signer missing or keyless, or the page isn't ours | no |
+The table lives in `exits.ts`; a test checks the unit's `RestartPreventExitStatus` against it.
 
-The unit retries at most 3 times in 6 hours.
+| Code | Meaning | Restarts? | Kind |
+| --- | --- | --- | --- |
+| 0 | ok | | |
+| 1 | crashed before the checkpoint; nothing saved | yes | |
+| 2 | page not verified; judged work is queued and the retry republishes it | yes | partial |
+| 4 | a desk note failed for a transient reason; it stays queued | no | partial |
+| 5 | some repos unreadable; their bookmarks stay, tomorrow retries | no | partial |
+| 6 | ALARM: every repo unreadable (GitHub or token outage) | no | |
+| 7 | repos moved but none could be judged; tomorrow retries | no | partial |
+| 75 | another writer holds the lock (counts as success) | no | |
+| 78 | mail signer missing or keyless, or the page isn't ours | no | config |
+
+- **Restarts:** only 1 and 2, at most 3 times in 6 hours. Unreadable repos and judge failures wait for tomorrow, so a bad repo can't stack duplicate sections. A retry after code 2 writes into the same unpublished section rather than adding one.
+- **When several apply:** 6 beats 78 beats 2 beats 5 beats 7 beats 4, so a missing signer never hides an outage. The log lists every outcome.
+- **"Stuck since" counters** rise at most once per 12 hours, so retries and manual re-runs can't use up the 3 tries.
 
 ## Files
 
@@ -81,6 +86,9 @@ The unit retries at most 3 times in 6 hours.
 - Logs: `~/.local/state/upstream-watch/sweep.log`, plus `journalctl --user -u upstream-watch.service`.
 - Receipts: `~/.local/state/upstream-watch/sweeps/<id>/receipt.json`
 - Hold a desk's mail once (it was told by hand): `["owner/repo", ...]` in `~/.local/state/upstream-watch/held-once.json`.
-- One writer at a time: the sweep and the CLI lock `sweep.lock` on their own file descriptor (`lock.ts`), so the kernel drops it when the process dies.
+- **One writer at a time.** The sweep and the CLI flock `sweep.flock` on their own file descriptor (`lock.ts`), so the kernel drops the lock when the process dies.
+  - Never `sweep.lock`: 1cd4ea6's sweep treats that file as a pid file, and an empty one silences it for good.
+  - The new code respects a running 1cd4ea6 sweep, and clears an empty `sweep.lock`.
+- **Took inbox.** Whoever takes the lock applies records queued in `took-inbox/` first. The sweep applies them again just before it lets go, on every exit path. An unreadable record moves to `took-inbox/bad/`.
 
 Mischief calls and desk mail are signed `peons/desk` (`PEONS_DESK`). Notes to peons/desk itself are signed `peons/upstream-watch`, which rats-nest is provisioning; until it exists those notes stay queued and the sweep exits 78.

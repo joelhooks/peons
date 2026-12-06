@@ -12,6 +12,8 @@ import type { Takes } from "./takes.ts";
 export const WIKI = process.env.WIKI_DIR ?? nodePath.join(homedir(), "Code", "joelhooks", "joelclaw-wiki");
 export const PAGE_PATH = "upstream";
 export const PAGE_URL = `https://brain.joelclaw.com/${PAGE_PATH}/`;
+/** Where the written page is checked. Tests point this at a local server over WIKI_DIR. */
+const VERIFY_URL = process.env.UPSTREAM_WATCH_VERIFY_URL ?? PAGE_URL;
 
 export const writeAtomic = (path: string, text: string) => {
   mkdirSync(nodePath.dirname(path), { recursive: true });
@@ -69,7 +71,7 @@ export const publish = async (html: string, checkedId: string, log: (...parts: u
   }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const res = await fetch(`${PAGE_URL}?v=${encodeURIComponent(checkedId)}`, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
+      const res = await fetch(`${VERIFY_URL}?v=${encodeURIComponent(checkedId)}`, { cache: "no-store", signal: AbortSignal.timeout(20_000) });
       const text = await res.text();
       if (res.status === 200 && text.includes(`data-checked="${checkedId}"`)) {
         return "ok";

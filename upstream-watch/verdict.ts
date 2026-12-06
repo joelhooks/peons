@@ -4,6 +4,7 @@
 //   names changed source files that really are in this sweep's diff (not docs or notes);
 // - Switchboard hears only about such validated breaks, or a new repo appearing in a watched org,
 //   which is a fact read from GitHub, not from the judge.
+import { SKIP_PATCH } from "./evidence.ts";
 
 export interface Verdict {
   readonly headline: string;
@@ -41,7 +42,10 @@ export const parseVerdict = (text: string): Verdict | null => {
   return null;
 };
 
-const NOT_SOURCE = /(?:^|\/)(?:docs?|\.github|\.changeset)\/|(?:^|\/)(?:CHANGELOG|README|LICENSE|AGENTS|CONTRIBUTING)[^/]*$|\.(?:md|mdx|txt|rst)$/iu;
+const DOCS = /(?:^|\/)(?:docs?|\.github|\.changeset)\/|(?:^|\/)(?:CHANGELOG|README|LICENSE|AGENTS|CONTRIBUTING)[^/]*$|\.(?:md|mdx|txt|rst)$/iu;
+// Lockfiles, snapshots, images and generated or vendored code: the judge never saw their patches
+// (SKIP_PATCH), so it can't have found a break in them.
+const NOT_SOURCE = { test: (f: string) => DOCS.test(f) || SKIP_PATCH.test(f) };
 
 export interface Decision {
   /** Wake the owning desk (still forced quiet on the self-signed path). */

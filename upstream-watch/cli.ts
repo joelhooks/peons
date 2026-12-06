@@ -5,25 +5,29 @@
 //   upstream-watch add <owner/repo> --title "…" [--why "…"] [--desk <desk>]       (an item found outside a sweep)
 //   upstream-watch backfill                                                       (items for findings already on the page)
 //
-// Writes go under the sweep's lock. If a sweep holds it, a `took` record is queued in the state dir
-// and the sweep applies it when it finishes; nothing is lost. A change re-renders the page at once.
+// Text starting with "-" goes in --flag=value form: --note="- shipped".
+//
+// Writes go under the sweep's lock (lock.ts). Whoever holds the lock first applies records queued in
+// took-inbox/. `took` waits up to a minute for another CLI; if a sweep holds the lock longer, the
+// record is queued and the sweep applies it before it lets go. A change re-renders the page at once.
 // Exit codes: 0 ok (or queued) · 2 saved but the page didn't verify · 64 refused · 75 lock busy (add/backfill).
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import nodePath from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { acquireLock, releaseLock } from "./lock.ts";
+import { RATKING_NAME } from "./mail.ts";
 import type { RepoEntry } from "./page.ts";
 import { normalizeDigest, publish, renderFrom } from "./publish.ts";
 import { migrate } from "./settle.ts";
-import { addItems, applyTook, checkTook, loadTakes, queueTook, saveTakes } from "./takes.ts";
-import type { TookInput } from "./takes.ts";
+import { addItems, applyTook, checkTook, drainInbox, loadTakes, queueTook, saveTakes } from "./takes.ts";
+import type { Takes, TookInput } from "./takes.ts";
 
-const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
+const HERE = import.meta.dirname;
 const STATE = process.env.UPSTREAM_WATCH_STATE ?? nodePath.join(homedir(), ".local", "state", "upstream-watch");
 const TAKES = nodePath.join(STATE, "takes.json");
+const TOOK_WAIT_SECONDS = Number(process.env.UPSTREAM_WATCH_TOOK_WAIT ?? "60");
 const readJson = (path: string): unknown => (existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : null);
 const say = (line: string) => {
   process.stdout.write(`${line}\n`);
@@ -33,27 +37,34 @@ const fail = (line: string, code = 64): never => {
   process.exit(code);
 };
 
-const { positionals, values } = parseArgs({
-  allowPositionals: true,
-  options: {
-    by: { type: "string" },
-    desk: { type: "string" },
-    link: { type: "string" },
-    note: { type: "string" },
-    open: { default: false, type: "boolean" },
-    repo: { type: "string" },
-    status: { type: "string" },
-    title: { type: "string" },
-    why: { type: "string" },
-  },
-});
+const parsed = (() => {
+  try {
+    return parseArgs({
+      allowPositionals: true,
+      options: {
+        by: { type: "string" },
+        desk: { type: "string" },
+        link: { type: "string" },
+        note: { type: "string" },
+        open: { default: false, type: "boolean" },
+        repo: { type: "string" },
+        status: { type: "string" },
+        title: { type: "string" },
+        why: { type: "string" },
+      },
+    });
+  } catch (error) {
+    return fail(`${error instanceof Error ? error.message : String(error)}. For text starting with "-", use the --flag=value form, like --note="- shipped".`);
+  }
+})();
+const { positionals, values } = parsed;
 const [command, ...rest] = positionals;
 
 /** Re-render the page from saved state; the sweep's own state is read, never written. */
-const rerender = async (reason: string): Promise<number> => {
+const rerender = async (reason: string, takes: Takes): Promise<number> => {
   const watch = (readJson(nodePath.join(HERE, "watchlist.json")) ?? { orgs: [], repos: [] }) as { orgs: string[]; repos: string[] };
   const checkedId = `${reason}-${new Date().toISOString().replaceAll(/[:.]/gu, "-")}`;
-  const html = renderFrom({ checkedId, digest: normalizeDigest(readJson(nodePath.join(STATE, "digest.json"))), sources: [...watch.orgs, ...watch.repos], state: migrate(readJson(nodePath.join(STATE, "state.json"))), takes: loadTakes(TAKES) });
+  const html = renderFrom({ checkedId, digest: normalizeDigest(readJson(nodePath.join(STATE, "digest.json"))), sources: [...watch.orgs, ...watch.repos], state: migrate(readJson(nodePath.join(STATE, "state.json"))), takes });
   const result = await publish(html, checkedId, (...parts) => {
     process.stderr.write(`${parts.map(String).join(" ")}\n`);
   });
@@ -61,13 +72,26 @@ const rerender = async (reason: string): Promise<number> => {
   return result === "ok" ? 0 : 2;
 };
 
-const withLock = async (f: () => Promise<number>): Promise<number> => {
-  const lock = acquireLock(nodePath.join(STATE, "sweep.lock"));
+/** Run `f` under the lock with the inbox applied first. -1 when the lock stayed busy. */
+const withLock = async (waitSeconds: number, f: (takes: Takes) => Promise<number>): Promise<number> => {
+  mkdirSync(STATE, { recursive: true });
+  const lock = acquireLock(STATE, waitSeconds);
   if (!lock.held) {
     return -1;
   }
   try {
-    return await f();
+    const takes = loadTakes(TAKES);
+    const drained = drainInbox(STATE, takes);
+    if (drained.applied > 0) {
+      say(`applied ${drained.applied} queued record(s) first`);
+    }
+    for (const why of drained.refused) {
+      process.stderr.write(`upstream-watch: queued record refused: ${why}\n`);
+    }
+    if (drained.applied > 0 || drained.refused.length > 0) {
+      saveTakes(TAKES, takes);
+    }
+    return await f(takes);
   } finally {
     releaseLock(lock);
   }
@@ -76,28 +100,27 @@ const withLock = async (f: () => Promise<number>): Promise<number> => {
 const took = async () => {
   const [repo, id] = rest;
   if (repo === undefined || id === undefined || values.status === undefined) {
-    fail("usage: upstream-watch took <owner/repo> <id> --status taken|declined|in-progress|open [--link https://…] [--note \"…\"] [--by <desk>]");
+    return fail("usage: upstream-watch took <owner/repo> <id> --status taken|declined|in-progress|open [--link https://…] [--note \"…\"] [--by <desk>]");
   }
   const by = values.by ?? process.env.UPSTREAM_WATCH_BY ?? process.env.RATKING_NAME ?? "";
-  const input: TookInput = { at: new Date().toISOString(), by, id: id ?? "", repo: repo ?? "", status: values.status ?? "", ...(values.link === undefined ? {} : { link: values.link }), ...(values.note === undefined ? {} : { note: values.note }) };
+  const input: TookInput = { at: new Date().toISOString(), by, id, repo, status: values.status, ...(values.link === undefined ? {} : { link: values.link }), ...(values.note === undefined ? {} : { note: values.note }) };
   const bad = checkTook(loadTakes(TAKES), input);
   if (bad !== null) {
-    fail(bad);
+    return fail(bad);
   }
-  const code = await withLock(async () => {
-    const takes = loadTakes(TAKES);
+  const code = await withLock(TOOK_WAIT_SECONDS, async (takes) => {
     const again = checkTook(takes, input);
     if (again !== null) {
-      fail(again);
+      return fail(again);
     }
     applyTook(takes, input);
     saveTakes(TAKES, takes);
     say(`recorded ${input.id} (${input.repo}) as ${input.status} by ${input.by}`);
-    return await rerender("took");
+    return await rerender("took", takes);
   });
   if (code === -1) {
     queueTook(STATE, input);
-    say(`a sweep is running; queued ${input.id} as ${input.status}. The sweep records it and updates the page when it finishes.`);
+    say(`a sweep is running; queued ${input.id} as ${input.status}. The sweep records it and updates the page before it finishes.`);
     return 0;
   }
   return code;
@@ -114,33 +137,36 @@ const list = () => {
   return 0;
 };
 
+interface Owners { routes: { match: string; desk: string }[] }
+const routeOf = (owners: Owners, repo: string) => owners.routes.find((r) => (r.match.endsWith("*") ? repo.startsWith(r.match.slice(0, -1)) : repo === r.match));
+
 const add = async () => {
   const [repo] = rest;
-  if (repo === undefined || values.title === undefined || !/^[\w.-]+\/[\w.-]+$/u.test(repo)) {
-    fail('usage: upstream-watch add <owner/repo> --title "…" [--why "…"] [--desk <desk>]');
+  const title = (values.title ?? "").trim();
+  if (repo === undefined || title === "" || !/^[\w.-]+\/[\w.-]+$/u.test(repo)) {
+    return fail('usage: upstream-watch add <owner/repo> --title "…" [--why "…"] [--desk <desk>]');
   }
-  const owners = readJson(nodePath.join(HERE, "owners.json")) as { routes: { match: string; desk: string }[] };
-  const route = owners.routes.find((r) => (r.match.endsWith("*") ? (repo ?? "").startsWith(r.match.slice(0, -1)) : repo === r.match));
-  const desk = values.desk ?? route?.desk ?? "peons/desk";
-  const code = await withLock(async () => {
-    const takes = loadTakes(TAKES);
-    const [item] = addItems(takes, { at: new Date().toISOString(), desk, items: [{ title: values.title ?? "", why: values.why ?? "" }], repo: repo ?? "", sweepId: "manual" });
+  const desk = values.desk ?? routeOf(readJson(nodePath.join(HERE, "owners.json")) as Owners, repo)?.desk ?? "peons/desk";
+  if (!RATKING_NAME.test(desk)) {
+    return fail("--desk must be a Rat King name like phone-apps/phone-apps-desk");
+  }
+  const code = await withLock(0, async (takes) => {
+    const [item] = addItems(takes, { at: new Date().toISOString(), desk, items: [{ title, why: values.why ?? "" }], repo, sweepId: "manual" });
     saveTakes(TAKES, takes);
     say(`added ${item?.id ?? "?"} for ${desk}`);
-    return await rerender("add");
+    return await rerender("add", takes);
   });
-  return code === -1 ? fail("a sweep holds the lock; try again when it finishes", 75) : code;
+  return code === -1 ? fail("another writer holds the lock; try again when it finishes", 75) : code;
 };
 
 /** One item per worth-taking finding already on the page that has none yet. */
 const backfill = async () => {
-  const owners = readJson(nodePath.join(HERE, "owners.json")) as { routes: { match: string; desk: string }[] };
-  const code = await withLock(async () => {
-    const takes = loadTakes(TAKES);
+  const owners = readJson(nodePath.join(HERE, "owners.json")) as Owners;
+  const code = await withLock(0, async (takes) => {
     let added = 0;
     for (const sweep of normalizeDigest(readJson(nodePath.join(STATE, "digest.json")))) {
       for (const r of sweep.repos as RepoEntry[]) {
-        const route = owners.routes.find((o) => (o.match.endsWith("*") ? r.repo.startsWith(o.match.slice(0, -1)) : r.repo === o.match));
+        const route = routeOf(owners, r.repo);
         const already = takes.items.some((i) => i.repo === r.repo && i.sweepId === sweep.id);
         if (route === undefined || already || r.judged !== "peon" || r.takeScore < 2 || /^no\b/iu.test(r.affects.trim())) {
           continue;
@@ -152,9 +178,9 @@ const backfill = async () => {
     }
     saveTakes(TAKES, takes);
     say(`${added} item(s) added`);
-    return added > 0 ? await rerender("backfill") : 0;
+    return added > 0 ? await rerender("backfill", takes) : 0;
   });
-  return code === -1 ? fail("a sweep holds the lock; try again when it finishes", 75) : code;
+  return code === -1 ? fail("another writer holds the lock; try again when it finishes", 75) : code;
 };
 
 const commands: Record<string, () => number | Promise<number>> = { add, backfill, list, took };

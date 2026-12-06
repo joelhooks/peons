@@ -15,6 +15,9 @@ export interface Send {
 
 export type Planned = { readonly ok: true; readonly send: Send } | { readonly ok: false; readonly kind: "config"; readonly why: string };
 
+/** A Rat King name: lowercase segments joined by at most one slash. */
+export const RATKING_NAME = /^[a-z0-9][a-z0-9._-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{0,63})?$/u;
+
 /** Who signs a note to `to`, and whether it may wake. */
 export const planSend = (input: { to: string; desk: string; selfAs: string; summary: string; body: string; wake: boolean }): Planned => {
   if (input.to !== input.desk) {
@@ -22,6 +25,9 @@ export const planSend = (input: { to: string; desk: string; selfAs: string; summ
   }
   if (input.selfAs === "" || input.selfAs === input.desk) {
     return { kind: "config", ok: false, why: `the note is for ${input.desk} itself, Rat King refuses self-mail, and UPSTREAM_WATCH_SELF_AS is unset` };
+  }
+  if (!RATKING_NAME.test(input.selfAs)) {
+    return { kind: "config", ok: false, why: `UPSTREAM_WATCH_SELF_AS (${JSON.stringify(input.selfAs.slice(0, 80))}) is not a Rat King name like peons/upstream-watch` };
   }
   // The self-signed path never wakes.
   return { ok: true, send: { as: input.selfAs, body: input.body, quiet: true, summary: input.summary, to: input.to } };
@@ -39,7 +45,7 @@ export const ratkingRunner: Runner = async (argv) =>
   });
 
 // Refusals that mean the signer itself is wrong; retrying will not help.
-const CONFIG_REFUSALS = /^(?:NoIdentity|UnknownName|NotConfigured|NameRetired|Retired|IdentityUnavailable)\b/u;
+export const CONFIG_REFUSALS = /^(?:NoIdentity|UnknownName|NotConfigured|NameRetired|Retired|IdentityUnavailable|Usage|InvalidNames?|Unauthorized|Expired|Self)\b/u;
 
 export type Delivered = { readonly ok: true; readonly detail: string } | { readonly ok: false; readonly kind: "config" | "transient"; readonly detail: string };
 

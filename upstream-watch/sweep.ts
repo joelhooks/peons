@@ -19,27 +19,28 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import nodePath from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { evidenceDoc, readMovement } from "./evidence.ts";
 import type { Movement, RepoInfo } from "./evidence.ts";
 import { connect } from "./github.ts";
-import { LOCK_BUSY, acquireLock } from "./lock.ts";
+import { codeOf, pickExit } from "./exits.ts";
+import type { ExitName } from "./exits.ts";
+import { LOCK_BUSY, acquireLock, releaseLock } from "./lock.ts";
 import { deliver, planSend, ratkingRunner } from "./mail.ts";
 import { pacific } from "./page.ts";
-import type { RepoEntry, SweepEntry, Unreadable } from "./page.ts";
+import type { RepoEntry, Unreadable } from "./page.ts";
 import { connectPeons } from "./peons.ts";
 import { PAGE_PATH, PAGE_URL, WIKI, normalizeDigest, publish, renderFrom, writeAtomic } from "./publish.ts";
 import type { Peons } from "./peons.ts";
-import { hasPending, migrate, readCursorOf, settle, trouble } from "./settle.ts";
+import { addSection, hasPending, migrate, queueQuiet, readCursorOf, sectionIdFor, settle, trouble } from "./settle.ts";
 import type { PendingItem, State } from "./settle.ts";
 import { addItems, drainInbox, loadTakes, saveTakes } from "./takes.ts";
 import type { TakeItem, Takes } from "./takes.ts";
 import { decide, parseVerdict } from "./verdict.ts";
 import type { Verdict } from "./verdict.ts";
 
-const HERE = nodePath.dirname(fileURLToPath(import.meta.url));
+const HERE = import.meta.dirname;
 const STATE = process.env.UPSTREAM_WATCH_STATE ?? nodePath.join(homedir(), ".local", "state", "upstream-watch");
 process.env.PEONS_DESK ??= "peons/desk";
 const DESK = process.env.PEONS_DESK;
@@ -239,6 +240,8 @@ const sweep = async (): Promise<number> => {
   const statePath = nodePath.join(STATE, "state.json");
   const digestPath = nodePath.join(STATE, "digest.json");
   let state: State = migrate(readJson(statePath));
+  // A retry after an unverified page writes into that run's still-unpublished section.
+  const sectionId = sectionIdFor(state, sweepId);
   let digest = normalizeDigest(readJson(digestPath));
   const heldOnce = new Set((readJson(HELD_ONCE) as string[] | null) ?? []);
   const takesPath = nodePath.join(STATE, "takes.json");
@@ -248,11 +251,6 @@ const sweep = async (): Promise<number> => {
       saveTakes(takesPath, takes);
     }
   };
-  const drained = DRY ? { applied: 0, refused: [] } : drainInbox(STATE, takes);
-  if (drained.applied > 0 || drained.refused.length > 0) {
-    log(`applied ${drained.applied} queued took record(s)`, drained.refused);
-    saveAll();
-  }
   const held = new Set([...HELD, ...heldOnce]);
   const lookback = new Date(started - Number(args["lookback-days"]) * 86_400_000).toISOString();
   const sources = [...watch.orgs, ...watch.repos];
@@ -296,7 +294,7 @@ const sweep = async (): Promise<number> => {
         moved.push({ m: movement, next, since: cursor?.checkedAt ?? lookback });
       } else if (hasPending(state, name)) {
         // Queue behind undelivered work so the bookmark never jumps it.
-        state.pending.push({ entry: null, mail: "none", next, published: true, repo: name, switchboard: "none", sweepId });
+        queueQuiet(state, name, next, sectionId);
       } else {
         state.repos[name] = next;
       }
@@ -348,10 +346,10 @@ const sweep = async (): Promise<number> => {
       // Actionable: a desk owns it, the judge says it's worth taking, and it touches something we run.
       if (route !== null && verdict.takeScore >= 2 && !/^no\b/iu.test(verdict.affects.trim())) {
         const items = verdict.takes.length > 0 ? verdict.takes : [{ title: verdict.take, why: verdict.headline }];
-        const added = addItems(takes, { at: nowIso, desk: route.desk, items, repo: name, sweepId });
+        const added = addItems(takes, { at: nowIso, desk: route.desk, items, repo: name, sweepId: sectionId });
         log(`take items for ${name}: ${added.map((i) => i.id).join(", ")}`);
       }
-      state.pending.push({ entry, mail: note === "wake" || note === "quiet" ? "todo" : "none", next, published: false, repo: name, switchboard: decision.switchboard ? "todo" : "none", sweepId });
+      state.pending.push({ entry, mail: note === "wake" || note === "quiet" ? "todo" : "none", next, published: false, repo: name, sweepId: sectionId, switchboard: decision.switchboard ? "todo" : "none" });
       continue;
     }
     state.judgeTrouble = trouble(state.judgeTrouble, name, nowIso, judged.why);
@@ -366,14 +364,14 @@ const sweep = async (): Promise<number> => {
     state.judgeTrouble = trouble(state.judgeTrouble, name, nowIso, null);
     const entry: RepoEntry = { ...base, ...unjudgedEntry(m), breaksUs: false, judged: "fallback", note: "none", stuck: `Stuck since ${pacific(t.since)}: judging failed ${t.count} times (${judged.why}). Moved on unjudged; the evidence is kept in the sweep's state dir.` };
     sectionRepos.push(entry);
-    state.pending.push({ entry, mail: "none", next, published: false, repo: name, switchboard: m.isNewRepo ? "todo" : "none", sweepId });
+    state.pending.push({ entry, mail: "none", next, published: false, repo: name, sweepId: sectionId, switchboard: m.isNewRepo ? "todo" : "none" });
   }
   const firstSince = moved.map((x) => x.since).toSorted()[0];
   if (sectionRepos.length > 0 || unreadable.length > 0) {
     const heldHere = sectionRepos.filter((r) => r.note === "held");
-    state.unpublished.push({
+    addSection(state, {
       at: nowIso,
-      id: sweepId,
+      id: sectionId,
       ...(heldHere.length > 0 ? { note: `${heldHere.map((r) => r.repo.split("/")[1] ?? r.repo).join(", ")}: their desks were already told by hand, so no note` } : {}),
       repos: sectionRepos,
       reposChecked: targets.length,
@@ -407,10 +405,10 @@ const sweep = async (): Promise<number> => {
   log(`publish ${PAGE_URL}: ${published}`);
   if (published === "not-ours") {
     log(`refusing to overwrite ${WIKI}/{static,build}/${PAGE_PATH}/index.html: it isn't an upstream-watch page`);
-    return 78;
+    return codeOf("config");
   }
   if (published === "unverified") {
-    return 2;
+    return codeOf("unpublished");
   }
   digest = [...state.unpublished.toReversed(), ...digest].slice(0, 90);
   writeAtomic(digestPath, `${JSON.stringify(digest, null, 2)}\n`);
@@ -470,43 +468,77 @@ const sweep = async (): Promise<number> => {
   const before = { ...state.repos };
   state = settle(state);
   save();
-  const late = drainInbox(STATE, takes);
-  if (late.applied > 0 || late.refused.length > 0) {
-    log(`applied ${late.applied} took record(s) queued during the sweep`, late.refused);
-    saveAll();
-    log(`re-publish after took records: ${await publish(renderFrom({ checkedId: `${sweepId}-took`, digest, sources, state, takes }), `${sweepId}-took`, log)}`);
-  }
   const advanced = Object.keys(state.repos).filter((r) => state.repos[r] !== before[r]).length;
   const unjudged = sectionRepos.filter((r) => r.judged === "fallback").length;
   const receipt = { advanced, at: nowIso, desk: DESK, github: { calls: gh.calls(), remaining: gh.remaining() }, judged: sectionRepos.length - unjudged, mail: mailLog, model: MODEL, moved: moved.length, page: { result: published, url: PAGE_URL }, queued: state.pending.length, reposChecked: targets.length, sweepId, unjudged, unreadable: unreadable.map((u) => u.repo) };
   writeFileSync(nodePath.join(dir, "receipt.json"), `${JSON.stringify(receipt, null, 2)}\n`);
   log(`sweep ${sweepId} done`, receipt);
-  if (configError) {
-    return 78;
-  }
+  // Every outcome is logged; the exit code reports the one that ranks first (exits.ts).
+  const outcomes = new Set<ExitName>();
   if (targets.length > 0 && unreadable.length === targets.length) {
+    outcomes.add("all-unreadable");
     log("ALARM: every repo was unreadable");
-    return 6;
+  } else if (unreadable.length > 0) {
+    outcomes.add("some-unreadable");
   }
-  if (unreadable.length > 0) {
-    return 5;
+  if (configError) {
+    outcomes.add("config");
   }
   if (moved.length > 0 && unjudged === moved.length) {
-    return 7;
+    outcomes.add("none-judged");
   }
-  return transient ? 4 : 0;
+  if (transient) {
+    outcomes.add("mail-queued");
+  }
+  if (outcomes.size > 0) {
+    log(`outcomes: ${[...outcomes].join(", ")}`);
+  }
+  return pickExit(outcomes);
+};
+
+/** Apply took records queued while we held the lock, and re-render if any changed the page. */
+const finishInbox = async (): Promise<"none" | "ok" | "unverified" | "not-ours"> => {
+  const takesPath = nodePath.join(STATE, "takes.json");
+  const takes = loadTakes(takesPath);
+  const drained = drainInbox(STATE, takes);
+  if (drained.applied === 0 && drained.refused.length === 0) {
+    return "none";
+  }
+  log(`applied ${drained.applied} queued took record(s)`, drained.refused);
+  saveTakes(takesPath, takes);
+  if (drained.applied === 0) {
+    return "none";
+  }
+  const watch = readJson(nodePath.join(HERE, "watchlist.json")) as Watchlist;
+  const checkedId = `took-${new Date().toISOString().replaceAll(/[:.]/gu, "-")}`;
+  const html = renderFrom({ checkedId, digest: normalizeDigest(readJson(nodePath.join(STATE, "digest.json"))), sources: [...watch.orgs, ...watch.repos], state: migrate(readJson(nodePath.join(STATE, "state.json"))), takes });
+  const result = await publish(html, checkedId, log);
+  log(`re-publish after took records: ${result}`);
+  return result;
 };
 
 // ---------- entry ----------
 mkdirSync(STATE, { recursive: true });
-const lock = acquireLock(nodePath.join(STATE, "sweep.lock"));
+const lock = acquireLock(STATE);
 if (!lock.held) {
-  log("another sweep holds the lock; standing down");
+  log(lock.by === "legacy-sweep" ? "an older (1cd4ea6) sweep is running; standing down" : "another writer holds the lock; standing down");
   process.exit(LOCK_BUSY);
 }
 try {
   process.exitCode = await sweep();
 } catch (error) {
   log("sweep failed before finishing; queued work and bookmarks are as last saved", String(error));
-  process.exitCode = 1;
+  process.exitCode = codeOf("crash");
+} finally {
+  if (!DRY) {
+    try {
+      const page = await finishInbox();
+      if ((page === "unverified" || page === "not-ours") && process.exitCode === 0) {
+        process.exitCode = codeOf(page === "unverified" ? "unpublished" : "config");
+      }
+    } catch (error) {
+      log("applying queued took records failed; they stay queued", String(error));
+    }
+  }
+  releaseLock(lock);
 }

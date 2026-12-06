@@ -25,7 +25,9 @@ const files: Files = {
         try {
           return await readFile(path);
         } catch (error) {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+            return null;
+          }
           throw error;
         }
       },
@@ -50,14 +52,18 @@ export const connectPeons = async (cwd: string): Promise<Peons> => {
   const configPath = nodePath.join(homedir(), ".config", "peons", "config.json");
   let mischiefHost: string | undefined;
   try {
-    mischiefHost = (JSON.parse(await readFile(configPath, "utf8")) as { mischiefHost?: string }).mischiefHost;
+    mischiefHost = (JSON.parse(await readFile(configPath, "utf-8")) as { mischiefHost?: string }).mischiefHost;
   } catch {
     mischiefHost = undefined;
   }
   const env = liveEnv(process.env, "upstream-watch", mischiefHost === undefined ? {} : { mischiefHost });
-  if (env instanceof Prompt) throw new Error(env.message);
+  if (env instanceof Prompt) {
+    throw new Error(env.message);
+  }
   const desk = process.env.PEONS_DESK;
-  if (desk === undefined || desk === "") throw new Error("PEONS_DESK is not set; the timer sets it to peons/desk");
+  if (desk === undefined || desk === "") {
+    throw new Error("PEONS_DESK is not set; the timer sets it to peons/desk");
+  }
   const catalog = await Effect.runPromise(loadCatalog(ROOT));
   const host = liveRunHost({ audience: env.audience, endpoint: env.endpoint, fetch, signer: leasedSigner(env.secretName) });
   const tools = makeTools({ catalog, cwd, desk: Effect.succeed(desk), files, host: Effect.succeed(host) });

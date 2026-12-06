@@ -61,13 +61,23 @@ const itemLine = (i: TakeItem) => {
 
 const itemsBlock = (items: readonly TakeItem[]) => (items.length === 0 ? "" : `<ul class="takes">${items.map(itemLine).join("")}</ul>`);
 
-const openBlock = (items: readonly TakeItem[]) => {
-  const open = items.filter((i) => i.status === "open" || i.status === "in-progress").toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
-  return open.length === 0
-    ? `<div class="open"><h4>Open: nothing waiting to be taken</h4></div>`
-    : `<div class="open"><h4>Open: ${open.length} thing${open.length === 1 ? "" : "s"} worth taking, not yet taken</h4><ul>${open
-        .map((i) => `<li><a href="#sweep-${esc(i.sweepId)}">${esc(i.repo)}</a> → ${esc(i.desk)}: ${itemLine(i).replace(/^<li[^>]*>/u, "").replace(/<\/li>$/u, "")}</li>`)
-        .join("")}</ul><p class="meta">Desks report back with <code>upstream-watch took &lt;repo&gt; &lt;id&gt; --status taken|declined|in-progress [--link https://…]</code> on Sloat, or by mail to peons/desk.</p></div>`;
+/**
+ * Every take item, at the top, never aged out: open and in-progress first, then taken and declined
+ * with who, when and the load link. Each links to its sweep section when that section is on the
+ * page, else to the repo on GitHub (items added by hand have no sweep).
+ */
+const takesBlock = (items: readonly TakeItem[], sweepIds: ReadonlySet<string>) => {
+  const where = (i: TakeItem) => (sweepIds.has(i.sweepId) ? `#sweep-${i.sweepId}` : `https://github.com/${i.repo}`);
+  const line = (i: TakeItem) => `<li id="take-${esc(i.id)}"><a href="${esc(where(i))}">${esc(i.repo)}</a> → ${esc(i.desk)}: ${itemLine(i).replace(/^<li[^>]*>/u, "").replace(/<\/li>$/u, "")}</li>`;
+  const newest = (a: TakeItem, b: TakeItem) => (b.at ?? b.createdAt).localeCompare(a.at ?? a.createdAt);
+  const open = items.filter((i) => i.status === "open" || i.status === "in-progress").toSorted(newest);
+  const closed = items.filter((i) => i.status === "taken" || i.status === "declined").toSorted(newest);
+  const head =
+    open.length === 0
+      ? `<h4>Open: nothing waiting to be taken</h4>`
+      : `<h4>Open: ${open.length} thing${open.length === 1 ? "" : "s"} worth taking, not yet taken</h4><ul>${open.map(line).join("")}</ul>`;
+  const done = closed.length === 0 ? "" : `<h4>Taken and declined (${closed.length})</h4><ul>${closed.map(line).join("")}</ul>`;
+  return `<div class="open">${head}${done}<p class="meta">Desks report back with <code>upstream-watch took &lt;repo&gt; &lt;id&gt; --status taken|declined|in-progress [--link https://…]</code> on Sloat, or by mail to peons/desk.</p></div>`;
 };
 
 const repoBlock = (r: RepoEntry, items: readonly TakeItem[]) => {
@@ -132,7 +142,7 @@ a{color:inherit;text-decoration-color:var(--dim)}p{margin:.35rem 0}.lede{font-st
 </style></head><body ${PAGE_MARKER} data-checked="${esc(input.checkedId)}">
 <h1>Upstream watch</h1>
 <p class="meta">What ${input.sources.map(esc).join(", ")} shipped, read once a day by peons. Newest sweep on top; a sweep where nothing moved adds no section. Last checked ${esc(pacific(input.checkedAt))}, ${input.reposChecked} repos. Owning desks get notes; they decide what to take.</p>
-${openBlock(input.takes)}
+${takesBlock(input.takes, new Set(input.sweeps.map((sw) => sw.id)))}
 ${input.sweeps.map((s) => sweepBlock(s, input.takes)).join("\n")}
 </body></html>
 `;
