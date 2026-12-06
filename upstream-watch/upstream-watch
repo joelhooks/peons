@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# upstream-watch CLI: record what desks took from upstream. install.sh links this into ~/.local/bin.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec node "$here/cli.ts" "$@"

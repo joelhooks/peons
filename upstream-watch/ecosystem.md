@@ -1,0 +1,23 @@
+# What our fleet runs that an upstream change could touch
+
+This is context for the peon that judges each upstream repo. Every line says where it comes from. Keep it short; add a line when a desk adopts something new.
+
+## Our stack
+
+- We build TypeScript on Node 24 and pnpm, with Effect v4 for the hard parts, XState v6 for lifecycles, and Alchemy for infra (rat-stack, `dark-wizard/STACK.md`). SST, OpenAuth and Pulumi-based tools are adjacent, not things we deploy.
+- Agents: Pi (our Flowing Pi fork), Claude Code, Codex and opencode, installed with mise on Sloat and other fleet hosts. Models reach them through cliproxy.
+- Peons run on Mischief, our durable plan host; desks talk over Rat King mail.
+
+## Things we run that came from, or track, anomalyco
+
+- **hex → Jex.** Jex, Joel's dictation app, is built from the private `joelhooks/hex-joel`, which started as a fork of `anomalyco/hex`. Upstream hex changes may need merging into hex-joel. `transcribe.cpp` is hex's transcription engine. Owner: phone-apps desk.
+- **opencode.** Installed fleet-wide by mise. Changes to its CLI, config, plugins, server API or providers can change how it behaves for us. `models.dev` is the model catalog opencode reads. Owner: peons desk.
+- **opentui, psychoscript.** opencode's TUI framework and scripting layer; watched by the peons desk for patterns and reuse.
+- **rift.** Worktree and clone tooling; the fleet uses `rift` (our rules warn that `rift gc` can delete untracked work). Owner: fleet-compute desk.
+- **browse, browser-control, terminal-control.** Agent browser and terminal control; our agent-browser desk runs a comparable stack (a private Helium fork with CDP and an MCP server). Owner: agent-browser desk.
+- **deadbolt.** Secrets tooling; compare with our agent-secrets and Lockjaw (secret-cell desk).
+- **bellhop.** Compare with our front-desk support tooling (front-desk desk).
+- **nightmail, crypt.** Mail tooling; compare with Postshiba, the mail provider drovr sends through.
+- **phonecall.** Compare with the joelclaw voice agent and `call-joel`.
+
+Everything else in the org, we don't run. Judge those only on whether there is an idea, pattern or library worth taking.

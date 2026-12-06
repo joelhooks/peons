@@ -22,6 +22,7 @@
     "lint": "oxlint src bin extensions test",
     "typecheck": "effect-tsrs diagnostics --project tsconfig.json --strict && effect-tsrs diagnostics --project tsconfig.src.json --strict",
     "typecheck:tsc": "tsc --noEmit",
+    "typecheck:upstream-watch": "tsc --noEmit -p upstream-watch/tsconfig.json",
     "typecheck:fast": "tsrs --noEmit -p tsconfig.json"
   },
   "dependencies": {

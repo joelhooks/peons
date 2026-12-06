@@ -1,0 +1,10 @@
+[Unit]
+Description=Upstream watch: run the sweep once a day
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 America/Los_Angeles
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
