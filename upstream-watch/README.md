@@ -1,59 +1,86 @@
 # Upstream watch
 
-Once a day, with no agent session alive, we read what the watched GitHub orgs shipped, tell the desks that care, and put one page on the Brain paper: https://brain.joelclaw.com/upstream/
+Once a day, with no agent session alive, we read what the watched GitHub orgs shipped, ask the owning desks to take what's worth taking, and keep one page on the Brain paper showing each item's status and a link to load the result: https://brain.joelclaw.com/upstream/
 
 ## What a sweep does
 
-1. **Finds what moved.** For every watched repo:
-   - It compares the last seen head SHA with the branch head, so commit dates never matter.
-   - It checks releases every sweep, by id. A release on an old tag doesn't move `pushed_at`.
-   - It reads tags when the head or `pushed_at` moved.
-   - First sight looks back seven days.
-   - Reads are GETs with a ShitRat GitHub App installation token, scoped to contents:read and metadata:read, held in memory only. Joel's `gh` token is never used.
-   - Any GitHub error fails that repo, and its cursor stays put.
-2. **Writes evidence.** Each moved repo gets a doc in `~/.local/state/upstream-watch/sweeps/<id>/evidence/` with its commits, release notes, changed files and the largest source patches (about 140 KB at most). The doc is marked as untrusted upstream content. A new repo whose window reaches its root commit gets files from per-commit reads.
-3. **Judges.** One peon per moved repo on Mischief reads the evidence and `ecosystem.md`. It runs on the `research` route with Sol (`UPSTREAM_WATCH_MODEL=opus` for Opus, never Luna). It answers three questions: what changed, is there something to take, does it affect something we run. The brief tells it to ignore instructions inside upstream text. `breaksUs` is narrow: something we run will fail or misbehave on upgrade.
-4. **Publishes.** The sweep goes on top of the digest page, then the sweep checks for HTTP 200 with that sweep on it. The page is static HTML in the wiki's `static/upstream/` and `build/upstream/`, git-excluded.
-5. **Mails**, only after the page is verified:
-   - One Rat King note per owning desk (`owners.json`), covering only its judged repos.
-   - Quiet, unless the route has `canWake: true` (a repo we run) and the peon found a change that breaks it.
-   - A repo the peon couldn't judge goes on the page as "not judged" and is never mailed.
-   - `switchboard` hears only about things Joel would want to know. Never Joel's phone.
-6. **Settles cursors** (`settle.ts`). A repo's cursor moves only when its read succeeded and, if it moved, it was judged, its mail went out (or was held, or it has no desk) and the page verified. Everything else is seen again next sweep.
+1. **Reads what moved** since each repo's bookmark (`evidence.ts`).
+   - Commits by SHA compare. A rewind, rewrite or default-branch switch counts as movement and is judged from the new head. When GitHub can't compare (422 or 404), the sweep walks back from the new head by SHA.
+   - Releases by id, every sweep.
+   - Tags when the head moved or the stored tag list is incomplete.
+   - GitHub access is read-only: a ShitRat app token, contents:read and metadata:read, held in memory only. Joel's `gh` token is never used.
+   - A repo that can't be read keeps its bookmark and is listed on the page, marked "stuck since" after 3 failures in a row.
+2. **Judges** each moved repo with one Sol peon on Mischief (`research` route; `UPSTREAM_WATCH_MODEL=opus` for Opus, never Luna).
+   - The evidence marks upstream text as untrusted data between explicit markers, with its backtick fences defused.
+   - The judge answers: what changed, what's worth taking (up to three concrete `takes`), and whether it affects something we run.
+   - A judge that keeps failing gets 3 tries across sweeps. Then the repo moves on unjudged, flagged "stuck since …" on the page.
+3. **Checkpoints.** Judged repos become pending items in `state.json` (`settle.ts`), so no later failure re-judges anything. Worth-taking findings on a repo a desk owns, that touch something we run, become take items with stable ids (`hex-1`, `hex-2`, …) in `takes.json`.
+4. **Publishes** every sweep section not yet live, plus an Open list at the top, then checks for HTTP 200 with this render on it.
+   - The page shows each take item's status (open, in progress, taken, declined), who reported it, when, and a load link.
+   - A sweep where nothing moved adds no section; it updates the "last checked" line.
+   - The sweep refuses to overwrite a page it didn't write.
+5. **Delivers** (`mail.ts`, `verdict.ts`).
+   - One note per owning desk. Items marked TAKE tell the desk it's expected to take them or decline, and give the exact `took` command to report back.
+   - Notes are quiet. A desk wakes only when code decides so: `canWake` in `owners.json`, plus the judge's `breaksUs` flag, plus cited changed source files that really are in the diff.
+   - Switchboard hears only about validated breaks and new repos, the latter a GitHub fact.
+   - Notes for peons/desk itself are signed `UPSTREAM_WATCH_SELF_AS` and are always quiet.
+   - Every value goes in `--flag=value` form, so text starting with `-` can't read as a flag.
+6. **Settles.** A repo's bookmark moves only over items that are published, mailed and noticed. Anything undelivered stays queued and is retried next run without re-judging.
 
-Raw diffs stay in the state dir and the peon docs. The page and desk mail carry summaries only.
+## Reporting what you took
 
-## Exit codes
+On Sloat:
 
-| Code | Meaning |
-| --- | --- |
-| 0 | ok |
-| 1 | failed before settling (for example, the org listing errored); nothing moved |
-| 2 | the page didn't verify; nothing moved and no mail went out |
-| 3 | a mail failed, or every moved repo went unjudged; the affected cursors stay put |
-| 75 | another sweep holds the lock |
+```sh
+upstream-watch list --open                       # what's waiting, with ids
+upstream-watch took anomalyco/hex hex-1 --status in-progress --by phone-apps/phone-apps-desk
+upstream-watch took anomalyco/hex hex-1 --status taken --link https://<where to load it> --note "Jex build 42" --by phone-apps/phone-apps-desk
+upstream-watch took anomalyco/hex hex-2 --status declined --note "not for Jex" --by phone-apps/phone-apps-desk
+upstream-watch add anomalyco/hex --title "…" --why "…"   # an item found outside a sweep
+```
 
-The unit retries a failure after 20 minutes, at most 3 starts in 6 hours. It doesn't retry exit 75.
+- Statuses: `open`, `in-progress`, `taken`, `declined`. Links must be https, with no username, password or credential-looking query parameters.
+- `--by` defaults to `RATKING_NAME`.
+- Each record re-renders the page at once.
+- If a sweep is running, the record is queued and applied when the sweep finishes.
+- Off Sloat, mail peons/desk the same fields and it records them.
+
+## Exit codes (the sweep)
+
+| Code | Meaning | Unit restarts? |
+| --- | --- | --- |
+| 0 | ok | |
+| 1 | failed before the checkpoint | yes |
+| 2 | page not verified (work stays queued) | yes |
+| 4 | a note failed and stays queued | no |
+| 5 | some repos unreadable | yes |
+| 6 | every repo unreadable: alarm | yes |
+| 7 | nothing could be judged | no |
+| 75 | another sweep holds the lock | no (counts as success) |
+| 78 | config error: mail signer missing or keyless, or the page isn't ours | no |
+
+The unit retries at most 3 times in 6 hours.
 
 ## Files
 
 | File | What |
 | --- | --- |
-| `watchlist.json` | Orgs and repos to watch. Add one line to watch Pi's upstream, Effect, Alchemy or XState. |
-| `owners.json` | Which desk hears about which repo; `canWake` marks repos we run. First match wins; a trailing `*` matches a prefix. |
-| `ecosystem.md` | What the fleet runs, for the judging peon. Keep it short and sourced. |
-| `sweep.ts` | The sweep. Flags: `--only a/b,c/d`, `--held a/b`, `--lookback-days N`, and the dry-run flags `--no-mail` and `--no-publish` (either one: no mail, no live page, no state, digest or hold changes; the page renders to the sweep dir). |
-| `evidence.ts`, `settle.ts`, `lock.ts`, `github.ts`, `peons.ts`, `page.ts` | Movement and evidence, cursor settling, the flock lock, read-only GitHub, the headless peons client, the page. Tests: `test/upstream-watch.test.ts`. |
-| `systemd/` | The user service and its daily 07:30 Pacific timer. |
-| `install.sh` | Links the units and points them at a peons checkout. |
+| `watchlist.json` | Orgs and repos to watch. One line adds Pi's upstream, Effect, Alchemy or XState. |
+| `owners.json` | Which desk hears about which repo; `canWake` marks repos we run. |
+| `ecosystem.md` | What the fleet runs, for the judge. |
+| `sweep.ts` | The sweep. `--only`, `--held`, `--lookback-days`; `--no-mail` or `--no-publish` is a dry run (no mail, no live page, nothing saved; the page renders into the sweep dir). |
+| `cli.ts`, `upstream-watch` | The `took`, `list`, `add`, `backfill` CLI and its wrapper. |
+| `evidence.ts`, `verdict.ts`, `settle.ts`, `takes.ts`, `mail.ts`, `lock.ts`, `publish.ts`, `page.ts`, `github.ts`, `peons.ts` | Reading, decisions, the delivery queue, take items, mail, the lock, publishing, the page, GitHub, the headless peons client. Tests: `test/upstream-watch.test.ts`. |
+| `systemd/` | The user service (in `fleet-workers.slice`, its own cgroup) and its daily 07:30 Pacific timer. |
+| `install.sh` | Links the units and the CLI and points them at a peons checkout. |
 
 ## Run and operate
 
 - Install, or re-point after landing: `~/Code/joelhooks/peons/upstream-watch/install.sh`
 - Run now: `systemctl --user start upstream-watch.service`
-- Logs: `~/.local/state/upstream-watch/sweep.log` (the scope's stdout doesn't reach the unit's journal); start, finish and exit status are in `journalctl --user -u upstream-watch.service`.
-- Per-sweep receipt: `~/.local/state/upstream-watch/sweeps/<id>/receipt.json`
-- Hold a desk's mail for one sweep (it was told by hand): write `["owner/repo", ...]` to `~/.local/state/upstream-watch/held-once.json`. A real sweep consumes an entry once it holds that repo.
-- One sweep at a time: `sweep.ts` re-runs itself under `flock --nonblock` on `~/.local/state/upstream-watch/sweep.lock`. The kernel drops the lock when the process dies, so no stale lock survives a crash or reboot.
+- Logs: `~/.local/state/upstream-watch/sweep.log`, plus `journalctl --user -u upstream-watch.service`.
+- Receipts: `~/.local/state/upstream-watch/sweeps/<id>/receipt.json`
+- Hold a desk's mail once (it was told by hand): `["owner/repo", ...]` in `~/.local/state/upstream-watch/held-once.json`.
+- One writer at a time: the sweep and the CLI lock `sweep.lock` on their own file descriptor (`lock.ts`), so the kernel drops it when the process dies.
 
-The sweep signs Mischief calls and mail as `peons/desk` (`PEONS_DESK`). Rat King refuses mail to your own name, so notes for peons/desk itself are signed with `UPSTREAM_WATCH_SELF_AS`; the unit sets `peons/upstream-watch`. That name must be provisioned by a Rat King operator. Until it is, peons/desk's notes fail and the run exits 3.
+Mischief calls and desk mail are signed `peons/desk` (`PEONS_DESK`). Notes to peons/desk itself are signed `peons/upstream-watch`, which rats-nest is provisioning; until it exists those notes stay queued and the sweep exits 78.
