@@ -18,6 +18,16 @@ export default defineConfig({
         "typescript/no-unsafe-member-access": "off",
       },
     },
+    {
+      // host-watch is a dependency-free runner that systemd runs from an installed copy, so it uses node builtins, not Effect.
+      // Its sends, lock retries and directory scans are sequential on purpose, and it wraps child_process.spawn in one promise.
+      files: ["host-watch/**"],
+      rules: {
+        "no-await-in-loop": "off",
+        "promise/avoid-new": "off",
+        "promise/prefer-await-to-callbacks": "off",
+      },
+    },
   ],
   rules: {
     // host.ts keeps the five tagged errors of the run-host port together.

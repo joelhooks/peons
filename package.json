@@ -19,7 +19,7 @@
     "prepare": "if git rev-parse --git-dir >/dev/null 2>&1; then lefthook install; fi",
     "check:pi": "node extensions/pi/check-types.ts",
     "digest": "node bin/digest.ts",
-    "lint": "oxlint src bin extensions test",
+    "lint": "oxlint src bin extensions test host-watch",
     "typecheck": "effect-tsrs diagnostics --project tsconfig.json --strict && effect-tsrs diagnostics --project tsconfig.src.json --strict",
     "typecheck:tsc": "tsc --noEmit",
     "typecheck:upstream-watch": "tsc --noEmit -p upstream-watch/tsconfig.json",

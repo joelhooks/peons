@@ -1,0 +1,843 @@
+#!/usr/bin/env node
+// host-watch: durable shell-condition watches run by systemd user timers, mailed over Rat King.
+//   host-watch arm [--json] < request.json     (or --request '<json>')
+//   host-watch list [--json] [--owner <name>]
+//   host-watch status <id> [--json]
+//   host-watch cancel <id> [--json]
+//   host-watch refresh <id>                    (rewrite units onto the current runner; keeps state)
+//   host-watch run <id>                        (what the timer calls; one tick)
+// State: $HOSTWATCH_ROOT (default ~/.local/state/host-watch)/<id>/{definition,state}.json, log.jsonl, unit.env; mode 0600.
+// Conditions may keep their own cursor in $HOSTWATCH_STATE_DIR.
+// Node builtins only: arm copies this file and core.ts to ~/.local/share/host-watch/runner-<sha>/
+// and the units run that copy, so a watch survives the checkout that armed it.
+import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, hostname } from "node:os";
+import nodePath from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+import {
+  NotAllowedError, PRIVILEGED, RefusedError, armRequestFrom, checkArgv, decide, define, delivered, envFile, initialState, isDefinition, isState,
+  mayActAs, migrateState, plan, queue, randomId, remaining, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
+} from "./core.ts";
+import type { ArmRequest, CheckResult, Definition, Delivery, Mail, State } from "./core.ts";
+
+export interface ExecResult { readonly code: number | null; readonly timedOut: boolean; readonly stdout: string; readonly stderr: string }
+export interface ExecOptions {
+  readonly cwd?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly timeoutMs?: number | undefined;
+  /** Aborting kills the command's whole process group. */
+  readonly signal?: AbortSignal | undefined;
+}
+export type Exec = (argv: readonly string[], options?: ExecOptions) => Promise<ExecResult>;
+/** An exclusive lock. lost aborts if the lock goes away before release (its holder died). */
+export interface Held { readonly release: () => Promise<void>; readonly lost: AbortSignal }
+/**
+ * Take an exclusive lock on a file, waiting up to waitSeconds (0: don't wait). null means someone
+ * else holds it. Aborting signal while waiting rejects and stops the wait.
+ */
+export type Lock = (file: string, waitSeconds: number, signal?: AbortSignal) => Promise<Held | null>;
+
+export interface Bins {
+  readonly node: string;
+  readonly ratking: string;
+  readonly systemctl: string;
+  readonly shell: string;
+  readonly ssh: string;
+  readonly scope?: string | undefined;
+}
+
+/** Everything host-watch touches, so tests can point it at a temp dir and fake commands. */
+export interface Host {
+  readonly root: string;
+  readonly unitDir: string;
+  readonly installBase: string;
+  readonly tmpDir: string;
+  /** PATH for checks and sends under systemd: mise shims first. */
+  readonly path: string;
+  readonly hostname: string;
+  readonly now: () => number;
+  readonly exec: Exec;
+  readonly lock: Lock;
+  readonly bins: Bins;
+  /** Directory holding core.ts and cli.ts to install. */
+  readonly sourceDir: string;
+}
+
+// ---------- child processes ----------
+
+/** A child this process started: checks and sends (stopped first), and lock holders. */
+interface Live { readonly stop: (signal: NodeJS.Signals) => void; readonly closed: Promise<boolean> }
+const commands = new Set<Live>();
+/** Resolves when the child has exited and its pipes have closed. Attaches the listener at once. */
+const closedOf = async (child: ChildProcess) => {
+  try {
+    await once(child, "close");
+    return true;
+  } catch {
+    return false;
+  }
+};
+const ignoreError = (_error: Error) => {
+  // Deliberately ignored; see the caller.
+};
+const lockHolders = new Set<Live>();
+
+const within = async (promises: readonly Promise<unknown>[], ms: number) => {
+  await Promise.race([Promise.all(promises), sleep(ms)]);
+};
+
+/**
+ * Stop every child before this process goes: commands get SIGTERM, then SIGKILL after 2s, and
+ * only then are the lock holders stopped, so no lock is released while a check is still running.
+ */
+export const stopChildren = async () => {
+  for (const each of commands) {each.stop("SIGTERM");}
+  await within([...commands].map(async (each) => await each.closed), 2000);
+  for (const each of commands) {each.stop("SIGKILL");}
+  await within([...commands].map(async (each) => await each.closed), 1000);
+  for (const each of lockHolders) {each.stop("SIGKILL");}
+  await within([...lockHolders].map(async (each) => await each.closed), 1000);
+};
+
+/**
+ * Aborts when the CLI gets SIGTERM or SIGINT (a reboot, `systemctl stop`, TimeoutStartSec). A tick
+ * stops on it: a check killed by our own shutdown is never an outcome, so nothing is decided,
+ * saved or delivered after it.
+ */
+const shutdown = new AbortController();
+let stopping: Promise<void> | undefined;
+
+/**
+ * The CLI's SIGTERM and SIGINT. Every signal, not just the first, lands here (process.on), so a
+ * second SIGTERM during the grace window can't kill the runner before its checks. The first one
+ * aborts shutdown, stops the children, then dies of the same signal.
+ */
+const onSignal = (name: NodeJS.Signals) => {
+  shutdown.abort(new Error(`${name} received: this run stops without deciding or saving`));
+  stopping ??= (async () => {
+    try {
+      await stopChildren();
+    } finally {
+      process.removeAllListeners("SIGTERM");
+      process.removeAllListeners("SIGINT");
+      process.kill(process.pid, name);
+    }
+  })();
+};
+export const handleSignals = () => {
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
+};
+
+const CAP = 64 * 1024;
+const keepTail = (text: string) => (text.length > CAP ? text.slice(-CAP) : text);
+
+export const execLive: Exec = async (argv, options = {}) => await new Promise((resolve) => {
+  const [command, ...args] = argv;
+  if (command === undefined) {resolve({ code: 127, stderr: "empty argv", stdout: "", timedOut: false }); return;}
+  if (options.signal?.aborted === true) {resolve({ code: null, stderr: "aborted before start", stdout: "", timedOut: false }); return;}
+  let stdout = "";
+  let stderr = "";
+  let timedOut = false;
+  const child = spawn(command, args, { cwd: options.cwd, detached: true, env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.setEncoding("utf-8").on("data", (chunk: string) => {stdout = keepTail(stdout + chunk);});
+  child.stderr.setEncoding("utf-8").on("data", (chunk: string) => {stderr = keepTail(stderr + chunk);});
+  // The group may already be gone; ESRCH then means there is nothing left to stop.
+  const killGroup = (signal: NodeJS.Signals) => {
+    try {
+      if (child.pid !== undefined) {process.kill(-child.pid, signal);}
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const live: Live = { closed: closedOf(child), stop: (signal) => {killGroup(signal);} };
+  commands.add(live);
+  const onAbort = () => {killGroup("SIGKILL");};
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  let fallback: NodeJS.Timeout | undefined;
+  const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
+    timedOut = true;
+    killGroup("SIGTERM");
+    fallback = setTimeout(() => {killGroup("SIGKILL");}, 5000).unref();
+  }, options.timeoutMs);
+  const done = (result: ExecResult) => {
+    clearTimeout(timer);
+    clearTimeout(fallback);
+    commands.delete(live);
+    options.signal?.removeEventListener("abort", onAbort);
+    resolve(result);
+  };
+  child.on("error", (error) => {done({ code: 127, stderr: error.message, stdout, timedOut });});
+  child.on("close", (code) => {done({ code, stderr, stdout, timedOut });});
+});
+
+const BUSY = 75;
+/**
+ * flock(1) held by a child: it locks, prints "locked", then blocks reading our stdin. Ending stdin
+ * releases the lock. The kernel drops it when either process dies (crash, kill, reboot), so there is
+ * no stale lock file and no PID to be reused. Node has no flock binding, so the child is the lock;
+ * it is killed on abort and on SIGTERM/SIGINT, and if it dies while held, lost aborts.
+ */
+export const flockLock = (flock: string): Lock => async (file, waitSeconds, signal) => {
+  signal?.throwIfAborted();
+  const wait = waitSeconds <= 0 ? ["-n"] : ["-w", String(waitSeconds)];
+  const child = spawn(flock, [...wait, "-E", String(BUSY), file, "/bin/sh", "-c", "echo locked; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"] });
+  const live: Live = { closed: closedOf(child), stop: (name) => {child.kill(name);} };
+  lockHolders.add(live);
+  // Ending stdin after the holder died raises EPIPE; there is nothing left to release then.
+  child.stdin.on("error", ignoreError);
+  const lost = new AbortController();
+  const outcome = Promise.withResolvers<Held | null>();
+  let settled = false;
+  let releasing = false;
+  let stdout = "";
+  let stderr = "";
+  const onAbort = () => {
+    child.kill("SIGKILL");
+    if (!settled) {settled = true; outcome.reject(signal?.reason ?? new Error("aborted while waiting for the lock"));}
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  child.stderr.setEncoding("utf-8").on("data", (chunk: string) => {stderr += chunk;});
+  child.stdout.setEncoding("utf-8").on("data", (chunk: string) => {
+    stdout += chunk;
+    if (settled || !stdout.includes("locked\n")) {return;}
+    settled = true;
+    // Held: an abort from here on is the caller's to handle; it no longer kills the lock.
+    signal?.removeEventListener("abort", onAbort);
+    outcome.resolve({
+      lost: lost.signal,
+      release: async () => {releasing = true; child.stdin.end(); await live.closed;},
+    });
+  });
+  child.on("error", (error) => {if (!settled) {settled = true; outcome.reject(error);}});
+  child.on("close", (code) => {
+    lockHolders.delete(live);
+    signal?.removeEventListener("abort", onAbort);
+    if (settled) {
+      if (!releasing) {lost.abort(new Error("the lock holder died while the lock was held"));}
+      return;
+    }
+    settled = true;
+    if (code === BUSY) {outcome.resolve(null);} else {outcome.reject(new Error(`flock exited ${code ?? "by signal"}: ${stderr.trim()}`));}
+  });
+  return await outcome.promise;
+};
+
+const HARNESS_ENV = /^(?:RATKING_|PI_|HERDR_|CLAUDE|CODEX|MUSTER_|PEONS_DESK$|HOST_WATCH_OPERATOR$|ANTHROPIC_|OPENAI_)/u;
+/** The environment for checks and sends: the service env without any harness or Rat King identity. */
+export const cleanEnv = (env: NodeJS.ProcessEnv, extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {if (!HARNESS_ENV.test(key) && value !== undefined) {out[key] = value;}}
+  return { ...out, XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.() ?? 1000}`, ...extra };
+};
+
+// ---------- files ----------
+
+const dirOf = (host: Host, id: string) => nodePath.join(host.root, id);
+const lockFile = (host: Host, id: string) => nodePath.join(dirOf(host, id), "lock");
+/** Create the lock file private before flock opens it (flock would create it with the caller's umask). */
+const takeLock = async (host: Host, id: string, waitSeconds: number, signal?: AbortSignal) => {
+  await writeFile(lockFile(host, id), "", { flag: "a", mode: 0o600 });
+  return await host.lock(lockFile(host, id), waitSeconds, signal);
+};
+const unitPath = (host: Host, id: string, kind: "service" | "timer") => nodePath.join(host.unitDir, `${unitName(id)}.${kind}`);
+
+const writePrivate = async (path: string, text: string) => {
+  const temp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temp, text, { mode: 0o600 });
+  await rename(temp, path);
+};
+
+const readJson = async <T>(path: string, is: (raw: unknown) => raw is T, migrate: (raw: unknown) => unknown = (raw) => raw): Promise<T | null> => {
+  try {
+    const text = await readFile(path, "utf-8");
+    const raw = migrate(JSON.parse(text));
+    if (!is(raw)) {throw new RefusedError(`${path} is not a host-watch record`, "inspect the file; re-arm the watch if it is damaged");}
+    return raw;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {return null;}
+    throw error;
+  }
+};
+
+export const loadDefinition = async (host: Host, id: string) => await readJson(nodePath.join(dirOf(host, id), "definition.json"), isDefinition);
+export const loadState = async (host: Host, id: string) => await readJson(nodePath.join(dirOf(host, id), "state.json"), isState, migrateState);
+const saveState = async (host: Host, id: string, state: State) => {await writePrivate(nodePath.join(dirOf(host, id), "state.json"), `${JSON.stringify(state, null, 2)}\n`);};
+
+const LOG_CAP = 256 * 1024;
+const log = async (host: Host, id: string, entry: Record<string, unknown>) => {
+  const path = nodePath.join(dirOf(host, id), "log.jsonl");
+  await appendFile(path, `${JSON.stringify({ at: new Date(host.now()).toISOString(), ...entry })}\n`, { mode: 0o600 });
+  const { size } = await stat(path);
+  if (size > LOG_CAP) {
+    const text = await readFile(path, "utf-8");
+    const lines = text.trimEnd().split("\n");
+    await writePrivate(path, `${lines.slice(-200).join("\n")}\n`);
+  }
+};
+
+const readLog = async (host: Host, id: string, count: number) => {
+  try {
+    const text = await readFile(nodePath.join(dirOf(host, id), "log.jsonl"), "utf-8");
+    return text.trimEnd().split("\n").filter((line) => line !== "").slice(-count);
+  } catch {
+    return [];
+  }
+};
+
+// ---------- caller authority ----------
+
+export type Caller = { readonly kind: "operator" } | { readonly kind: "desk"; readonly name: string };
+
+const setValue = (value: string | undefined) => (value === undefined || value === "" ? undefined : value);
+/** PEONS_DESK, then RATKING_NAME; empty counts as unset, and RATKING_NAME=off means no name. */
+export const deskOf = (env: NodeJS.ProcessEnv) => setValue(env.PEONS_DESK) ?? (env.RATKING_NAME === "off" ? undefined : setValue(env.RATKING_NAME));
+
+/**
+ * Who is calling the CLI. This is not a security boundary: the CLI runs as the same Unix user as
+ * every desk, and anyone can set these variables. It keeps the defaults from handing out authority
+ * by accident. A desk is PEONS_DESK, then RATKING_NAME (the tool's precedence). With neither, only
+ * an explicit HOST_WATCH_OPERATOR=1 is an operator; anything else is refused.
+ */
+export const callerOf = (env: NodeJS.ProcessEnv): Caller => {
+  const name = deskOf(env);
+  if (name !== undefined) {return { kind: "desk", name };}
+  if (env.HOST_WATCH_OPERATOR === "1") {return { kind: "operator" };}
+  throw new NotAllowedError("no caller: this shell has no Rat King name and is not marked as an operator", "set RATKING_NAME (or PEONS_DESK) to act as a desk, or HOST_WATCH_OPERATOR=1 in an operator shell");
+};
+
+const may = (caller: Caller, owner: string) => caller.kind === "operator" || mayActAs(caller.name, owner);
+const authorize = (caller: Caller, owner: string, what: string) => {
+  if (may(caller, owner)) {return;}
+  throw new NotAllowedError(`${caller.kind === "desk" ? caller.name : "this caller"} may not ${what} for ${owner}`, `ask ${owner}, ${[...PRIVILEGED].join(" or ")}`);
+};
+/** cc reaches third parties in the owner's name; only an operator or a privileged desk may add it. */
+const authorizeCc = (caller: Caller, cc: readonly string[] | undefined) => {
+  if ((cc?.length ?? 0) === 0 || caller.kind === "operator" || PRIVILEGED.has(caller.name)) {return;}
+  throw new NotAllowedError(`${caller.name} may not add cc; only ${[...PRIVILEGED].join(" or ")} may`, "drop cc and put recipients who must act in to");
+};
+
+// ---------- runner install ----------
+
+const RUNNER_FILES = ["core.ts", "cli.ts"] as const;
+
+/** Copy the runner into an immutable, content-addressed directory and return the cli path. */
+export const installRunner = async (host: Host) => {
+  const sources = await Promise.all(RUNNER_FILES.map(async (file) => [file, await readFile(nodePath.join(host.sourceDir, file), "utf-8")] as const));
+  const digest = createHash("sha256");
+  for (const [file, text] of sources) {digest.update(file).update("\0").update(text).update("\0");}
+  const dir = nodePath.join(host.installBase, `runner-${digest.digest("hex").slice(0, 12)}`);
+  const cli = nodePath.join(dir, "cli.ts");
+  if (existsSync(cli)) {return cli;}
+  const staging = `${dir}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  await mkdir(staging, { mode: 0o700, recursive: true });
+  for (const [file, text] of sources) {await writeFile(nodePath.join(staging, file), text, { mode: 0o600 });}
+  await writeFile(nodePath.join(staging, "package.json"), '{ "type": "module", "private": true }\n', { mode: 0o600 });
+  try {
+    await rename(staging, dir);
+  } catch (error) {
+    await rm(staging, { force: true, recursive: true });
+    if (!existsSync(cli)) {throw error;}
+  }
+  return cli;
+};
+
+// ---------- systemd ----------
+
+const systemctl = async (host: Host, ...args: string[]) => await host.exec([host.bins.systemctl, "--user", ...args], { env: cleanEnv(process.env), timeoutMs: 30_000 });
+
+const removeUnits = async (host: Host, id: string) => {
+  await systemctl(host, "disable", "--now", `${unitName(id)}.timer`);
+  await rm(unitPath(host, id, "timer"), { force: true });
+  await rm(unitPath(host, id, "service"), { force: true });
+  await systemctl(host, "daemon-reload");
+};
+
+const MIN_NODE = [22, 18] as const;
+/** The runner is TypeScript run by node's type stripping; refuse a node that can't. */
+const checkNode = async (host: Host) => {
+  const shown = await host.exec([host.bins.node, "--version"], { timeoutMs: 10_000 });
+  const version = /^v(?<major>\d+)\.(?<minor>\d+)/u.exec(shown.stdout.trim())?.groups;
+  const major = Number(version?.major ?? 0);
+  const minor = Number(version?.minor ?? 0);
+  if (major < MIN_NODE[0] || (major === MIN_NODE[0] && minor < MIN_NODE[1])) {
+    throw new RefusedError(`${host.bins.node} is ${shown.stdout.trim() || "missing"}; the runner needs node ${MIN_NODE.join(".")} or newer`, "install a newer system node, or point the runner at one");
+  }
+};
+
+const installUnits = async (host: Host, def: Definition, cli: string) => {
+  await checkNode(host);
+  const env = nodePath.join(dirOf(host, def.id), "unit.env");
+  // EnvironmentFile, not Environment=: values are checked against a safe charset instead of quoted.
+  await writePrivate(env, envFile({ HOSTWATCH_ROOT: host.root, PATH: host.path, TMPDIR: host.tmpDir, ...(host.bins.scope === undefined ? {} : { HOSTWATCH_SCOPE: host.bins.scope }) }));
+  await mkdir(host.unitDir, { recursive: true });
+  await writeFile(unitPath(host, def.id, "service"), serviceUnit(def, { cli, envFile: env, node: host.bins.node }), { mode: 0o644 });
+  await writeFile(unitPath(host, def.id, "timer"), timerUnit(def), { mode: 0o644 });
+  const reload = await systemctl(host, "daemon-reload");
+  return reload.code === 0 ? await systemctl(host, "enable", "--now", `${unitName(def.id)}.timer`) : reload;
+};
+
+// ---------- mail ----------
+
+/** One `ratking send`. Every value goes as --flag=value so a leading "-" (a markdown list) is never read as a flag. */
+export const sendArgv = (ratking: string, delivery: Delivery, mail: Mail) => [
+  ratking, "send", `--as=${delivery.signer}`, `--to=${delivery.to}`,
+  ...delivery.cc.map((name) => `--cc=${name}`), ...(delivery.cc.length > 0 ? ["--cc-on-purpose"] : []),
+  ...(delivery.quiet ? ["--quiet"] : []),
+  `--summary=${mail.summary}`, `--body=${mail.body}`,
+];
+
+/**
+ * A tick's write access. It stops once the lock is lost (the next tick may already own the state)
+ * or shutdown starts (the check was killed by us, so its result means nothing).
+ */
+interface Tick {
+  /** Aborts on lock loss or shutdown; checks and sends are killed with it. */
+  readonly signal: AbortSignal;
+  /** Throw if the tick must stop. */
+  readonly stopIfAborted: () => void;
+  /** Save a decision; refused once the tick is stopping. */
+  readonly save: (state: State) => Promise<void>;
+  /** Save a delivery that landed: a fact, kept during shutdown so it is never sent twice; refused only once the lock is lost. */
+  readonly record: (state: State) => Promise<void>;
+}
+
+const stopped = (id: string, signal: AbortSignal) => new Error(`${id}: ${signal.reason instanceof Error ? signal.reason.message : "stopped"}`);
+
+const tickOf = (host: Host, id: string, held: Held): Tick => {
+  const signal = AbortSignal.any([held.lost, shutdown.signal]);
+  const stopIfAborted = () => {
+    if (signal.aborted) {throw stopped(id, signal);}
+  };
+  return {
+    record: async (state) => {
+      if (held.lost.aborted) {throw stopped(id, held.lost);}
+      await saveState(host, id, state);
+    },
+    save: async (state) => {
+      stopIfAborted();
+      await saveState(host, id, state);
+    },
+    signal,
+    stopIfAborted,
+  };
+};
+
+/** cancel and refresh: change nothing once the lock is lost, shutdown starts or the caller aborts. */
+const stopIfLost = (id: string, held: Held, caller?: AbortSignal) => {
+  const signal = AbortSignal.any([held.lost, shutdown.signal, ...(caller === undefined ? [] : [caller])]);
+  if (signal.aborted) {throw stopped(id, signal);}
+};
+
+/** Deliver what is left of the pending mail, saving after each landed send. Returns false on the first failure. */
+const deliverPending = async (host: Host, def: Definition, start: State, tick: Tick): Promise<{ readonly ok: boolean; readonly state: State }> => {
+  let state = start;
+  const env = cleanEnv(process.env);
+  for (const delivery of state.pending === null ? [] : remaining(def, state.pending)) {
+    if (state.pending === null) {break;}
+    tick.stopIfAborted();
+    const result = await host.exec(sendArgv(host.bins.ratking, delivery, state.pending.mail), { env, signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000 });
+    if (result.code === 0 && !result.timedOut) {
+      state = delivered(state, delivery.key);
+      await tick.record(state);
+      continue;
+    }
+    // A send we killed is not a failed send.
+    tick.stopIfAborted();
+    const error = `${delivery.to}: ${result.timedOut ? "timed out" : `exit ${result.code ?? "by signal"}`} ${(result.stderr || result.stdout).trim().split("\n").slice(-2).join(" ").slice(0, 300)}`;
+    const failed: State = { ...state, lastSendError: error };
+    await tick.save(failed);
+    await log(host, def.id, { delivery: delivery.key, error, event: "sendFailed" });
+    return { ok: false, state: failed };
+  }
+  state = settle(def, state, host.now());
+  await tick.save(state);
+  return { ok: true, state };
+};
+
+// ---------- arm ----------
+
+const comparable = (def: Definition) => ({ ...def, createdAt: "", expiresAt: def.expiresAt === undefined ? "" : "set" });
+
+export interface Armed { readonly definition: Definition; readonly created: boolean; readonly runner: string }
+
+export const arm = async (host: Host, request: ArmRequest, caller: Caller): Promise<Armed> => {
+  authorize(caller, request.owner, "arm a watch");
+  authorizeCc(caller, request.cc);
+  const def = define(request, host.now(), randomId(randomBytes(8)));
+  checkArgv(def, host.bins);
+  const dir = dirOf(host, def.id);
+  const existing = await loadDefinition(host, def.id);
+  if (existing !== null) {
+    const state = await loadState(host, def.id);
+    if (state?.status === "active" && JSON.stringify(comparable(existing)) === JSON.stringify(comparable(def))) {
+      return { created: false, definition: existing, runner: "" };
+    }
+    throw new RefusedError(`id ${def.id} already names a ${state?.status ?? "broken"} watch with a different definition`, "pick another id, or omit id for a fresh one");
+  }
+  const cli = await installRunner(host);
+  await mkdir(host.root, { mode: 0o700, recursive: true });
+  await mkdir(dir, { mode: 0o700 });
+  await chmod(dir, 0o700);
+  await mkdir(host.tmpDir, { mode: 0o700, recursive: true });
+  await writePrivate(nodePath.join(dir, "definition.json"), `${JSON.stringify(def, null, 2)}\n`);
+  await saveState(host, def.id, initialState);
+  // Whatever installUnits wrote before failing comes out with the state directory.
+  const undo = async () => {
+    await removeUnits(host, def.id);
+    await rm(dir, { force: true, recursive: true });
+  };
+  const enable = await installUnits(host, def, cli).catch(async (error: unknown) => {
+    await undo();
+    throw error;
+  });
+  if (enable.code !== 0) {
+    await undo();
+    throw new RefusedError(`systemd refused the timer: ${enable.stderr.trim().slice(0, 300)}`, "check `systemctl --user status`, then arm again");
+  }
+  // The first "now" check is a direct start, not a timer trigger.
+  if (def.first === "now" && def.onCalendar === undefined) {await systemctl(host, "start", "--no-block", `${unitName(def.id)}.service`);}
+  await log(host, def.id, { event: "armed", runner: cli });
+  return { created: true, definition: def, runner: cli };
+};
+
+// ---------- run one tick ----------
+
+const runCheck = async (host: Host, def: Definition, signal: AbortSignal): Promise<CheckResult | null> => {
+  const argv = checkArgv(def, host.bins);
+  if (argv.length === 0) {return null;}
+  // A missing cwd fails the check rather than running it somewhere else.
+  if (def.cwd !== undefined && !existsSync(def.cwd)) {return { exitCode: 127, output: `host-watch: cwd ${def.cwd} does not exist`, timedOut: false };}
+  const result = await host.exec(argv, {
+    cwd: def.cwd ?? homedir(),
+    env: cleanEnv(process.env, { HOSTWATCH_ID: def.id, HOSTWATCH_STATE_DIR: dirOf(host, def.id), TMPDIR: host.tmpDir }),
+    signal,
+    timeoutMs: def.checkTimeoutSeconds * 1000,
+  });
+  return { exitCode: result.code, output: [result.stdout, result.stderr].filter((part) => part.trim() !== "").join("\n"), timedOut: result.timedOut };
+};
+
+export type TickOutcome = "missing" | "busy" | "stopped" | "expired" | "checked" | "fired" | "sendFailed";
+
+const finished = (state: State): TickOutcome => (state.status === "expired" ? "expired" : "fired");
+
+/** The tick's loop, under the lock. Pending mail always goes first; a tick that delivered mail does not also check. */
+const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOutcome> => {
+  let state = (await loadState(host, def.id)) ?? initialState;
+  let deliveredThisTick = false;
+  for (let step = 0; step < 6; step += 1) {
+    const next = plan(def, state, host.now(), host.hostname);
+    if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id); return deliveredThisTick ? finished(state) : "stopped";}
+    if (next.kind === "deliver") {
+      const done = await deliverPending(host, def, state, tick);
+      ({ state } = done);
+      if (!done.ok) {return "sendFailed";}
+      deliveredThisTick = true;
+      await log(host, def.id, { event: state.status === "expired" ? "expired" : "fired" });
+      continue;
+    }
+    if (next.kind === "expire") {
+      state = queue(state, next.mail);
+      await tick.save(state);
+      continue;
+    }
+    if (deliveredThisTick) {return "fired";}
+    const result = await runCheck(host, def, tick.signal);
+    // A check killed by our own shutdown or a lost lock is not an outcome.
+    tick.stopIfAborted();
+    const decided = decide(def, state, result, host.hostname, host.now());
+    state = decided.mail === null ? decided.state : queue(decided.state, decided.mail);
+    await tick.save(state);
+    if (decided.mail === null) {
+      await log(host, def.id, { event: "checked", mailed: false, ...(result === null ? {} : { exitCode: result.exitCode, timedOut: result.timedOut }) });
+      return "checked";
+    }
+  }
+  return "checked";
+};
+
+/**
+ * One tick, under the watch's lock. Losing the lock (its holder died) kills the running check or
+ * send and fails the run before it writes anything more. When a watch ends its units are removed.
+ */
+export const run = async (host: Host, id: string): Promise<TickOutcome> => {
+  const def = await loadDefinition(host, id);
+  if (def === null) {return "missing";}
+  const held = await takeLock(host, id, 0);
+  if (held === null) {await log(host, id, { event: "busy" }); return "busy";}
+  try {
+    return await tickLoop(host, def, tickOf(host, id, held));
+  } finally {
+    await held.release();
+  }
+};
+
+// ---------- cancel, refresh, list, status ----------
+
+/** Wait for the watch's lock unless signal aborts first; an abort means nothing was changed. */
+const lockForChange = async (host: Host, def: Definition, what: string, signal?: AbortSignal) => {
+  const held = await takeLock(host, def.id, startBudgetSeconds(def) + 30, signal).catch((error: unknown) => {
+    if (signal?.aborted === true) {throw new RefusedError(`${what} ${def.id} was aborted while waiting for a tick; nothing changed`, `call ${what} again`);}
+    throw error;
+  });
+  if (held === null) {throw new RefusedError(`${def.id} is still running a tick`, `retry ${what} in a few minutes`);}
+  if (signal?.aborted === true) {
+    await held.release();
+    throw new RefusedError(`${what} ${def.id} was aborted; nothing changed`, `call ${what} again`);
+  }
+  return held;
+};
+
+const loadOwned = async (host: Host, id: string, caller: Caller, what: string) => {
+  const def = await loadDefinition(host, id);
+  if (def === null) {throw new RefusedError(`no host watch ${id}`, "call host_watch list for ids");}
+  authorize(caller, def.owner, what);
+  return def;
+};
+
+/** Cancel under the watch's lock, so a tick in flight finishes first and cannot write over it. */
+export const cancel = async (host: Host, id: string, caller: Caller, signal?: AbortSignal) => {
+  const def = await loadOwned(host, id, caller, "cancel a watch");
+  const held = await lockForChange(host, def, "cancel", signal);
+  try {
+    const state = (await loadState(host, id)) ?? initialState;
+    const next: State = state.status === "active" ? { ...state, endedAt: new Date(host.now()).toISOString(), status: "cancelled" } : state;
+    stopIfLost(id, held, signal);
+    await saveState(host, id, next);
+    await removeUnits(host, id);
+    await log(host, id, { event: "cancelled", was: state.status });
+    return { definition: def, state: next };
+  } finally {
+    await held.release();
+  }
+};
+
+/** Rewrite an active watch's units onto the current runner. State, cursor and dedupe survive. */
+export const refresh = async (host: Host, id: string, caller: Caller, signal?: AbortSignal) => {
+  const def = await loadOwned(host, id, caller, "refresh a watch");
+  const held = await lockForChange(host, def, "refresh", signal);
+  try {
+    const state = (await loadState(host, id)) ?? initialState;
+    if (state.status !== "active") {throw new RefusedError(`${id} is ${state.status}, not active`, "arm a new watch instead");}
+    const cli = await installRunner(host);
+    stopIfLost(id, held, signal);
+    const enable = await installUnits(host, def, cli);
+    if (enable.code !== 0) {throw new RefusedError(`systemd refused the timer: ${enable.stderr.trim().slice(0, 300)}`, "check `systemctl --user status`, then refresh again");}
+    await log(host, id, { event: "refreshed", runner: cli });
+    return { definition: def, runner: cli, state };
+  } finally {
+    await held.release();
+  }
+};
+
+export interface Entry { readonly definition: Definition; readonly state: State }
+/** What a caller sees of someone else's watch: never its condition, message or pending mail. */
+export interface Brief { readonly id: string; readonly owner: string; readonly label: string; readonly next: string | null }
+export interface Listing { readonly watches: readonly Entry[]; readonly others: readonly Brief[] }
+
+const present = (value: string | undefined) => value !== undefined && value !== "" && value !== "n/a";
+
+export const timerInfo = async (host: Host, id: string) => {
+  const shown = await systemctl(host, "show", `${unitName(id)}.timer`, "-p", "ActiveState", "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec", "-p", "TimersCalendar");
+  return Object.fromEntries(shown.stdout.trim().split("\n").filter((line) => line.includes("=")).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+};
+
+const brief = async (host: Host, { definition: def, state }: Entry): Promise<Brief> => {
+  const timer = state.status === "active" ? await timerInfo(host, def.id) : {};
+  return { id: def.id, label: def.label, next: present(timer.NextElapseUSecRealtime) ? timer.NextElapseUSecRealtime ?? null : null, owner: def.owner };
+};
+
+const allEntries = async (host: Host): Promise<readonly Entry[]> => {
+  let ids: string[] = [];
+  try {
+    const found = await readdir(host.root);
+    ids = found.toSorted();
+  } catch {
+    return [];
+  }
+  const out: Entry[] = [];
+  for (const id of ids) {
+    const definition = await loadDefinition(host, id).catch(() => null);
+    if (definition === null) {continue;}
+    out.push({ definition, state: (await loadState(host, id).catch(() => null)) ?? initialState });
+  }
+  return out;
+};
+
+/** The caller's own watches in full (every watch for an operator or a privileged desk); others as briefs. */
+export const list = async (host: Host, caller: Caller, owner?: string): Promise<Listing> => {
+  const all = await allEntries(host);
+  const entries = all.filter((entry) => owner === undefined || entry.definition.owner === owner);
+  const watches = entries.filter((entry) => may(caller, entry.definition.owner));
+  const others = await Promise.all(entries.filter((entry) => !may(caller, entry.definition.owner)).map(async (entry) => await brief(host, entry)));
+  return { others, watches };
+};
+
+export const status = async (host: Host, id: string, caller: Caller) => {
+  const definition = await loadOwned(host, id, caller, "read the status of a watch");
+  return { definition, log: await readLog(host, id, 10), state: (await loadState(host, id)) ?? initialState, timer: await timerInfo(host, id) };
+};
+
+// ---------- text ----------
+
+const schedule = (def: Definition) => def.onCalendar === undefined ? `every ${def.intervalSeconds ?? "?"}s` : `at ${def.onCalendar}`;
+export const showEntry = ({ definition: def, state }: Entry) =>
+  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
+export const showBrief = (each: Brief) => `${each.id} · owner ${each.owner} · ${each.label}${each.next === null ? "" : ` · next ${each.next}`}`;
+export const showListing = ({ watches, others }: Listing) => [
+  ...watches.map(showEntry),
+  ...(others.length === 0 ? [] : ["Other desks' watches (id, owner, label and next run only):", ...others.map(showBrief)]),
+].join("\n");
+
+export const showStatus = (shown: Awaited<ReturnType<typeof status>>) => [
+  showEntry(shown),
+  `Condition: ${shown.definition.condition ?? "none (plain cadence)"}`,
+  `Ticks: ${shown.state.ticks} · last check: ${shown.state.lastCheck === null ? "none yet" : `${shown.state.lastCheck.at} exit ${shown.state.lastCheck.exitCode ?? "signal"}${shown.state.lastCheck.timedOut ? " (timed out)" : ""} ${shown.state.lastCheck.matched ? "matched" : "no match"}`}`,
+  `Last fire: ${shown.state.lastFireAt ?? "never"}${shown.state.pending === null ? "" : ` · a mail is pending (${shown.state.pending.delivered.length} delivered)`}${shown.state.lastSendError === null ? "" : ` · last send error: ${shown.state.lastSendError}`}`,
+  `Timer: ${shown.timer.ActiveState ?? "unknown"} · next ${present(shown.timer.NextElapseUSecRealtime) ? shown.timer.NextElapseUSecRealtime : "none"} · last ${present(shown.timer.LastTriggerUSec) ? shown.timer.LastTriggerUSec : "never"}`,
+  "Log:",
+  ...shown.log,
+].join("\n");
+
+// ---------- live host ----------
+
+const which = (name: string, fallbacks: readonly string[], env: NodeJS.ProcessEnv) => {
+  for (const dir of [...(env.PATH ?? "").split(":"), ...fallbacks]) {
+    const candidate = nodePath.join(dir, name);
+    if (dir !== "" && existsSync(candidate)) {return candidate;}
+  }
+  return name;
+};
+
+/**
+ * The real host. Units run /usr/bin/node (the system package, a stable path), else the mise shim,
+ * which resolves the version at run time, and only on a host with neither, the node running this
+ * process. Never a versioned mise install path that a prune breaks, unless that is all there is.
+ * HOSTWATCH_* overrides exist for tests that drive the CLI end to end.
+ */
+export const liveHost = (env: NodeJS.ProcessEnv = process.env): Host => {
+  const home = homedir();
+  const shims = nodePath.join(home, ".local", "share", "mise", "shims");
+  // A stable path first; the node running this process only when the host has neither.
+  const node = env.HOSTWATCH_NODE ?? ["/usr/bin/node", nodePath.join(shims, "node")].find((candidate) => existsSync(candidate)) ?? process.execPath;
+  return {
+    bins: {
+      node,
+      ratking: env.HOSTWATCH_RATKING ?? which("ratking", [nodePath.join(home, ".local", "bin")], env),
+      // A host's fencing wrapper for heavy checks, if it has one: `<scope> --name hostwatch -- <command>`.
+      scope: env.HOSTWATCH_SCOPE === undefined || env.HOSTWATCH_SCOPE === "" ? undefined : env.HOSTWATCH_SCOPE,
+      shell: "/bin/bash",
+      ssh: which("ssh", ["/usr/bin"], env),
+      systemctl: env.HOSTWATCH_SYSTEMCTL ?? which("systemctl", ["/usr/bin"], env),
+    },
+    exec: execLive,
+    hostname: hostname().split(".")[0] ?? "localhost",
+    installBase: env.HOSTWATCH_INSTALL_BASE ?? nodePath.join(home, ".local", "share", "host-watch"),
+    lock: flockLock(env.HOSTWATCH_FLOCK ?? which("flock", ["/usr/bin"], env)),
+    now: Date.now,
+    path: [shims, nodePath.join(home, ".local", "bin"), "/usr/local/bin", "/usr/bin", "/bin"].join(":"),
+    root: env.HOSTWATCH_ROOT ?? nodePath.join(home, ".local", "state", "host-watch"),
+    sourceDir: import.meta.dirname,
+    tmpDir: nodePath.join(home, ".cache", "host-watch", "tmp"),
+    unitDir: env.HOSTWATCH_UNIT_DIR ?? nodePath.join(env.XDG_CONFIG_HOME ?? nodePath.join(home, ".config"), "systemd", "user"),
+  };
+};
+
+// ---------- CLI ----------
+
+const readStdin = async () => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {if (Buffer.isBuffer(chunk)) {chunks.push(chunk);}}
+  return Buffer.concat(chunks).toString("utf-8");
+};
+
+type Print = (data: unknown, text: string) => void;
+
+const flagValue = (args: readonly string[], name: string) => {
+  const at = args.indexOf(name);
+  return at === -1 ? undefined : args[at + 1];
+};
+
+const armCommand = async (host: Host, args: readonly string[], env: NodeJS.ProcessEnv, print: Print) => {
+  const caller = callerOf(env);
+  const raw = flagValue(args, "--request") ?? await readStdin();
+  const parsed: unknown = JSON.parse(raw);
+  const armed = await arm(host, armRequestFrom(parsed), caller);
+  print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}`);
+};
+
+const runCommand = async (host: Host, id: string, print: Print) => {
+  try {
+    const outcome = await run(host, id);
+    print({ outcome }, `host-watch ${id}: ${outcome}`);
+  } catch (error) {
+    // A failed oneshot muddles the timer's record; log and exit 0 so the next tick still comes.
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`host-watch ${id}: tick failed: ${message}\n`);
+    await log(host, id, { error: message, event: "tickFailed" }).catch(() => null);
+  }
+};
+
+const idCommand = async (host: Host, command: string, id: string, env: NodeJS.ProcessEnv, print: Print) => {
+  if (command === "status") {
+    const shown = await status(host, id, callerOf(env));
+    print(shown, showStatus(shown));
+    return true;
+  }
+  if (command === "refresh") {
+    const done = await refresh(host, id, callerOf(env));
+    print(done, `${id} · refreshed onto ${done.runner}`);
+    return true;
+  }
+  if (command === "cancel") {
+    const done = await cancel(host, id, callerOf(env));
+    print(done, `${id} · ${done.state.status}`);
+    return true;
+  }
+  if (command === "run") {
+    // What the timer calls. It needs no caller: it runs one tick of an existing watch, early at worst.
+    await runCommand(host, id, print);
+    return true;
+  }
+  return false;
+};
+
+export const main = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env) => {
+  const host = liveHost(env);
+  const json = argv.includes("--json");
+  const args = argv.filter((arg) => arg !== "--json");
+  const [command = "", id] = args;
+  const print: Print = (data, text) => {process.stdout.write(`${json ? JSON.stringify(data, null, 2) : text}\n`);};
+  if (command === "arm") {
+    await armCommand(host, args, env, print);
+    return 0;
+  }
+  if (command === "list") {
+    const listing = await list(host, callerOf(env), flagValue(args, "--owner"));
+    print(listing, listing.watches.length + listing.others.length === 0 ? "No host watches." : showListing(listing));
+    return 0;
+  }
+  if (id !== undefined && await idCommand(host, command, id, env, print)) {return 0;}
+  process.stderr.write("usage: host-watch arm [--request <json>] | list [--owner <name>] | status <id> | cancel <id> | refresh <id> | run <id>   (add --json for JSON)\n");
+  return 64;
+};
+
+const invoked = process.argv[1] !== undefined && nodePath.resolve(process.argv[1]) === import.meta.filename;
+if (invoked) {
+  handleSignals();
+  try {
+    process.exitCode = await main(process.argv.slice(2));
+  } catch (error) {
+    const fix = error instanceof RefusedError ? `\nFix: ${error.fix}` : "";
+    process.stderr.write(`host-watch: ${error instanceof Error ? error.message : String(error)}${fix}\n`);
+    process.exitCode = error instanceof RefusedError ? 65 : 1;
+  }
+}
+
