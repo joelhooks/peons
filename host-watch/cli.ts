@@ -717,14 +717,16 @@ const which = (name: string, fallbacks: readonly string[], env: NodeJS.ProcessEn
 };
 
 /**
- * The real host. Units run /usr/bin/node (the system package, a stable path) or else the mise shim,
- * which resolves the version at run time; never a versioned mise install path that a prune breaks.
+ * The real host. Units run /usr/bin/node (the system package, a stable path), else the mise shim,
+ * which resolves the version at run time, and only on a host with neither, the node running this
+ * process. Never a versioned mise install path that a prune breaks, unless that is all there is.
  * HOSTWATCH_* overrides exist for tests that drive the CLI end to end.
  */
 export const liveHost = (env: NodeJS.ProcessEnv = process.env): Host => {
   const home = homedir();
   const shims = nodePath.join(home, ".local", "share", "mise", "shims");
-  const node = env.HOSTWATCH_NODE ?? (existsSync("/usr/bin/node") ? "/usr/bin/node" : nodePath.join(shims, "node"));
+  // A stable path first; the node running this process only when the host has neither.
+  const node = env.HOSTWATCH_NODE ?? ["/usr/bin/node", nodePath.join(shims, "node")].find((candidate) => existsSync(candidate)) ?? process.execPath;
   return {
     bins: {
       node,

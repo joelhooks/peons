@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -96,6 +97,10 @@ const flag = (argv: readonly string[], name: string) => argv.find((arg) => arg.s
 const flags = (argv: readonly string[], name: string) => argv.filter((arg) => arg.startsWith(`${name}=`)).map((arg) => arg.slice(name.length + 1));
 const route = (argv: readonly string[]) => `${flag(argv, "--as") ?? "?"}>${flag(argv, "--to") ?? "?"}`;
 const exists = async (path: string) => await stat(path).then(() => true, () => false);
+/** flock(1) wherever this host keeps it; CI runners and Sloat both have it, but not always at one path. */
+const FLOCK = ["/usr/bin/flock", "/bin/flock"].find((candidate) => existsSync(candidate)) ?? "flock";
+/** Positive pids from pgrep output; empty output gives none. */
+const pidsIn = (stdout: string) => stdout.split("\n").map((line) => Number(line.trim())).filter((pid) => Number.isSafeInteger(pid) && pid > 0);
 /** Alive and not a zombie. */
 const alive = async (pid: number) => {
   const procStat = await readFile(`/proc/${pid}/stat`, "utf-8").catch(() => "");
@@ -440,7 +445,7 @@ describe("runner", () => {
 });
 
 describe("flock", () => {
-  const lock = flockLock("/usr/bin/flock");
+  const lock = flockLock(FLOCK);
 
   it("is exclusive, and released by the holder or by its death", async () => {
     const file = nodePath.join(await tempDir(), "lock");
@@ -452,7 +457,7 @@ describe("flock", () => {
     expect(second).not.toBeNull();
     await second?.release();
     // A holder that dies without releasing (a crash, a reboot) leaves nothing stale behind.
-    const holder = spawn("/usr/bin/flock", [file, "sleep", "30"], { detached: true, stdio: "ignore" });
+    const holder = spawn(FLOCK, [file, "sleep", "30"], { detached: true, stdio: "ignore" });
     await vi.waitUntil(async () => {
       const probe = await lock(file, 0);
       if (probe !== null) {await probe.release(); return false;}
@@ -522,7 +527,7 @@ describe("authority", () => {
 });
 
 describe("lock and signals", () => {
-  const lock = flockLock("/usr/bin/flock");
+  const lock = flockLock(FLOCK);
 
   it("an aborted cancel stops waiting and cancels nothing later", async () => {
     const f = await fake(lock);
@@ -559,9 +564,11 @@ describe("lock and signals", () => {
     const held = await lock(file, 0);
     if (held === null) {throw new Error("not locked");}
     const found = await execLive(["pgrep", "-f", file]);
-    const pids = found.stdout.trim().split("\n").map(Number);
+    const pids = pidsIn(found.stdout);
+    // Never kill(0) or a negative id: an empty pgrep must fail the test, not the process group.
+    expect(pids.length).toBeGreaterThan(0);
     const children = await Promise.all(pids.map(async (pid) => await execLive(["pgrep", "-P", String(pid)])));
-    for (const pid of [...pids, ...children.flatMap((each) => each.stdout.trim().split("\n").filter((line) => line !== "").map(Number))]) {process.kill(pid, "SIGKILL");}
+    for (const pid of [...pids, ...children.flatMap((each) => pidsIn(each.stdout))]) {process.kill(pid, "SIGKILL");}
     await vi.waitUntil(() => held.lost.aborted, { interval: 20, timeout: 3000 });
     await held.release();
   });
@@ -683,7 +690,7 @@ const cliSetup = async () => {
   await writeFile(ratking, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\0' "$arg"; done >> "${sent}"\nprintf '\\001' >> "${sent}"\n`);
   await chmod(ratking, 0o755);
   return {
-    env: { HOSTWATCH_INSTALL_BASE: nodePath.join(dir, "share"), HOSTWATCH_RATKING: ratking, HOSTWATCH_ROOT: nodePath.join(dir, "state"), HOSTWATCH_SYSTEMCTL: "/bin/true", HOSTWATCH_UNIT_DIR: nodePath.join(dir, "units") },
+    env: { HOSTWATCH_INSTALL_BASE: nodePath.join(dir, "share"), HOSTWATCH_NODE: process.execPath, HOSTWATCH_RATKING: ratking, HOSTWATCH_ROOT: nodePath.join(dir, "state"), HOSTWATCH_SYSTEMCTL: "/bin/true", HOSTWATCH_UNIT_DIR: nodePath.join(dir, "units") },
     sent,
   };
 };
@@ -703,7 +710,7 @@ const mails = async (sent: string) => {
 
 describe("cli end to end", () => {
   const cli = nodePath.resolve("host-watch/cli.ts");
-  const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive(["/usr/bin/node", cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+  const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive([process.execPath, cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
 
   it("arms from an operator shell, runs a tick, and passes a markdown body through ratking intact", async () => {
     const { env, sent } = await cliSetup();
@@ -712,7 +719,7 @@ describe("cli end to end", () => {
     expect(armed.stderr).toBe("");
     expect(armed.stdout).toContain("Armed hw-cli01");
     const unit = await readFile(nodePath.join(env.HOSTWATCH_UNIT_DIR, "hostwatch-hw-cli01.service"), "utf-8");
-    expect(unit).toContain("ExecStart=/usr/bin/node ");
+    expect(unit).toContain(`ExecStart=${process.execPath} `);
     // run is what the timer calls, with no caller identity at all.
     const ticked = await runCli(["run", "hw-cli01"], env);
     expect(ticked.stdout).toContain("hw-cli01: fired");
@@ -727,7 +734,7 @@ describe("cli end to end", () => {
 
   it("arms from stdin", async () => {
     const { env } = await cliSetup();
-    const child = spawn("/usr/bin/node", [cli, "arm"], { env: cliEnv(operator(env)), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [cli, "arm"], { env: cliEnv(operator(env)), stdio: ["pipe", "pipe", "pipe"] });
     child.stdin.end(JSON.stringify({ ...base, id: "hw-stdin1" }));
     const output = (async () => {
       let text = "";
@@ -785,10 +792,10 @@ describe("cli end to end", () => {
     const { env } = await cliSetup();
     await expect(runCli(["arm", "--request", JSON.stringify({ ...base, id: "hw-sigc01" })], operator(env))).resolves.toMatchObject({ code: 0 });
     const lockPath = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigc01", "lock");
-    const lock = flockLock("/usr/bin/flock");
+    const lock = flockLock(FLOCK);
     const holding = await lock(lockPath, 0);
     expect(holding).not.toBeNull();
-    const child = spawn("/usr/bin/node", [cli, "cancel", "hw-sigc01"], { env: cliEnv(operator(env)), stdio: "ignore" });
+    const child = spawn(process.execPath, [cli, "cancel", "hw-sigc01"], { env: cliEnv(operator(env)), stdio: "ignore" });
     await sleep(700);
     child.kill("SIGTERM");
     expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
@@ -811,7 +818,7 @@ describe("cli end to end", () => {
     const dir = nodePath.join(env.HOSTWATCH_ROOT, id);
     const slowTick = async () => {
       await writeFile(nodePath.join(dir, "slow"), "");
-      const child = spawn("/usr/bin/node", [cli, "run", id], { env: cliEnv(env), stdio: "ignore" });
+      const child = spawn(process.execPath, [cli, "run", id], { env: cliEnv(env), stdio: "ignore" });
       await vi.waitUntil(async () => await exists(nodePath.join(dir, "started")), { interval: 50, timeout: 5000 });
       await rm(nodePath.join(dir, "started"));
       await rm(nodePath.join(dir, "slow"));
@@ -853,7 +860,7 @@ describe("cli end to end", () => {
     const condition = "trap '' TERM; sleep 60 & echo $! > \"$HOSTWATCH_STATE_DIR/sleep.pid\"; wait";
     await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, id: "hw-sigt02" })], operator(env))).resolves.toMatchObject({ code: 0 });
     const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigt02");
-    const child = spawn("/usr/bin/node", [cli, "run", "hw-sigt02"], { env: cliEnv(env), stdio: "ignore" });
+    const child = spawn(process.execPath, [cli, "run", "hw-sigt02"], { env: cliEnv(env), stdio: "ignore" });
     await vi.waitUntil(async () => await exists(nodePath.join(dir, "sleep.pid")), { interval: 50, timeout: 5000 });
     const pidText = await readFile(nodePath.join(dir, "sleep.pid"), "utf-8");
     child.kill("SIGTERM");
@@ -868,14 +875,14 @@ describe("cli end to end", () => {
     const condition = "trap '' TERM; sleep 60 & echo $! > \"$HOSTWATCH_STATE_DIR/sleep.pid\"; wait";
     await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, id: "hw-sigr01" })], operator(env))).resolves.toMatchObject({ code: 0 });
     const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigr01");
-    const child = spawn("/usr/bin/node", [cli, "run", "hw-sigr01"], { env: cliEnv(env), stdio: "ignore" });
+    const child = spawn(process.execPath, [cli, "run", "hw-sigr01"], { env: cliEnv(env), stdio: "ignore" });
     await vi.waitUntil(async () => await exists(nodePath.join(dir, "sleep.pid")), { interval: 50, timeout: 5000 });
     const pidText = await readFile(nodePath.join(dir, "sleep.pid"), "utf-8");
     const pid = Number(pidText.trim());
     child.kill("SIGTERM");
     expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
     expect(await alive(pid)).toBe(false);
-    const probe = await flockLock("/usr/bin/flock")(nodePath.join(dir, "lock"), 0);
+    const probe = await flockLock(FLOCK)(nodePath.join(dir, "lock"), 0);
     expect(probe).not.toBeNull();
     await probe?.release();
   }, 20_000);
@@ -966,7 +973,7 @@ describe("host_watch tool", () => {
   });
 
   it("an interrupted cancel call cancels nothing later", async () => {
-    const lock = flockLock("/usr/bin/flock");
+    const lock = flockLock(FLOCK);
     const f = await fake(lock);
     await arm(f.host, { ...base, id: "hw-intr01" }, desk("switchboard/ea"));
     const holding = await lock(nodePath.join(f.host.root, "hw-intr01", "lock"), 0);
