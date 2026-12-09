@@ -122,7 +122,7 @@
         "model-only",
         "read-only"
       ],
-      "model": "gpt-6-luna",
+      "model": "opus",
       "thinking": "high",
       "refusals": [
         "Refuse if the assigned model, lane, task, or rubric cannot be verified.",

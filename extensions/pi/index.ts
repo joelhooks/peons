@@ -274,7 +274,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Start up to 64 peons in one call. Simplest form: { briefs: [\"...\", \"...\"] } runs each brief as a research peon (Luna, read-only think); add workType (scan, gather, investigation, review...) or peon: template@version to pick another, plus shared docs, base, scope or model. jobs: [peon_run-shaped jobs] still works, and a job's own fields win over the shared ones. Every job is checked first; if any is refused, none starts. Run ids are <swarmId>-<index>, so a repeat call starts nothing twice. Watch with peon_status({ swarmId }).",
+    description: "Start up to 64 peons in one call. Simplest form: { briefs: [\"...\", \"...\"] } runs each brief as a research peon (Luna, read-only think). Luna never judges: for reviews, verdicts or council seats pass workType: \"review\" (change-review@1, Sol) or a judge template. Add workType (scan, gather, investigation, review...) or peon: template@version to pick another, plus shared docs, base, scope or model. jobs: [peon_run-shaped jobs] still works, and a job's own fields win over the shared ones. Every job is checked first; if any is refused, none starts. Run ids are <swarmId>-<index>, so a repeat call starts nothing twice. Watch with peon_status({ swarmId }).",
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",
