@@ -229,6 +229,15 @@ describe("peon tools", () => {
     expect(out.text).not.toContain("secret customer note");
   });
 
+  it("refuses a bare base without checkout, since it mounts no files, and submits nothing", async () => {
+    const fake = fakeHost();
+    const out = await run(toolsWith(fake.host).peon_run({ base: { repo: "/home/x/repo", sha: "4df42ae" }, brief: "review this", docs: { criteria: "c", subject: "s" }, peon: "change-review@1" }));
+    expect(out.isError).toBe(true);
+    expect(out.text.split("\n")[0]).toMatch(/^ParamsRefused: .*mounts no files/u);
+    expect(out.text).toContain("checkout");
+    expect(fake.runs.size).toBe(0);
+  });
+
   it("verifies a done run's artifact doc against a claimed sha256", async () => {
     const fake = fakeHost();
     const tools = toolsWith(fake.host);

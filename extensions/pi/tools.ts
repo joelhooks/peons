@@ -230,6 +230,13 @@ const inputOf = (tool: string, given: { readonly brief?: string; readonly docs?:
     : Effect.succeed(given.event === undefined ? { docs: given.docs ?? {}, kind: "brief", text: given.brief ?? "" } : { data: given.event.data, kind: "event", name: given.event.name });
 
 const CHECKOUT_SHAPE = '{ repo: "<owner/repo>", sha: "<40 lowercase hex>" }';
+// base only labels the code in the prompt; it mounts nothing. Without checkout the peon sees the brief and docs alone, and its
+// "nothing supplied" verdict reads like a clean review (ratcast, Dec 10; Zug's Luna baseline, Dec 10).
+const bareBaseOf = (tool: string, given: { readonly base?: unknown; readonly checkout?: unknown }) =>
+  given.base === undefined || given.checkout !== undefined
+    ? Effect.void
+    : Effect.fail(prompt({ accepted: "base together with checkout { repo, sha }, or the code passed as docs without base", debug: DEBUG, did: `called ${tool} with base and no checkout`, fix: `pass the code the peon must read as docs (for change-review@1 the diff as subject), or add checkout { repo: "<owner/repo>", sha: "<40 hex>" } with PEONS_CHECKOUT=on, then call ${tool} again without a bare base`, tag: "ParamsRefused", why: "base names a commit but mounts no files, so the peon would see only the brief and docs and review nothing" }));
+
 const checkoutOf = (tool: string, checkout: { readonly repo: string; readonly sha: string }, enabled: boolean) => {
   if (!enabled) {return Effect.fail(prompt({ accepted: "a job without checkout while PEONS_CHECKOUT is off", debug: DEBUG, did: `called ${tool} with checkout ${checkout.repo}@${checkout.sha}`, fix: `drop checkout, or export PEONS_CHECKOUT=on once the Mischief host runs MISCHIEF_WORKSPACE=on, /reload, and call ${tool} again`, tag: "ParamsRefused", why: "checkout runs each peon in a read-only container on the Mischief host, and this desk has PEONS_CHECKOUT off" }));}
   const { repo, sha }: { readonly repo: string; readonly sha: string } = checkout;
@@ -429,6 +436,7 @@ export const makeTools = (deps: ToolDeps) => {
         {return yield* prompt({ accepted: RUN_SHAPE, debug: DEBUG, did: `called ${tool}`, fix: `call ${tool} with exactly one of workType or peon, like { workType: "research", brief }`, tag: "ParamsRefused", why: `it got ${given.workType === undefined ? "neither" : "both"}` });}
       const input = yield* inputOf(tool, given);
       if (given.checkout !== undefined) {yield* checkoutOf(tool, given.checkout, deps.checkout === true);}
+      yield* bareBaseOf(tool, given);
       const [name, version] = (given.peon ?? "").split("@");
       const target = given.workType === undefined ? { kind: "template", template: name, version: version === undefined ? null : Number(version) } : { kind: "work-type", workType: given.workType };
       const content = { base: given.base ?? null, ...(given.checkout === undefined ? {} : { checkout: given.checkout }), input, scope: given.scope ?? [], target };
