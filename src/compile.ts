@@ -95,7 +95,8 @@ const GATEWAY_OF = new Map([
   ["openai-codex/gpt-6.1-sol", "sol"],
 ]);
 
-const isDeepSeek = (model: string | undefined) => model === DEEPSEEK_ALIAS || model === DEEPSEEK_MODEL;
+const gatewayAlias = (model: string) => GATEWAY_OF.get(model) ?? model;
+const isDeepSeek = (model: string) => model === DEEPSEEK_ALIAS || model === DEEPSEEK_MODEL;
 const SKIM_WORK_TYPES = new Set(["skim", "research", "scan", "gather"]);
 
 const modelRefused = (tool: string, why: string, accepted: string, fix: string) => prompt({
@@ -125,10 +126,19 @@ const deepSeekRoute = (resolved: Resolved, { checkout, tool, workType }: ModelSe
   return routeWithProfile(resolved, { model: DEEPSEEK_ALIAS, thinking: "low" });
 };
 
-const pinnedModelRefusal = (loaded: LoadedTemplate, resolved: Resolved | null, { model, tool }: ModelSelection): Prompt | undefined => {
+interface TemplateModel {
+  readonly spec: Pick<LoadedTemplate["spec"], "kind" | "template" | "version"> & {
+    readonly profile: { readonly model: string };
+  };
+}
+
+const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { model, tool }: ModelSelection): Prompt | undefined => {
   const { spec } = loaded;
   const named = nameOf(spec.template, spec.version);
-  if (isDeepSeek(model ?? spec.profile.model) || resolved?.concept === "skim") {
+  if (isDeepSeek(gatewayAlias(spec.profile.model))) {
+    return modelRefused(tool, `template ${named} (kind ${spec.kind}) pins ${spec.profile.model}; DeepSeek only runs read-only gathering profiles, not templates`, "a template pinned to a non-DeepSeek model", `call ${tool} with a template pinned to a non-DeepSeek model, or use a read-only profile with docs to gather evidence`);
+  }
+  if ((model !== undefined && isDeepSeek(gatewayAlias(model))) || resolved?.concept === "skim") {
     return modelRefused(tool, `DeepSeek/skim is for read-only gathering, not template ${named} (kind ${spec.kind}); templates pin their model`, "a pinned template without a model override, or a read-only profile", `call ${tool} with the template and no model override for a verdict, or use a read-only profile with docs to gather evidence`);
   }
   if (model !== undefined && model !== spec.profile.model) {
@@ -137,20 +147,18 @@ const pinnedModelRefusal = (loaded: LoadedTemplate, resolved: Resolved | null, {
   return undefined;
 };
 
-export const selectModel = (resolved: Resolved | null, loaded: LoadedTemplate | null, options: ModelSelection): Resolved | null | Prompt => {
+export const selectModel = (resolved: Resolved | null, loaded: TemplateModel | null, options: ModelSelection): Resolved | null | Prompt => {
   if (loaded !== null) {return pinnedModelRefusal(loaded, resolved, options) ?? resolved;}
   if (resolved === null || !("profile" in resolved.route.specialist)) {return resolved;}
   const { profile } = resolved.route.specialist;
   const { gatewayOnly, model, tool } = options;
   const selected = model ?? profile.model;
-  const mapped = GATEWAY_OF.get(selected);
-  if (isDeepSeek(mapped ?? selected)) {return deepSeekRoute(resolved, options);}
-  if (gatewayOnly !== true || GATEWAY_MODELS.some((name) => name === selected)) {
-    return routeWithProfile(resolved, { ...profile, model: selected });
-  }
-  return mapped === undefined
-    ? modelRefused(tool, `the ${resolved.concept} route runs ${selected}, which Mischief's gateway does not serve`, `a gateway route or model override (${SWARM_MODELS.join(", ")})`, `call ${tool} with model: "sol", or fix the route in routing.json`)
-    : routeWithProfile(resolved, { ...profile, model: mapped });
+  const mapped = gatewayAlias(selected);
+  if (isDeepSeek(mapped)) {return deepSeekRoute(resolved, options);}
+  if (gatewayOnly !== true) {return routeWithProfile(resolved, { ...profile, model: selected });}
+  return GATEWAY_MODELS.some((name) => name === mapped)
+    ? routeWithProfile(resolved, { ...profile, model: mapped })
+    : modelRefused(tool, `the ${resolved.concept} route runs ${selected}, which Mischief's gateway does not serve`, `a gateway route or model override (${SWARM_MODELS.join(", ")})`, `call ${tool} with model: "sol", or fix the route in routing.json`);
 };
 const ModelRef = Schema.Union([Schema.Literals(GATEWAY_MODELS), Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._:-]*$/u))]);
 const ToolName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*$/u));
