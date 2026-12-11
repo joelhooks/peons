@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 
 import { loadCatalog } from "../extensions/pi/catalog.ts";
 import { identitySecretOf, liveEnv } from "../extensions/pi/live-host.ts";
-import { SWARM_DEFAULT_WORK_TYPE, expandSwarm, onGateway } from "../extensions/pi/tools.ts";
-import { Prompt } from "../src/compile.ts";
+import { SWARM_DEFAULT_WORK_TYPE, expandSwarm } from "../extensions/pi/tools.ts";
+import { Prompt, selectModel } from "../src/compile.ts";
 import { RouteRefused, resolveRoute } from "../src/routing.ts";
 import { ROOT, fakeHost, memoryFiles, run, toolsWith } from "./support.ts";
 
@@ -53,7 +53,7 @@ describe("peon_swarm one call", () => {
     const resolved = resolveRoute(live.routing, SWARM_DEFAULT_WORK_TYPE);
     expect(resolved).not.toBeInstanceOf(RouteRefused);
     if (resolved instanceof RouteRefused) {return;}
-    const onIt = onGateway(resolved, null);
+    const onIt = selectModel(resolved, null, { gatewayOnly: true, tool: "peon_swarm" });
     expect(onIt).not.toBeInstanceOf(Error);
   });
 });

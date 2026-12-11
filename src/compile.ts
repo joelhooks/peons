@@ -81,7 +81,77 @@ export const DocKey = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]{0,6
 export const RatKingName = Schema.String.check(Schema.isPattern(/^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)?[a-z][a-z0-9_-]{0,31}$/u));
 // Mischief's gateway aliases (GATEWAY_MODELS in mischief packages/thinking/src/gateway.ts), or a
 // provider/model ref.
-export const GATEWAY_MODELS = ["sol", "luna", "gpt-6-luna", "gpt-6.1-sol", "opus", "claude-opus-5-5"] as const;
+const DEEPSEEK_ALIAS = "deepseek";
+const DEEPSEEK_MODEL = "deepseek-v4.1-flash";
+const DEEPSEEK_REF = `opencode-go/${DEEPSEEK_MODEL}`;
+export const SWARM_MODELS = ["sol", "luna", "opus", DEEPSEEK_ALIAS] as const;
+export const ModelOverride = Schema.Literals(SWARM_MODELS);
+export const GATEWAY_MODELS = ["sol", "luna", "gpt-6-luna", "gpt-6.1-sol", "opus", "claude-opus-5-5", DEEPSEEK_ALIAS, DEEPSEEK_MODEL] as const;
+
+const GATEWAY_OF = new Map([
+  ["claude-bridge/claude-opus-5-5", "opus"],
+  [DEEPSEEK_REF, DEEPSEEK_ALIAS],
+  ["openai-codex/gpt-6-luna", "luna"],
+  ["openai-codex/gpt-6.1-sol", "sol"],
+]);
+
+const isDeepSeek = (model: string | undefined) => model === DEEPSEEK_ALIAS || model === DEEPSEEK_MODEL;
+const SKIM_WORK_TYPES = new Set(["skim", "research", "scan", "gather"]);
+
+const modelRefused = (tool: string, why: string, accepted: string, fix: string) => prompt({
+  accepted, debug: "read selectModel in src/compile.ts and the provider in Mischief packages/thinking/src/gateway.ts",
+  did: `called ${tool}`, fix, tag: "ModelRefused", why,
+});
+
+interface ModelSelection {
+  readonly checkout?: boolean;
+  readonly gatewayOnly?: boolean;
+  readonly model?: string;
+  readonly tool: string;
+  readonly workType?: string;
+}
+
+const routeWithProfile = (resolved: Resolved, profile: typeof Profile.Type): Resolved =>
+  ({ ...resolved, route: { ...resolved.route, specialist: { profile } } });
+
+const deepSeekRoute = (resolved: Resolved, { checkout, tool, workType }: ModelSelection): Resolved | Prompt => {
+  const requested = workType ?? resolved.concept;
+  if (!SKIM_WORK_TYPES.has(requested)) {
+    return modelRefused(tool, `DeepSeek cannot run work type ${JSON.stringify(requested)}; it is not for bug-finding, review, judging or councils`, "a skim, research, scan or gather profile", `call ${tool} with workType: "skim" for gathering, or select a non-DeepSeek route for this work`);
+  }
+  if (checkout === true) {
+    return modelRefused(tool, "DeepSeek on opencode-go has no workspace path and cannot read a checkout", "evidence in docs instead of checkout", `call ${tool} without checkout or base and pass the source evidence in docs`);
+  }
+  return routeWithProfile(resolved, { model: DEEPSEEK_ALIAS, thinking: "low" });
+};
+
+const pinnedModelRefusal = (loaded: LoadedTemplate, resolved: Resolved | null, { model, tool }: ModelSelection): Prompt | undefined => {
+  const { spec } = loaded;
+  const named = nameOf(spec.template, spec.version);
+  if (isDeepSeek(model ?? spec.profile.model) || resolved?.concept === "skim") {
+    return modelRefused(tool, `DeepSeek/skim is for read-only gathering, not template ${named} (kind ${spec.kind}); templates pin their model`, "a pinned template without a model override, or a read-only profile", `call ${tool} with the template and no model override for a verdict, or use a read-only profile with docs to gather evidence`);
+  }
+  if (model !== undefined && model !== spec.profile.model) {
+    return modelRefused(tool, `template ${named} pins model ${spec.profile.model}, and the job asked for ${model}`, "the template's pinned model", `drop model and call ${tool} again, or use a workType profile instead of the template`);
+  }
+  return undefined;
+};
+
+export const selectModel = (resolved: Resolved | null, loaded: LoadedTemplate | null, options: ModelSelection): Resolved | null | Prompt => {
+  if (loaded !== null) {return pinnedModelRefusal(loaded, resolved, options) ?? resolved;}
+  if (resolved === null || !("profile" in resolved.route.specialist)) {return resolved;}
+  const { profile } = resolved.route.specialist;
+  const { gatewayOnly, model, tool } = options;
+  const selected = model ?? profile.model;
+  const mapped = GATEWAY_OF.get(selected);
+  if (isDeepSeek(mapped ?? selected)) {return deepSeekRoute(resolved, options);}
+  if (gatewayOnly !== true || GATEWAY_MODELS.some((name) => name === selected)) {
+    return routeWithProfile(resolved, { ...profile, model: selected });
+  }
+  return mapped === undefined
+    ? modelRefused(tool, `the ${resolved.concept} route runs ${selected}, which Mischief's gateway does not serve`, `a gateway route or model override (${SWARM_MODELS.join(", ")})`, `call ${tool} with model: "sol", or fix the route in routing.json`)
+    : routeWithProfile(resolved, { ...profile, model: mapped });
+};
 const ModelRef = Schema.Union([Schema.Literals(GATEWAY_MODELS), Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9._:-]*$/u))]);
 const ToolName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*$/u));
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;

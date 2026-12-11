@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 
 import type { RunHostPort } from "../extensions/pi/host.ts";
 import type { ToolOutput } from "../extensions/pi/tools.ts";
-import { onGateway } from "../extensions/pi/tools.ts";
+import { selectModel } from "../src/compile.ts";
+import type { LoadedTemplate } from "../src/think-template.ts";
 import { RouteRefused, resolveRoute } from "../src/routing.ts";
 import type { Resolved } from "../src/routing.ts";
 import { catalog, fakeHost, forAll, memoryFiles, pick, routing, run, toolsWith } from "./support.ts";
@@ -40,6 +41,9 @@ const routed = (workType: string): Resolved => {
   if (resolved instanceof RouteRefused) {throw resolved;}
   return resolved;
 };
+
+const onGateway = (resolved: Resolved | null, loaded: LoadedTemplate | null, model?: string) =>
+  selectModel(resolved, loaded, { gatewayOnly: true, tool: "peon_run", ...(model === undefined ? {} : { model }) });
 
 const modelOf = (resolved: ReturnType<typeof onGateway>) => (resolved !== null && !(resolved instanceof Error) && "profile" in resolved.route.specialist ? resolved.route.specialist.profile.model : null);
 
