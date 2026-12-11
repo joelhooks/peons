@@ -32,12 +32,16 @@ const Input = {
   event: Type.Optional(Type.Object({ data: Type.Unknown(), name: Type.String() }, { description: "An event instead of a brief" })),
 };
 
+const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus"), Type.Literal("deepseek")], {
+  description: 'Override a workType profile. Use "deepseek" only for read-only gathering, with evidence in docs.',
+}));
+
 const RunJob = Type.Object({
   peon: Type.Optional(Type.String({ description: "A runnable catalog template, like change-review@1" })),
   workType: Type.Optional(Type.String({ description: "A work-type concept, like research or bugfix" })),
   ...Input,
   base: Type.Optional(Type.Object({ repo: Type.String(), sha: Type.String() })),
-  model: Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus")], { description: "Override the route's model on a workType job" })),
+  model: RouteModel,
   runId: Type.Optional(Type.String({ description: "Idempotency key. Default: a digest of the request" })),
   scope: Type.Optional(Type.Array(Type.String())),
 });
@@ -283,7 +287,7 @@ export default function peons(pi: ExtensionAPI) {
       briefs: Type.Optional(Type.Array(Type.String(), { description: "One peon per brief. Never include secrets.", maxItems: 64 })),
       docs: Input.docs,
       jobs: Type.Optional(Type.Array(RunJob, { maxItems: 64 })),
-      model: Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus")], { description: "Override the route's model on workType jobs" })),
+      model: RouteModel,
       peon: Type.Optional(Type.String({ description: "Shared target: a runnable catalog template, like change-review@1" })),
       scope: Type.Optional(Type.Array(Type.String())),
       swarmId: Type.Optional(Type.String({ description: "Lowercase id, like drovr-dead-code-a. Default: a digest of the jobs" })),
@@ -328,7 +332,7 @@ export default function peons(pi: ExtensionAPI) {
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false, readOnlyHint: false },
     description:
-      'Compile a workflow of peon steps into one Mischief plan and write it as a versioned doc under .peons/workflows/<id>/v<version>.json. Definition: { schema: "peons.workflow.v1", id, version, desk, steps: [{ id, kind: "peon", template | workType, input: { text, from?: ["input" | earlier step id] for a {profile} step, docs?: { <template input>: "input" | earlier step id } for a templated step }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }. Routes freeze now. Also accepts peons.workflow.v2 compositions with peon, digest-pinned v1 workflow, map and gather steps; see docs/workflow-v2.md. V2 writes a content-addressed definition.',
+      'Compile a workflow of peon steps into one Mischief plan and write it as a versioned doc under .peons/workflows/<id>/v<version>.json. Definition: { schema: "peons.workflow.v1", id, version, desk, steps: [{ id, kind: "peon", template | workType, model?: "sol" | "luna" | "opus" | "deepseek", input: { text, from?: ["input" | earlier step id] for a {profile} step, docs?: { <template input>: "input" | earlier step id } for a templated step }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }. Routes freeze now. Also accepts peons.workflow.v2 compositions with peon, digest-pinned v1 workflow, map and gather steps; see docs/workflow-v2.md. A v2 peon step or map peon task also accepts model. V2 writes a content-addressed definition.',
     execute: execute("workflow_define"),
     label: "Workflow define",
     name: "workflow_define",

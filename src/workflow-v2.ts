@@ -6,7 +6,7 @@
 import { Result, Schema } from "effect";
 
 import { PeonRequest } from "./contract.ts";
-import { DocKey, FROZEN_DOC, Frozen, INPUT_DOC, MischiefSubmission, Prompt, canonical, checkSubmission, compileRun, findThink, issuesOf, mischiefRunId, parseJson, prompt, sha256 } from "./compile.ts";
+import { DocKey, FROZEN_DOC, Frozen, INPUT_DOC, MischiefSubmission, ModelOverride, Prompt, canonical, checkSubmission, compileRun, findThink, issuesOf, mischiefRunId, parseJson, prompt, selectModel, sha256 } from "./compile.ts";
 import type { Compiled } from "./compile.ts";
 import { RouteRefused, resolveRoute } from "./routing.ts";
 import type { Resolved } from "./routing.ts";
@@ -21,7 +21,7 @@ const Digest = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/u));
 const Cap = Schema.Int.check(Schema.isBetween({ maximum: 64, minimum: 1 }));
 const Source = Schema.Struct({ from: Schema.String });
 const Input = Schema.Struct({ docs: Schema.Record(DocKey, Source), text: Schema.String.check(Schema.isMinLength(1)) });
-const Peon = Schema.Struct({ input: Input, kind: Schema.Literal("peon"), template: Schema.optionalKey(Schema.String), workType: Schema.optionalKey(Schema.String) });
+const Peon = Schema.Struct({ input: Input, kind: Schema.Literal("peon"), model: Schema.optionalKey(ModelOverride), template: Schema.optionalKey(Schema.String), workType: Schema.optionalKey(Schema.String) });
 // An already-defined v1 workflow is pinned, never expanded into separate submissions.
 const Workflow = Schema.Struct({ input: Input, kind: Schema.Literal("workflow"), workflow: DefinedWorkflow });
 const Task = Schema.Union([Peon, Workflow]);
@@ -91,7 +91,9 @@ const bindTask = (task: typeof Task.Type, desk: string, deps: WorkflowDeps): Bou
   let target: PeonRequest["target"] = request.target;
   if (task.workType !== undefined) {target = { kind: "work-type", workType: task.workType };}
   else if (loaded !== null) {target = { kind: "template", template: loaded.spec.template, version: loaded.spec.version };}
-  const seed = compileRun({ ...request, target }, resolved, loaded);
+  const selected = selectModel(resolved, loaded, { ...task, tool: "workflow_define" });
+  if (selected instanceof Prompt) {return selected;}
+  const seed = compileRun({ ...request, target }, selected, loaded);
   if (seed instanceof Prompt) {return seed;}
   const slots = Object.fromEntries(Object.keys(docs).map((key) => [key, loaded === null ? `brief-${key}` : key]));
   const limits = Object.fromEntries((loaded?.spec.inputs ?? []).map(({ doc, maxBytes }) => [doc, maxBytes]));

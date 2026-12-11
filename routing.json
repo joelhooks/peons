@@ -1,9 +1,9 @@
 {
   "schema": "agent-graph.routing.v0.1",
-  "version": 1,
+  "version": 2,
   "scheme": {
     "id": "worktype-v1",
-    "version": 2,
+    "version": 3,
     "concepts": {
       "work": {
         "broader": []
@@ -36,6 +36,11 @@
       "diagnosis": {
         "broader": [
           "investigation"
+        ]
+      },
+      "skim": {
+        "broader": [
+          "research"
         ]
       },
       "scan": {
@@ -122,6 +127,17 @@
       "status": "provisional",
       "why": "Luna medium is the fleet's research and context lane.",
       "source": "fleet prompt, Models section"
+    },
+    "skim": {
+      "specialist": {
+        "profile": {
+          "model": "opencode-go/deepseek-v4.1-flash",
+          "thinking": "low"
+        }
+      },
+      "status": "provisional",
+      "why": "Cheap read-only breadth: gather, summarize, locate, and map. Across 64 blind pairs, DeepSeek scored 3.78 for accuracy vs Luna's 4.53; wins were Luna 36, DeepSeek 27. DeepSeek found callers better even on summaries, but lost error handling and bug-finding 4–12 each. This route is not for bug-finding, review, judging or councils; no customer text.",
+      "source": "Zug DeepSeek bake-off Dec 10 2026 (blind Sol judge, 64 pairs)"
     },
     "scan": {
       "specialist": {

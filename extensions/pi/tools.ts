@@ -12,7 +12,7 @@ import { StringDecoder } from "node:string_decoder";
 import { Effect, Option, Result, Schema } from "effect";
 
 import { Brief, Check, Checkout, PeonRequest } from "../../src/contract.ts";
-import { DocKey, FROZEN_DOC, GATEWAY_MODELS, Prompt, canonical, compileRun, findThink, issuesOf, mischiefRunId, nameOf, prompt, sha256, thinkNames } from "../../src/compile.ts";
+import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
 import type { Compiled, FrozenStep } from "../../src/compile.ts";
 import { RouteRefused, resolveRoute } from "../../src/routing.ts";
 import type { Resolved } from "../../src/routing.ts";
@@ -51,7 +51,6 @@ export interface ToolDeps {
 
 const DEBUG = "read extensions/pi/tools.ts in joelhooks/peons";
 const SWARM_MAX = 64;
-const SWARM_MODELS = ["sol", "luna", "opus"] as const;
 const SWARM_DIR = ".peons/swarms";
 const NonEmpty = Schema.String.check(Schema.isMinLength(1));
 
@@ -130,7 +129,7 @@ const RunParams = Schema.Struct({
   checkout: Schema.optionalKey(Schema.Struct({ repo: Schema.String, sha: Schema.String })),
   docs: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   event: Schema.optionalKey(Schema.Struct({ data: Schema.Json, name: Schema.String })),
-  model: Schema.optionalKey(Schema.Literals(SWARM_MODELS)),
+  model: Schema.optionalKey(ModelOverride),
   peon: Schema.optionalKey(Schema.String),
   runId: Schema.optionalKey(Schema.String),
   scope: Schema.optionalKey(Schema.Array(Schema.String)),
@@ -190,17 +189,6 @@ export const expandSwarm = (given: typeof SwarmParams.Type): (typeof RunParams.T
   }));
 };
 
-// Routing names provider/model refs; Mischief's gateway takes only its own aliases, so a {profile}
-// route maps here, before compile, and the frozen record names the model that really runs.
-const GATEWAY_OF: Readonly<Record<string, string>> = {
-  "claude-bridge/claude-opus-5-5": "opus",
-  "openai-codex/gpt-6-luna": "luna",
-  "openai-codex/gpt-6.1-sol": "sol",
-};
-const onGatewayModel = (model: string) => (GATEWAY_MODELS.some((name) => name === model) ? model : GATEWAY_OF[model]);
-
-const modelRefused = (why: string, fix: string) => prompt({ accepted: `a route on ${Object.keys(GATEWAY_OF).join(", ")} or a gateway alias (${GATEWAY_MODELS.join(", ")}); model override one of ${SWARM_MODELS.join(", ")}`, debug: "read GATEWAY_OF in extensions/pi/tools.ts and GATEWAY_MODELS in mischief packages/thinking/src/gateway.ts", did: "asked to run a peon on Mischief's gateway", fix, tag: "ModelRefused", why: `${why}. opus runs only where the host sets the Opus bridge (celld does)` });
-
 const routeOf = (resolved: Resolved | null): FrozenStep["route"] => (resolved === null ? null : { concept: resolved.concept, specialist: resolved.route.specialist, status: resolved.route.status, tableVersion: resolved.tableVersion });
 
 const swarmKind = (result: PeonRunResult | null): string => {
@@ -209,17 +197,6 @@ const swarmKind = (result: PeonRunResult | null): string => {
 };
 
 const withModel = <T extends object>(content: T, model: string | undefined) => (model === undefined ? content : { ...content, model });
-
-export const onGateway = (resolved: Resolved | null, loaded: LoadedTemplate | null, model?: string): Resolved | null | Prompt => {
-  if (loaded !== null) {
-    return model === undefined || model === loaded.spec.profile.model ? resolved : modelRefused(`template ${loaded.spec.template}@${loaded.spec.version} pins model ${loaded.spec.profile.model}, and the job asked for ${model}`, "drop model from the job, or use a workType route instead of the template");
-  }
-  if (resolved === null || !("profile" in resolved.route.specialist)) {return resolved;}
-  const { profile } = resolved.route.specialist;
-  const mapped = model ?? onGatewayModel(profile.model);
-  if (mapped === undefined) {return modelRefused(`the ${resolved.concept} route runs ${profile.model}, which Mischief's gateway does not serve`, `pass model: "sol" (or "opus") on the job, or move the ${resolved.concept} route to a gateway model in routing.json`);}
-  return { ...resolved, route: { ...resolved.route, specialist: { profile: { ...profile, model: mapped } } } };
-};
 
 const INPUT_SHAPE = 'brief: "<text>", docs?: { <slug>: "<text>" } | event: { name, data }';
 const InputParams = { brief: RunParams.fields.brief, docs: RunParams.fields.docs, event: RunParams.fields.event };
@@ -435,12 +412,13 @@ export const makeTools = (deps: ToolDeps) => {
       if ((given.workType === undefined) === (given.peon === undefined))
         {return yield* prompt({ accepted: RUN_SHAPE, debug: DEBUG, did: `called ${tool}`, fix: `call ${tool} with exactly one of workType or peon, like { workType: "research", brief }`, tag: "ParamsRefused", why: `it got ${given.workType === undefined ? "neither" : "both"}` });}
       const input = yield* inputOf(tool, given);
-      if (given.checkout !== undefined) {yield* checkoutOf(tool, given.checkout, deps.checkout === true);}
       yield* bareBaseOf(tool, given);
       const [name, version] = (given.peon ?? "").split("@");
       const target = given.workType === undefined ? { kind: "template", template: name, version: version === undefined ? null : Number(version) } : { kind: "work-type", workType: given.workType };
-      const content = { base: given.base ?? null, ...(given.checkout === undefined ? {} : { checkout: given.checkout }), input, scope: given.scope ?? [], target };
-      const identity = withModel(content, given.model);
+      const { checkout } = given;
+      const checkoutFields = checkout === undefined ? {} : { checkout };
+      const content = { base: given.base ?? null, input, scope: given.scope ?? [], target };
+      const identity = withModel({ ...content, ...checkoutFields }, given.model);
       const runId = given.runId ?? defaultRunId(identity);
       const request = yield* decodeRequest(tool, { desk, runId, schema: "peons.request.v1", ...content });
       const refusedAs = (template: string, route: FrozenStep["route"], refused: Prompt) => ({ refused: output(refusedRecord(request, template, route, refused)) });
@@ -448,9 +426,10 @@ export const makeTools = (deps: ToolDeps) => {
       if ("refused" in targeted) {return { refused: targeted.refused };}
       const { loaded, resolved: routed } = targeted;
       const refusedName = loaded?.spec.template ?? routed?.concept.replaceAll("_", "-") ?? "unrouted";
-      const resolved = onGateway(routed, loaded, given.model);
+      const resolved = selectModel(routed, loaded, { ...given, checkout: checkout !== undefined, gatewayOnly: true, tool });
       if (resolved instanceof Prompt) {return refusedAs(refusedName, routeOf(routed), resolved);}
-      const compiled = compileRun(request, resolved, loaded);
+      if (checkout !== undefined) {yield* checkoutOf(tool, checkout, deps.checkout === true);}
+      const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded);
       if (compiled instanceof Prompt) {return refusedAs(refusedName, routeOf(resolved), compiled);}
       return { compiled, digest: sha256(canonical(identity)), refusedName, request, route: compiled.frozen.steps[compiled.frozen.final]?.route ?? null };
     });

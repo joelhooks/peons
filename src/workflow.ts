@@ -16,6 +16,7 @@ import {
   FrozenStep,
   INPUT_DOC,
   MischiefSubmission,
+  ModelOverride,
   Prompt,
   StateKey,
   DocKey,
@@ -27,6 +28,7 @@ import {
   mischiefRunId,
   parseJson,
   profileOf,
+  selectModel,
   promptOfRefused,
   prompt,
   sha256,
@@ -61,6 +63,7 @@ export const WorkflowStep = Schema.Struct({
   id: Schema.String,
   input: Schema.Struct({ docs: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)), from: Schema.optionalKey(Schema.Array(Schema.String)), text: NonEmpty }),
   kind: Schema.String,
+  model: Schema.optionalKey(ModelOverride),
   template: Schema.optionalKey(Schema.String),
   workType: Schema.optionalKey(Schema.String),
 });
@@ -90,7 +93,7 @@ export const DefinedWorkflow = Schema.Struct({
 export type DefinedWorkflow = typeof DefinedWorkflow.Type;
 
 export const ACCEPTED_SHAPE =
-  'peons.workflow.v1: { schema, id, version, desk, steps: [{ id, kind: "peon", template: "<name>[@<version>]" | workType: "<concept>", input: { text, from?: ["input" | <earlier step id>], docs?: { <template input>: "input" | <earlier step id> } }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }';
+  'peons.workflow.v1: { schema, id, version, desk, steps: [{ id, kind: "peon", template: "<name>[@<version>]" | workType: "<concept>", model?: "sol" | "luna" | "opus" | "deepseek", input: { text, from?: ["input" | <earlier step id>], docs?: { <template input>: "input" | <earlier step id> } }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }';
 const DEBUG = "read src/workflow.ts in joelhooks/peons";
 const FIX = "call workflow_define({ workflow }) with the step fixed";
 
@@ -176,21 +179,18 @@ const plannedStep = (step: WorkflowStep, earlier: readonly string[], deps: Workf
   if (refused !== undefined) {return refused;}
 
   if ((step.template === undefined) === (step.workType === undefined)) {return refuse("TargetRefused", `${at} names ${step.template === undefined ? "neither" : "both"} a template and a work type`, "exactly one of template or workType");}
-  if (step.template !== undefined) {
-    const loaded = findThink(deps.think, step.template);
-    if (loaded === undefined) {return refuse("TemplateRefused", `${at} names template ${JSON.stringify(step.template)}, which is not a cell-ready think template in this catalog`, thinkNames(deps.think).join(", ") || "none yet");}
-    return templatedStep(step, at, loaded, null, definition);
-  }
-  const resolved = resolveRoute(deps.routing, step.workType ?? "");
-  if (resolved instanceof RouteRefused) {return refuse("RouteRefused", `${at} has work type ${JSON.stringify(resolved.workType)}, and ${resolved.reason}`, resolved.accepted.join(", "));}
-  const {specialist} = resolved.route;
-  if ("peon" in specialist) {
-    const loaded = findThink(deps.think, specialist.peon);
-    if (loaded === undefined) {return refuse("TemplateRefused", `${at} routes to ${specialist.peon}, which is not a cell-ready think template in this catalog`, thinkNames(deps.think).join(", ") || "none yet");}
-    return templatedStep(step, at, loaded, resolved, definition);
-  }
+  const routed = step.workType === undefined ? null : resolveRoute(deps.routing, step.workType);
+  if (routed instanceof RouteRefused) {return refuse("RouteRefused", `${at} has work type ${JSON.stringify(routed.workType)}, and ${routed.reason}`, routed.accepted.join(", "));}
+  const specialist = routed?.route.specialist;
+  const wanted = step.template ?? (specialist !== undefined && "peon" in specialist ? specialist.peon : undefined);
+  const loaded = wanted === undefined ? null : findThink(deps.think, wanted);
+  if (loaded === undefined) {return refuse("TemplateRefused", `${at} names or routes to template ${JSON.stringify(wanted)}, which is not a cell-ready think template in this catalog`, thinkNames(deps.think).join(", ") || "none yet");}
+  const resolved = selectModel(routed, loaded, { ...step, tool: "workflow_define" });
+  if (resolved instanceof Prompt) {return resolved;}
+  if (loaded !== null) {return templatedStep(step, at, loaded, resolved, definition);}
+  if (resolved === null || !("profile" in resolved.route.specialist)) {return refuse("TargetRefused", `${at} did not resolve to a profile`, "a work type with a profile or a runnable template");}
   if (step.input.docs !== undefined) {return refuse("InputRefused", `${at} routes to a {profile}, which declares no template inputs; it lists the docs it reads in input.from`, 'input.from: ["input" | <earlier step id>]');}
-  const { profile } = specialist;
+  const { profile } = resolved.route.specialist;
   const text = thinkPrompt({ inputs: (step.input.from ?? []).map(docOf), notes: [`Workflow ${definition.id} v${definition.version}, step ${step.id}.`], task: step.input.text, who: `You work on ${resolved.concept} with no template.` });
   return { docs: {}, frozen: { cites: {}, profile, route: routeRecord(resolved), template: null, verdict: null }, step, think: { agent: { model: profile.model, thinking: profile.thinking }, kind: "think", prompt: text, writes: step.id } };
 };
