@@ -114,7 +114,7 @@ const holds = async ({ batches, cap, commands }: Case, report?: (why: string) =>
       thinking: { line: `sol · ${command.input} tok · ${status}`, tokens: { cacheRead: 0, cacheWrite: 0, input: command.input, output: 0 } },
       value: command.outcome === "rejected" ? "rejected" : "done",
     });
-    // gpt-6.1-sol lists input at $2 per million tokens.
+    // gpt-6.2-sol (like 6.1) lists input at $2 per million tokens.
     leaf.costs[leaf.attempt - 1] = (command.input * 2) / 1_000_000;
     if (command.outcome === "done") {leaf.status = "done";}
     else if (command.outcome === "stuck" || command.outcome === "envelope-exceeded") {leaf.status = "aborting";}

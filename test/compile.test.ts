@@ -194,7 +194,7 @@ describe("submission boundary", () => {
   it("accepts the gateway model aliases and provider/model refs, and nothing else", () => {
     const out = compiled(compileFor(request({ input: { docs: { evidence: "e" }, kind: "brief", text: "Why?" }, target: { kind: "template", template: "fix-ask", version: 2 } })));
     const withModel = (model: string) => Result.isSuccess(decodeSubmission({ ...out.plan, envelope: { ...out.plan.envelope, models: [model] } }));
-    expect(["sol", "luna", "gpt-6-luna", "gpt-6.1-sol", "openai-codex/gpt-6.1-sol", "claude-bridge/claude-haiku-5-5"].map(withModel)).toEqual([true, true, true, true, true, true]);
+    expect(["sol", "luna", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol", "openai-codex/gpt-6.1-sol", "claude-bridge/claude-haiku-5-5"].map(withModel)).toEqual([true, true, true, true, true, true, true]);
     expect(["gpt-7", "", "Sol", "openai-codex/"].map(withModel)).toEqual([false, false, false, false]);
   });
 });
