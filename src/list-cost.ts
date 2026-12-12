@@ -5,6 +5,8 @@ import type { RunReport } from "./run-report.ts";
 const prices: Readonly<Record<string, { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number }>> = {
   "claude-opus-5-5": { cacheRead: 0.2, cacheWrite: 5, input: 4, output: 20 },
   "gpt-6.1-sol": { cacheRead: 0.1, cacheWrite: 2.5, input: 2, output: 10 },
+  // gpt-6.2-sol: same base tier as 6.1 in pi-ai's OpenAI model data, checked 2026-12-12; `sol` is 6.2 since Mischief #99.
+  "gpt-6.2-sol": { cacheRead: 0.1, cacheWrite: 2.5, input: 2, output: 10 },
   opus: { cacheRead: 0.2, cacheWrite: 5, input: 4, output: 20 },
   sol: { cacheRead: 0.1, cacheWrite: 2.5, input: 2, output: 10 },
 };

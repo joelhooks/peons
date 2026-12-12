@@ -86,13 +86,15 @@ const DEEPSEEK_MODEL = "deepseek-v4.1-flash";
 const DEEPSEEK_REF = `opencode-go/${DEEPSEEK_MODEL}`;
 export const SWARM_MODELS = ["sol", "luna", "opus", DEEPSEEK_ALIAS] as const;
 export const ModelOverride = Schema.Literals(SWARM_MODELS);
-export const GATEWAY_MODELS = ["sol", "luna", "gpt-6-luna", "gpt-6.1-sol", "opus", "claude-opus-5-5", DEEPSEEK_ALIAS, DEEPSEEK_MODEL] as const;
+export const GATEWAY_MODELS = ["sol", "luna", "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-sol", "opus", "claude-opus-5-5", DEEPSEEK_ALIAS, DEEPSEEK_MODEL] as const;
 
 const GATEWAY_OF = new Map([
   ["claude-bridge/claude-opus-5-5", "opus"],
   [DEEPSEEK_REF, DEEPSEEK_ALIAS],
   ["openai-codex/gpt-6-luna", "luna"],
-  ["openai-codex/gpt-6.1-sol", "sol"],
+  ["openai-codex/gpt-6.2-sol", "sol"],
+  // Mischief #99 moved `sol` to 6.2; a route still pinning 6.1 keeps 6.1 by its explicit id.
+  ["openai-codex/gpt-6.1-sol", "gpt-6.1-sol"],
 ]);
 
 const gatewayAlias = (model: string) => GATEWAY_OF.get(model) ?? model;

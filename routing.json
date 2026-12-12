@@ -79,7 +79,7 @@
     "work": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.1-sol",
+          "model": "openai-codex/gpt-6.2-sol",
           "thinking": "medium"
         }
       },
@@ -164,7 +164,7 @@
     "ui": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.1-sol",
+          "model": "openai-codex/gpt-6.2-sol",
           "thinking": "medium"
         }
       },
@@ -175,7 +175,7 @@
     "feature": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.1-sol",
+          "model": "openai-codex/gpt-6.2-sol",
           "thinking": "medium"
         }
       },

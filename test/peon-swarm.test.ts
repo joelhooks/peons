@@ -110,11 +110,18 @@ describe("peon_swarm", () => {
   });
 });
 
+const routedOn = (model: string) => ({ ...routed("work"), route: { ...routed("work").route, specialist: { profile: { model, thinking: "medium" as const } } } });
+
 describe("onGateway", () => {
   it("maps a routed provider model to its gateway alias, and a job's model wins", () => {
     expect(modelOf(onGateway(routed("work"), null))).toBe("sol");
     expect(modelOf(onGateway(routed("scan"), null))).toBe("luna");
     expect(modelOf(onGateway(routed("scan"), null, "opus"))).toBe("opus");
+  });
+
+  it("sends a 6.2-sol route as the sol alias, and keeps a route that pins 6.1-sol on 6.1 by its explicit id", () => {
+    expect(modelOf(onGateway(routedOn("openai-codex/gpt-6.2-sol"), null))).toBe("sol");
+    expect(modelOf(onGateway(routedOn("openai-codex/gpt-6.1-sol"), null))).toBe("gpt-6.1-sol");
   });
 
   it("refuses a route the gateway cannot serve, and a model override on a template that pins its own", () => {
