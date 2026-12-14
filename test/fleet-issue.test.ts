@@ -9,12 +9,12 @@ import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { prompt } from "../src/compile.ts";
-import { FRICTION_MAX, FRICTION_NOTE, frictionOf, withFrictionNote } from "../src/friction.ts";
+import { FENCE_SCAN_MAX, FRICTION_MAX, FRICTION_NOTE, JSON_SCAN_MAX, frictionOf, withFrictionNote } from "../src/friction.ts";
 import { decodeVerdict } from "../src/run-report.ts";
 import { defineWorkflow } from "../src/workflow.ts";
 import { HostFailure, PlanRefused } from "../extensions/pi/host.ts";
 import type { RunHostPort } from "../extensions/pi/host.ts";
-import { argvOf, execCli, makeReporter, observersFor, reportingHost } from "../extensions/pi/fleet-issue.ts";
+import { LIMITS, SESSION_CAP, argvOf, execCli, makeReporter, observersFor, reportingHost } from "../extensions/pi/fleet-issue.ts";
 import type { Observers, Reporter } from "../extensions/pi/fleet-issue.ts";
 import { makeTools } from "../extensions/pi/tools.ts";
 import { DESK, catalog, fakeHost, memoryFiles, mischiefRunId, run, toolsWith } from "./support.ts";
@@ -206,7 +206,7 @@ describe("fleet-issue hook: host failures", () => {
   });
 });
 
-const doneWith = async (reporter: Reporter, fake: FakeHost, request: typeof scanRun | typeof askRun, doc: string, artifact: string) => {
+const doneWith = async (reporter: Reporter, fake: FakeHost, request: { readonly runId: string } & Record<string, unknown>, doc: string, artifact: string) => {
   await run(reportedTools(fake, reporter, "peon_run").peon_run(request));
   const id = mischiefRunId(DESK, request.runId);
   fake.patch(id, { docs: { ...fake.runs.get(id)?.report.docs, [doc]: artifact }, status: "done", value: "done" });
@@ -313,6 +313,32 @@ describe("fleet-issue: optional, throttled, as the desk", () => {
     expect(flagsOf(argv)).toMatchObject({ as: ["peons/desk"], for: ["peon:r1"] });
   });
 
+  it("keys the session throttle on the bounded text it sends, so errors that differ only past the bound file once", async () => {
+    const { reporter } = reporterOf();
+    const head = "x".repeat(LIMITS.error + 50);
+    reporter.file({ doing: "a", error: `${head} first tail`, subject: "peon:a", tags: [], thing: "t" });
+    reporter.file({ doing: "b", error: `${head} second tail`, subject: "peon:b", tags: [], thing: "t" });
+    reporter.file({ doing: "c", error: "e", subject: "peon:c", tags: [], thing: `${"y".repeat(LIMITS.thing + 5)} one` });
+    reporter.file({ doing: "d", error: "e", subject: "peon:d", tags: [], thing: `${"y".repeat(LIMITS.thing + 5)} two` });
+    await reporter.settled();
+    const argvs = await recorded();
+    expect(argvs).toHaveLength(2);
+  });
+
+  it(`files at most ${SESSION_CAP} reports a session, logs the cap once, and starts again after a reset`, async () => {
+    const { logs, reporter } = reporterOf();
+    for (let index = 0; index < SESSION_CAP + 5; index += 1) {reporter.file({ doing: "d", error: `error ${index}`, subject: "peon:r", tags: [], thing: "t" });}
+    await reporter.settled();
+    const capped = await recorded();
+    expect(capped).toHaveLength(SESSION_CAP);
+    expect(logs.filter((line) => line.includes("the cap"))).toHaveLength(1);
+    reporter.reset();
+    reporter.file({ doing: "d", error: "after reset", subject: "peon:r", tags: [], thing: "t" });
+    await reporter.settled();
+    const after = await recorded();
+    expect(after).toHaveLength(SESSION_CAP + 1);
+  });
+
   it("writes every value as --flag=value, so text starting with a dash is never a flag, and bounds long text", () => {
     const argv = argvOf({ doing: "d", error: "-x and more", subject: "peon:r", tags: ["peons"], thing: "t".repeat(400) }, undefined, false);
     expect(argv).toContain("--error=-x and more");
@@ -321,7 +347,69 @@ describe("fleet-issue: optional, throttled, as the desk", () => {
   });
 });
 
+// change-review@1-shaped judge (the fix-review@1 fixture, kind judge): a verdict with a top-level
+// friction key decodes and quote-checks exactly as the same verdict without it.
+const reviewRun = { brief: "Review it.", docs: { subject: "diff --git a/x b/x\n+fence" }, runId: "req-review", workType: "review" };
+const reviewVerdict = (quote: string, friction: boolean) => JSON.stringify({
+  blockers: [],
+  checked: ["the diff"],
+  findings: [{ claim: "adds a fence", evidence: [{ quote, source: "subject" }] }],
+  ...(friction ? { friction: [{ error: "rg: command not found", thing: "ripgrep in the cell", workaround: "used grep -R" }] } : {}),
+  schema: "peons.verdict.change-review.v1",
+  unverified: [],
+  verdict: "approve",
+});
+const reviewed = async (quote: string, friction: boolean) => {
+  const { reporter } = reporterOf();
+  const before = await recorded();
+  const fake = fakeHost();
+  const verdict = reviewVerdict(quote, friction);
+  const status = await doneWith(reporter, fake, reviewRun, "review", verdict);
+  const verify = await run(reportedTools(fake, reporter, "peon_verify").peon_verify({ runId: reviewRun.runId }));
+  await reporter.settled();
+  const [, quoteLine] = verify.text.split("\n");
+  const after = await recorded();
+  return { decoded: decodeVerdict("peons.verdict.change-review.v1", verdict).ok, filed: after.length - before.length, quoteLine, status: status.text.split(" · ")[0], verifyError: verify.isError };
+};
+
+describe("friction on review and judge verdicts", () => {
+  it("leaves the verdict decode and the quote check unchanged, for valid and invalid quotes", async () => {
+    const validPlain = await reviewed("+fence", false);
+    const validFriction = await reviewed("+fence", true);
+    expect(validPlain).toMatchObject({ decoded: true, filed: 0, status: "✅ done", verifyError: false });
+    expect(validFriction).toEqual({ ...validPlain, filed: 1 });
+    expect(validFriction.quoteLine).toMatch(/^✅ verdict-quotes:review/u);
+    const badPlain = await reviewed("+fenceX", false);
+    const badFriction = await reviewed("+fenceX", true);
+    expect(badPlain).toMatchObject({ decoded: true, filed: 0, status: "✅ done", verifyError: true });
+    expect(badFriction).toEqual({ ...badPlain, filed: 1 });
+    expect(badFriction.quoteLine).toMatch(/^❌ verdict-quotes:review/u);
+  });
+});
+
+const fence = (list: unknown) => `\`\`\`peon-friction\n${JSON.stringify(list)}\n\`\`\``;
+
 describe("friction contract", () => {
+  const one = { error: "e", thing: "t", workaround: "w" };
+
+  it("accepts the fence only as the answer's last non-whitespace content", () => {
+    expect(frictionOf(`Answer.\n${fence([one])}\n  \n`)).toEqual([one]);
+    expect(frictionOf(`Answer.\n${fence([one])}\nAnd one more line.`)).toEqual([]);
+    expect(frictionOf(`Answer.\n${fence([one])}\n\`\`\`js\nconst x = 1;\n\`\`\``)).toEqual([]);
+    expect(frictionOf(`Inline ${fence([one])}`)).toEqual([]);
+  });
+
+  it("bounds the scan: JSON only under JSON_SCAN_MAX characters, the fence only in the last FENCE_SCAN_MAX", () => {
+    const json = (padding: number) => JSON.stringify({ friction: [one], pad: "p".repeat(padding) });
+    const under = json(JSON_SCAN_MAX - 100);
+    expect(under.length).toBeLessThanOrEqual(JSON_SCAN_MAX);
+    expect(frictionOf(under)).toEqual([one]);
+    expect(frictionOf(json(JSON_SCAN_MAX))).toEqual([]);
+    // A long answer whose final block is small still files; a block that starts before the tail does not.
+    expect(frictionOf(`${"a".repeat(2 * 1024 * 1024)}\n${fence([one])}`)).toEqual([one]);
+    expect(frictionOf(`Answer.\n${fence([one, { pad: "q".repeat(FENCE_SCAN_MAX) }])}`)).toEqual([]);
+  });
+
   const entry = { error: "e", thing: "t", workaround: "w" };
   it("reads a JSON object's friction key, a JSON string's, and the last peon-friction block of text", () => {
     expect(frictionOf({ friction: [entry], schema: "x" })).toEqual([entry]);

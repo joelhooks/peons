@@ -92,13 +92,21 @@ export const reporterName = (env: NodeJS.ProcessEnv): string | undefined =>
 // fleet-issue, so it is quoted.
 const flag = (name: string, value: string) => `--${name}=${value === "-" ? "'-'" : value}`;
 
+// The most text each field sends. The session throttle keys on the bounded thing and error, so two
+// errors that differ only past the bound are one report, as they are on the board.
+export const LIMITS = { doing: 300, error: 1000, thing: 120, workaround: 300 } as const;
+// At most this many reports per session; hitting it is logged once.
+export const SESSION_CAP = 20;
+
+export const throttleKey = (issue: Issue) => `${bounded(issue.thing, LIMITS.thing)}\n${bounded(issue.error, LIMITS.error)}`;
+
 export const argvOf = (issue: Issue, as: string | undefined, withFor: boolean): string[] => [
   "report",
   ...(issue.kind === undefined ? [] : [flag("kind", issue.kind)]),
-  flag("thing", bounded(issue.thing, 120)),
-  flag("error", bounded(issue.error, 1000)),
-  flag("doing", bounded(issue.doing, 300)),
-  ...(issue.workaround === undefined ? [] : [flag("workaround", bounded(issue.workaround, 500))]),
+  flag("thing", bounded(issue.thing, LIMITS.thing)),
+  flag("error", bounded(issue.error, LIMITS.error)),
+  flag("doing", bounded(issue.doing, LIMITS.doing)),
+  ...(issue.workaround === undefined ? [] : [flag("workaround", bounded(issue.workaround, LIMITS.workaround))]),
   ...issue.tags.map((tag) => flag("tag", tag)),
   ...(as === undefined ? [] : [flag("as", as)]),
   ...(withFor ? [flag("for", issue.subject)] : []),
@@ -111,6 +119,7 @@ export const makeReporter = (deps: ReporterDeps): Reporter => {
   const pending = new Set<Promise<void>>();
   let seen = new Set<string>();
   let logged = false;
+  let capLogged = false;
   let forProbe: Promise<boolean> | null = null;
   const logOnce = (line: string) => {
     if (logged) {return;}
@@ -149,8 +158,15 @@ export const makeReporter = (deps: ReporterDeps): Reporter => {
   return {
     file: (issue) => {
       try {
-        const key = `${issue.thing}\n${issue.error}`;
+        const key = throttleKey(issue);
         if (seen.has(key)) {return;}
+        if (seen.size >= SESSION_CAP) {
+          if (!capLogged) {
+            capLogged = true;
+            log(`fleet-issue: ${SESSION_CAP} reports this session, the cap; further reports this session are dropped.`);
+          }
+          return;
+        }
         seen.add(key);
         void track(issue);
       } catch {
@@ -160,6 +176,7 @@ export const makeReporter = (deps: ReporterDeps): Reporter => {
     reset: () => {
       seen = new Set();
       logged = false;
+      capLogged = false;
       forProbe = null;
     },
     settled: async () => {

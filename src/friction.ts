@@ -7,7 +7,12 @@
 //   decode structs and ignore keys they do not declare, so a verdict with friction still decodes,
 //   and its quotes still verify.
 // - any other answer (a {profile} route's free-form artifact) ends with one fenced block whose info
-//   string is peon-friction, holding the same JSON array.
+//   string is peon-friction, holding the same JSON array. The block must be the last non-whitespace
+//   content, so a quoted example followed by more text is never filed.
+//
+// The desk reads friction synchronously while a tool result returns, so nothing here scales with the
+// doc: a JSON string is parsed only under JSON_SCAN_MAX characters, and the fence is looked for only
+// in the last FENCE_SCAN_MAX characters.
 //
 // Friction is advisory. A missing, malformed or oversized list is ignored, never a failed run.
 import { Schema } from "effect";
@@ -18,13 +23,15 @@ import type { MischiefSubmission, StateNode } from "./compile.ts";
 export const FRICTION_KEY = "friction";
 export const FRICTION_FENCE = "peon-friction";
 export const FRICTION_MAX = 3;
+export const JSON_SCAN_MAX = 256 * 1024;
+export const FENCE_SCAN_MAX = 8 * 1024;
 
 const Bounded = (max: number) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(max));
 
 export const FrictionEntry = Schema.Struct({
-  error: Bounded(500),
+  error: Bounded(300),
   thing: Bounded(120),
-  workaround: Bounded(500),
+  workaround: Bounded(300),
 });
 export type FrictionEntry = typeof FrictionEntry.Type;
 
@@ -50,18 +57,30 @@ const parsed = (text: string): unknown => {
   }
 };
 
-const FENCE = new RegExp(`(?:^|\\n)\`\`\`${FRICTION_FENCE}[ \\t]*\\n([\\s\\S]*?)\\n\`\`\`[ \\t]*(?:\\n|$)`, "gu");
+const OPENER = `\`\`\`${FRICTION_FENCE}`;
+// From the last opener: the block runs to the end of the answer, closed by a fence and then only
+// whitespace. A closing fence followed by more text leaves that text in the body, which is not JSON.
+const FINAL_BLOCK = new RegExp(`^${OPENER}[ \\t]*\\n(?<body>[\\s\\S]*)\\n\`\`\`\\s*$`, "u");
+
+// A fenced block that ends the answer, found in its last FENCE_SCAN_MAX characters only.
+const finalBlock = (doc: string): string | undefined => {
+  const from = Math.max(0, doc.length - FENCE_SCAN_MAX);
+  const found = doc.slice(from).lastIndexOf(OPENER);
+  const at = from + found;
+  if (found === -1 || (at > 0 && doc[at - 1] !== "\n")) {return undefined;}
+  return FINAL_BLOCK.exec(doc.slice(at))?.groups?.body;
+};
 
 // The friction a run doc carries, or [] when it carries none that decodes.
 export const frictionOf = (doc: unknown): readonly FrictionEntry[] => {
   if (isRecord(doc)) {return entriesOf(doc[FRICTION_KEY]);}
   if (typeof doc !== "string") {return [];}
-  const whole = parsed(doc);
-  if (isRecord(whole)) {return entriesOf(whole[FRICTION_KEY]);}
-  // The last fenced block wins: a peon quoting an example earlier in its answer is not reporting it.
-  const blocks = [...doc.matchAll(FENCE)];
-  const last = blocks.at(-1)?.[1];
-  return last === undefined ? [] : entriesOf(parsed(last));
+  if (doc.length <= JSON_SCAN_MAX && doc.trimStart().startsWith("{")) {
+    const whole = parsed(doc);
+    if (isRecord(whole)) {return entriesOf(whole[FRICTION_KEY]);}
+  }
+  const body = finalBlock(doc);
+  return body === undefined ? [] : entriesOf(parsed(body));
 };
 
 export const FRICTION_NOTE = [
