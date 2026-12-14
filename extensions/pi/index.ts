@@ -273,7 +273,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status.",
+    description: "Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status. Customer data stays on sol or luna, never deepseek.",
     execute: execute("peon_run"),
     label: "Peon run",
     name: "peon_run",
@@ -282,7 +282,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }).`,
+    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }).`,
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",
