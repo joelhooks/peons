@@ -14,6 +14,7 @@ import { Effect, Option, Result, Schema } from "effect";
 import { Brief, Check, Checkout, PeonRequest } from "../../src/contract.ts";
 import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
 import type { Compiled, FrozenStep } from "../../src/compile.ts";
+import { withFrictionNote } from "../../src/friction.ts";
 import { RouteRefused, resolveRoute } from "../../src/routing.ts";
 import type { Resolved } from "../../src/routing.ts";
 import { decodeVerdict, docText, escalationId, fromRunReport, frozenOf, verdictDocs } from "../../src/run-report.ts";
@@ -27,6 +28,8 @@ import { requiresOf } from "../../src/think-template.ts";
 import type { LoadedTemplate } from "../../src/think-template.ts";
 import type { Catalog } from "./catalog.ts";
 import type { RunHostPort } from "./host.ts";
+import { observersFor, reportingHost } from "./fleet-issue.ts";
+import type { Reporter } from "./fleet-issue.ts";
 import { writeOutputFile } from "./output-file.ts";
 
 export interface ToolOutput {
@@ -47,6 +50,8 @@ export interface ToolDeps {
   readonly files: Files;
   readonly cwd: string;
   readonly checkout?: boolean;
+  // Files run failures and peon friction on the fleet issue board as this desk (fleet-issue.ts).
+  readonly reporter?: Reporter;
 }
 
 const DEBUG = "read extensions/pi/tools.ts in joelhooks/peons";
@@ -364,6 +369,9 @@ const targetOf = (catalog: Catalog, request: PeonRequest, templatesAccepted: str
 export const makeTools = (deps: ToolDeps) => {
   const { catalog } = deps;
   const templatesAccepted = thinkNames(catalog.think).join(", ") || "none yet";
+  // Every host call a tool makes goes through the reporting wrapper, named for that tool.
+  const { reporter } = deps;
+  const hostFor = (tool: string) => (reporter === undefined ? deps.host : deps.host.pipe(Effect.map((host) => reportingHost(host, observersFor(reporter, tool)))));
 
   const peon_catalog = (raw: unknown) =>
     params("peon_catalog", Schema.Struct({}), "{}")(raw ?? {}).pipe(
@@ -431,7 +439,7 @@ export const makeTools = (deps: ToolDeps) => {
       if (checkout !== undefined) {yield* checkoutOf(tool, checkout, deps.checkout === true);}
       const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded);
       if (compiled instanceof Prompt) {return refusedAs(refusedName, routeOf(resolved), compiled);}
-      return { compiled, digest: sha256(canonical(identity)), refusedName, request, route: compiled.frozen.steps[compiled.frozen.final]?.route ?? null };
+      return { compiled: { ...compiled, plan: withFrictionNote(compiled.plan) }, digest: sha256(canonical(identity)), refusedName, request, route: compiled.frozen.steps[compiled.frozen.final]?.route ?? null };
     });
 
   const peon_run = (raw: unknown) =>
@@ -441,7 +449,7 @@ export const makeTools = (deps: ToolDeps) => {
       const desk = yield* deps.desk;
       const prepared = yield* runOf("peon_run", given, desk, (content) => `auto-${sha256(canonical(content)).slice(0, 24)}`);
       if ("refused" in prepared) {return prepared.refused;}
-      const host = yield* deps.host;
+      const host = yield* hostFor("peon_run");
       const result = yield* submitOnce(host, prepared.compiled, prepared.request, prepared.refusedName, prepared.route);
       return output(result, { mischiefRunId: prepared.compiled.runId });
     }).pipe(finish("peon_run"));
@@ -481,7 +489,7 @@ export const makeTools = (deps: ToolDeps) => {
       const jobs = ready.map((one) => ({ digest: one.digest, runId: one.request.runId }));
       if (stored !== null && !sameJobs(jobs)) {return yield* refuseReuse();}
       if (stored === null) {yield* recordSwarm(swarmId, jobs);}
-      const host = yield* deps.host;
+      const host = yield* hostFor("peon_swarm");
       const results = yield* Effect.forEach(ready, (one) => submitOnce(host, one.compiled, one.request, one.refusedName, one.route), { concurrency: 4 });
       const runIds = jobs.map(({ runId }) => runId);
       const lines = results.map((result, index) => `${index}. ${resultText(result).split("\n")[0] ?? ""}`);
@@ -491,7 +499,7 @@ export const makeTools = (deps: ToolDeps) => {
   const inspected = (tool: string, runId: string) =>
     Effect.gen(function* inspectedGen() {
       const desk = yield* deps.desk;
-      const host = yield* deps.host;
+      const host = yield* hostFor(tool);
       const direct = /^peon-[a-f0-9]{40}-a[1-9][0-9]*$/u.test(runId);
       const id = direct ? runId : mischiefRunId(desk, runId);
       const report = yield* host.inspect(id).pipe(
@@ -509,7 +517,7 @@ export const makeTools = (deps: ToolDeps) => {
       if (stored === null || stored === "unreadable")
         {return yield* prompt({ accepted: "a swarmId peon_swarm returned from this working directory", debug: `read ${nodePath.join(SWARM_DIR, `${swarmId}.json`)}`, did: `called peon_status for swarm ${swarmId}`, fix: "call peon_status with the swarmId peon_swarm printed, from the same desk directory", tag: "UnknownSwarm", why: stored === null ? "no swarm with that id was recorded here" : "its record does not decode" });}
       const desk = yield* deps.desk;
-      const host = yield* deps.host;
+      const host = yield* hostFor("peon_status");
       const runIds = swarmRunIds(stored);
       const results = yield* Effect.forEach(runIds, (runId) =>
         host.inspect(mischiefRunId(desk, runId)).pipe(
@@ -701,7 +709,7 @@ export const makeTools = (deps: ToolDeps) => {
       const observed = { input: inputs, runs };
       let state = reconcile(defined, observed);
       if (state instanceof Prompt) {return yield* state;}
-      const host = yield* deps.host;
+      const host = yield* hostFor("workflow_run");
       const inspectedIds = new Set<string>();
       // Discover downstream leaves and retry attempts only from fresh observed reports. No timers.
       for (;;) {
@@ -762,7 +770,7 @@ export const makeTools = (deps: ToolDeps) => {
       if (defined instanceof Prompt) {return yield* defined;}
       const compiled = workflowRun(defined, { desk, input: request.input, runId: request.runId });
       if (compiled instanceof Prompt) {return yield* compiled;}
-      const host = yield* deps.host;
+      const host = yield* hostFor("workflow_run");
       const result = yield* submitOnce(host, compiled, request, defined.definition.id, null);
       return output(result, { mischiefRunId: compiled.runId, workflow: { digest: defined.digest, id: defined.definition.id, version: defined.definition.version } });
     }).pipe(finish("workflow_run"));

@@ -18,6 +18,7 @@ import type { Catalog } from "./catalog.ts";
 import { leasedSigner, liveEnv, liveRunHost, liveWatchHost } from "./live-host.ts";
 import type { FleetConfig, LiveOptions } from "./live-host.ts";
 import type { RunHostPort } from "./host.ts";
+import { makeReporter } from "./fleet-issue.ts";
 import { makeTools } from "./tools.ts";
 import type { Files, ToolOutput } from "./tools.ts";
 import { deskOf, liveHost as liveHostWatch } from "../../host-watch/cli.ts";
@@ -226,6 +227,9 @@ export default function peons(pi: ExtensionAPI) {
   let catalog: Promise<Catalog> | null = null;
   let host: RunHostPort | null = null;
   let live: LiveOptions | null = null;
+  // Files what breaks in peon runs as this desk. Optional: without the CLI, nothing changes.
+  const reporter = makeReporter({ env: process.env });
+  pi.on("session_start", reporter.reset);
   const liveOptions = (tool: string) => Effect.gen(function* liveOptionsGen() {
     if (live !== null) {return live;}
     const config = yield* fleetConfig;
@@ -243,7 +247,7 @@ export default function peons(pi: ExtensionAPI) {
         host = liveRunHost(yield* liveOptions(tool));
         return host;
       });
-      return makeTools({ catalog: loaded, checkout: process.env.PEONS_CHECKOUT === "on", cwd, desk: deskName(process.env), files, host: hostEffect });
+      return makeTools({ catalog: loaded, checkout: process.env.PEONS_CHECKOUT === "on", cwd, desk: deskName(process.env), files, host: hostEffect, reporter });
     });
 
   const execute = (name: keyof ReturnType<typeof makeTools>) => async (_id: string, params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: { readonly cwd: string }) => {

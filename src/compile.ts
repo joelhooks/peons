@@ -272,8 +272,8 @@ const BASE_TOOLS = ["plan-docs.read", "plan-docs.write", "report", "ask-parent"]
 export const DOC_REF = /\{\{docs\.(?<name>[a-z][a-z0-9_-]{0,63})\}\}/gu;
 export const docRefs = (text: string) => [...text.matchAll(DOC_REF)].flatMap((match) => (match[1] === undefined ? [] : [match[1]]));
 
-const isFinal = (node: StateNode): node is typeof FinalState.Type => "type" in node;
-const isCompound = (node: StateNode): node is CompoundState => "states" in node;
+export const isFinal = (node: StateNode): node is typeof FinalState.Type => "type" in node;
+export const isCompound = (node: StateNode): node is CompoundState => "states" in node;
 
 interface Placed { readonly step: MischiefStep; readonly on: typeof Transitions.Type | undefined; readonly where: string; readonly depth: number; readonly siblings: readonly string[] }
 
