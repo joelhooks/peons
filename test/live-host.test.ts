@@ -82,6 +82,29 @@ describe("live run host", () => {
     expect(Exit.isFailure(bad) && JSON.stringify(bad.cause)).not.toContain("SECRETVALUE");
   });
 
+  it("tells a Peons caller refused with HTTP 401 to ask its desk to run the job", async () => {
+    const { text } = await identity();
+    const signer = leasedSigner("fixture", () => Effect.succeed(text));
+    const host = (status: number) => liveRunHost({ audience: "aud", endpoint: "http://m.example/", fetch: async () => await jsonResponse({ error: "AuthRequired" }, status), signer });
+    const [runRefused, swarmRefused, forbidden] = await Promise.all([
+      Effect.runPromise(toolsWith(host(401)).peon_run({ brief: "Find callers.", workType: "scan" })),
+      Effect.runPromise(toolsWith(host(401)).peon_swarm({ briefs: ["Find callers."], workType: "scan" })),
+      Effect.runPromise(toolsWith(host(403)).peon_run({ brief: "Find callers.", workType: "scan" })),
+    ]);
+    for (const out of [runRefused, swarmRefused]) {
+      expect(out.isError).toBe(true);
+      expect(out.data).toEqual({ tag: "HostFailure" });
+      expect(out.text.split("\n")).toEqual([
+        "HostFailure: you called Mischief inspectRun, and it failed because the worker refused the call (HTTP 401): this Rat King name isn't on Mischief's caller list. New Muster worker names are missing until the next caller refresh (fleet issue #17)",
+        "Accepted: a Mischief worker that answers its capability schema",
+        "Fix: ask your desk to run the peon or swarm, or file the 401 on fleet issue #17",
+        "Debug: read extensions/pi/live-host.ts in joelhooks/peons",
+      ]);
+    }
+    expect(forbidden.text).toContain("Fix: check that this desk's DID is on the worker's caller list and has the capability grant");
+    expect(forbidden.text).not.toContain("#17");
+  });
+
   it("refuses with a 4-line prompt when MISCHIEF_HOST or PEONS_IDENTITY_SECRET is missing or malformed", () => {
     for (const env of [{}, { MISCHIEF_HOST: "http://m.example/" }, { PEONS_IDENTITY_SECRET: "n" }, { MISCHIEF_HOST: "http://user:pw@m.example/path", PEONS_IDENTITY_SECRET: "n" }]) {
       const out = liveEnv(env, "peon_run");

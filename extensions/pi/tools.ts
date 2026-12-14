@@ -12,8 +12,8 @@ import { StringDecoder } from "node:string_decoder";
 import { Effect, Option, Result, Schema } from "effect";
 
 import { Brief, Check, Checkout, PeonRequest } from "../../src/contract.ts";
-import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
-import type { Compiled, FrozenStep } from "../../src/compile.ts";
+import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
+import type { Compiled, FrozenStep, MischiefStep, MischiefSubmission, StateNode } from "../../src/compile.ts";
 import { withFrictionNote } from "../../src/friction.ts";
 import { RouteRefused, resolveRoute } from "../../src/routing.ts";
 import type { Resolved } from "../../src/routing.ts";
@@ -55,7 +55,10 @@ export interface ToolDeps {
 }
 
 const DEBUG = "read extensions/pi/tools.ts in joelhooks/peons";
-const SWARM_MAX = 64;
+export const SWARM_MAX = 64;
+export const DEEPSEEK_SWARM_MAX = 512;
+const SWARM_PREVIEW_LINES = 20;
+const SWARM_PREVIEW_LINE_LENGTH = 300;
 const SWARM_DIR = ".peons/swarms";
 const NonEmpty = Schema.String.check(Schema.isMinLength(1));
 
@@ -164,7 +167,7 @@ const SwarmManifest = Schema.Union([
 ]);
 const swarmRunIds = (manifest: typeof SwarmManifest.Type): readonly string[] => ("jobs" in manifest ? manifest.jobs.map(({ runId }) => runId) : manifest.runIds);
 
-const SWARM_SHAPE = `{ briefs: ["<text>", ...] and/or jobs: [${RUN_SHAPE}, ...] (1 to ${SWARM_MAX} in all), plus shared workType | peon, model, docs, base, checkout, scope; swarmId?: "<id>" }`;
+const SWARM_SHAPE = `{ briefs: ["<text>", ...] and/or jobs: [${RUN_SHAPE}, ...] (1 to ${SWARM_MAX} in all, or up to ${DEEPSEEK_SWARM_MAX} if every job resolves to DeepSeek), plus shared workType | peon, model, docs, base, checkout, scope; swarmId?: "<id>" }`;
 const SharedJob = RunParams.mapFields(({ brief: _brief, event: _event, runId: _runId, ...shared }) => shared);
 const SwarmParams = Schema.Struct({
   ...SharedJob.fields,
@@ -196,10 +199,67 @@ export const expandSwarm = (given: typeof SwarmParams.Type): (typeof RunParams.T
 
 const routeOf = (resolved: Resolved | null): FrozenStep["route"] => (resolved === null ? null : { concept: resolved.concept, specialist: resolved.route.specialist, status: resolved.route.status, tableVersion: resolved.tableVersion });
 
-const swarmKind = (result: PeonRunResult | null): string => {
+const swarmKinds = ["failed", "refused", "blocked", "missing", "done", "running"] as const;
+type SwarmKind = (typeof swarmKinds)[number];
+const swarmRecordKinds = {
+  "peon.blocked": "blocked",
+  "peon.done": "done",
+  "peon.failed": "failed",
+  "peon.refused": "refused",
+} as const satisfies Record<Extract<PeonRunResult, { type: string }>["type"], SwarmKind>;
+const swarmKind = (result: PeonRunResult | null): SwarmKind => {
   if (result === null) {return "missing";}
-  return "type" in result ? result.type.replace("peon.", "") : "running";
+  return "type" in result ? swarmRecordKinds[result.type] : "running";
 };
+
+const previewLine = (line: string) => line.length > SWARM_PREVIEW_LINE_LENGTH ? `${line.slice(0, SWARM_PREVIEW_LINE_LENGTH - 1)}…` : line;
+const swarmSummary = (counts: Partial<Record<SwarmKind, number>>) => Object.entries(counts).map(([name, count]) => `${count} ${name}`).join(" · ");
+const swarmPreview = (results: readonly (PeonRunResult | null)[], runIds: readonly string[], readHint: boolean) => {
+  const rows = results.map((result, index) => ({ index, kind: swarmKind(result), result }));
+  const counts: Partial<Record<SwarmKind, number>> = {};
+  for (const { kind } of rows) {counts[kind] = (counts[kind] ?? 0) + 1;}
+  const wide = results.length > SWARM_MAX;
+  const visible = wide ? swarmKinds.flatMap((kind) => {
+    const group = rows.filter((row) => row.kind === kind);
+    return kind === "done" || kind === "running" ? group.slice(0, 4) : group;
+  }).slice(0, SWARM_PREVIEW_LINES) : rows;
+  const lines = visible.map(({ index, result }) => {
+    const line = `${index}. ${result === null ? `missing · ${runIds[index] ?? ""}` : (resultText(result, readHint).split("\n")[0] ?? "")}`;
+    return wide ? previewLine(line) : line;
+  });
+  if (visible.length < rows.length) {
+    lines.push(`… ${rows.length - visible.length} more runs in tool details (runIds and results). Use peon_status({ runId }) for a single submitted run.`);
+  }
+  return { counts, lines };
+};
+
+// Check the submitted machine, including all paths and branch steps. Only deterministic
+// routing and DeepSeek thinks qualify; judges, sketches and external calls cannot prove that.
+const isDeepSeekPlan = (plan: MischiefSubmission): boolean => {
+  const model = plan.defaults.agent.model ?? plan.envelope.models[0];
+  const stepIsDeepSeek = (step: MischiefStep): boolean => {
+    if (step.kind === "think") {return (step.agent?.model ?? model) === "deepseek";}
+    if (step.kind === "parallel") {
+      return Object.values(step.branches).every(({ states }) => Object.values(states).every(nodeIsDeepSeek));
+    }
+    return step.kind === "switch";
+  };
+  const nodeIsDeepSeek = (node: StateNode): boolean => {
+    if (isFinal(node)) {return true;}
+    if (isCompound(node)) {return Object.values(node.states).every(nodeIsDeepSeek);}
+    return stepIsDeepSeek(node.meta.step);
+  };
+  return model === "deepseek" && Object.values(plan.machine.states).every(nodeIsDeepSeek);
+};
+
+const swarmSizeRefused = (length: number) => prompt({
+  accepted: SWARM_SHAPE,
+  debug: DEBUG,
+  did: `called peon_swarm with ${length} jobs`,
+  fix: `use at most ${DEEPSEEK_SWARM_MAX} jobs if all resolve to DeepSeek, or ${SWARM_MAX} jobs per call otherwise`,
+  tag: "SwarmRefused",
+  why: length === 0 ? "it named no briefs and no jobs" : `${length} jobs exceed ${length > DEEPSEEK_SWARM_MAX ? "the absolute cap" : "the cap for a swarm that includes other routes"}: only OpenCode Go DeepSeek can queue up to ${DEEPSEEK_SWARM_MAX}; Sol, Opus and Luna share cliproxy capacity with interactive agents, so other swarms cap at ${SWARM_MAX}`,
+});
 
 const withModel = <T extends object>(content: T, model: string | undefined) => (model === undefined ? content : { ...content, model });
 
@@ -462,8 +522,7 @@ export const makeTools = (deps: ToolDeps) => {
         yield* checkDocSlugs("peon_swarm", `jobs[${index}].docs`, job.docs);
       }
       const given = { jobs: expandSwarm(asked), ...(asked.swarmId === undefined ? {} : { swarmId: asked.swarmId }) };
-      if (given.jobs.length < 1 || given.jobs.length > SWARM_MAX)
-        {return yield* prompt({ accepted: SWARM_SHAPE, debug: DEBUG, did: `called peon_swarm with ${given.jobs.length} jobs`, fix: `pass 1 to ${SWARM_MAX} briefs or jobs; split a bigger swarm into several calls`, tag: "SwarmRefused", why: given.jobs.length < 1 ? "it named no briefs and no jobs" : `${given.jobs.length} is more than ${SWARM_MAX}` });}
+      if (given.jobs.length < 1 || given.jobs.length > DEEPSEEK_SWARM_MAX) {return yield* swarmSizeRefused(given.jobs.length);}
       const desk = yield* deps.desk;
       const swarmId = given.swarmId ?? `swarm-${sha256(canonical(given.jobs)).slice(0, 16)}`;
       const planned = given.jobs.map((job, index) => job.runId ?? `${swarmId}-${index}`);
@@ -483,17 +542,28 @@ export const makeTools = (deps: ToolDeps) => {
         if (Result.isFailure(one)) {return [{ index, text: one.failure.message }];}
         return "refused" in one.success ? [{ index, text: one.success.refused.text }] : [];
       });
-      if (refusals.length > 0)
-        {return { data: { refused: refusals.map(({ index }) => index), swarmId }, isError: true, text: [`SwarmRefused: you called peon_swarm with ${given.jobs.length} jobs, and ${refusals.length} would not start, so none started`, ...refusals.map(({ index, text }) => `job ${index}: ${text.split("\n").join(" · ")}`), "Fix: correct each job above and call peon_swarm again with the same jobs; nothing was submitted.", `Debug: peon_catalog lists runnable peons and work-type routes; ${DEBUG}`].join("\n") };}
+      const wide = given.jobs.length > SWARM_MAX;
       const ready = prepared.flatMap((one) => (Result.isSuccess(one) && !("refused" in one.success) ? [one.success] : []));
+      if (wide && ready.some(({ compiled }) => !isDeepSeekPlan(compiled.plan)))
+        {return yield* swarmSizeRefused(given.jobs.length);}
+      if (refusals.length > 0) {
+        const visible = wide ? refusals.slice(0, SWARM_PREVIEW_LINES) : refusals;
+        const lines = visible.map(({ index, text }) => {
+          const line = `job ${index}: ${text.split("\n").join(" · ")}`;
+          return wide ? previewLine(line) : line;
+        });
+        if (visible.length < refusals.length) {lines.push(`… ${refusals.length - visible.length} more refusals in tool details (refusals).`);}
+        return { data: { refused: refusals.map(({ index }) => index), ...(wide ? { refusals } : {}), swarmId }, isError: true, text: [`SwarmRefused: you called peon_swarm with ${given.jobs.length} jobs, and ${refusals.length} would not start, so none started`, ...lines, "Fix: correct the refused jobs and call peon_swarm again; nothing was submitted.", `Debug: peon_catalog lists runnable peons and work-type routes; ${DEBUG}`].join("\n") };
+      }
       const jobs = ready.map((one) => ({ digest: one.digest, runId: one.request.runId }));
       if (stored !== null && !sameJobs(jobs)) {return yield* refuseReuse();}
       if (stored === null) {yield* recordSwarm(swarmId, jobs);}
       const host = yield* hostFor("peon_swarm");
       const results = yield* Effect.forEach(ready, (one) => submitOnce(host, one.compiled, one.request, one.refusedName, one.route), { concurrency: 4 });
       const runIds = jobs.map(({ runId }) => runId);
-      const lines = results.map((result, index) => `${index}. ${resultText(result).split("\n")[0] ?? ""}`);
-      return { data: { results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${results.length} peons`, ...lines, `Watch it with peon_status({ swarmId: "${swarmId}" }).`].join("\n") };
+      const { counts, lines } = swarmPreview(results, runIds, false);
+      const summary = wide ? `${results.length} peons · ${swarmSummary(counts)}` : `${results.length} peons`;
+      return { data: { ...(wide ? { counts } : {}), results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${summary}`, ...lines, `Watch it with peon_status({ swarmId: "${swarmId}" }).`].join("\n") };
     }).pipe(finish("peon_swarm"));
 
   const inspected = (tool: string, runId: string) =>
@@ -524,10 +594,8 @@ export const makeTools = (deps: ToolDeps) => {
           Effect.map((report) => fromRunReport(report, { desk, runId })),
           Effect.catchTag("UnknownRun", () => Effect.succeed(null)),
         ), { concurrency: 4 });
-      const counts: Record<string, number> = {};
-      for (const result of results) {counts[swarmKind(result)] = (counts[swarmKind(result)] ?? 0) + 1;}
-      const lines = results.map((result, index) => `${index}. ${result === null ? `missing · ${runIds[index] ?? ""}` : (resultText(result, true).split("\n")[0] ?? "")}`);
-      return { data: { counts, results, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${Object.entries(counts).map(([name, count]) => `${count} ${name}`).join(" · ")}`, ...lines].join("\n") };
+      const { counts, lines } = swarmPreview(results, runIds, true);
+      return { data: { counts, results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${swarmSummary(counts)}`, ...lines].join("\n") };
     });
 
   const peon_status = (raw: unknown) =>

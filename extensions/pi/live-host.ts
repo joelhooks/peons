@@ -127,6 +127,13 @@ export const liveRunHost = (options: LiveOptions): RunHostPort => {
           if (value._tag === "AnswerRefused") {return yield* new AnswerRefused({ reason: value.reason, runId: value.runId });}
           return yield* new ReplyRefused({ reason: value.reason, replyTo: value.replyTo });
         }
+        if (status === 401) {
+          return yield* failure(
+            `called Mischief ${name}`,
+            "the worker refused the call (HTTP 401): this Rat King name isn't on Mischief's caller list. New Muster worker names are missing until the next caller refresh (fleet issue #17)",
+            "ask your desk to run the peon or swarm, or file the 401 on fleet issue #17",
+          );
+        }
         return yield* httpRefused(name, status);
       }
       const report = decodeReport(body);

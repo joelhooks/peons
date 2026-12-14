@@ -19,7 +19,7 @@ import { leasedSigner, liveEnv, liveRunHost, liveWatchHost } from "./live-host.t
 import type { FleetConfig, LiveOptions } from "./live-host.ts";
 import type { RunHostPort } from "./host.ts";
 import { makeReporter } from "./fleet-issue.ts";
-import { makeTools } from "./tools.ts";
+import { DEEPSEEK_SWARM_MAX, SWARM_MAX, makeTools } from "./tools.ts";
 import type { Files, ToolOutput } from "./tools.ts";
 import { deskOf, liveHost as liveHostWatch } from "../../host-watch/cli.ts";
 import { makeHostWatchTool } from "./host-watch-tool.ts";
@@ -273,7 +273,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status.",
+    description: "Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status. Customer data stays on sol or luna, never deepseek.",
     execute: execute("peon_run"),
     label: "Peon run",
     name: "peon_run",
@@ -282,26 +282,27 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Start up to 64 peons in one call. Simplest form: { briefs: [\"...\", \"...\"] } runs each brief as a research peon (Luna, read-only think). Luna never judges: for reviews, verdicts or council seats pass workType: \"review\" (change-review@1, Sol) or a judge template. Add workType (scan, gather, investigation, review...) or peon: template@version to pick another, plus shared docs, base, scope or model. jobs: [peon_run-shaped jobs] still works, and a job's own fields win over the shared ones. Every job is checked first; if any is refused, none starts. Run ids are <swarmId>-<index>, so a repeat call starts nothing twice. Watch with peon_status({ swarmId }).",
+    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }).`,
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",
     parameters: Type.Object({
       base: Type.Optional(Type.Object({ repo: Type.String(), sha: Type.String() })),
-      briefs: Type.Optional(Type.Array(Type.String(), { description: "One peon per brief. Never include secrets.", maxItems: 64 })),
+      // tools.ts owns the combined, route-dependent cap and explains refusals.
+      briefs: Type.Optional(Type.Array(Type.String(), { description: "One peon per brief. Never include secrets." })),
       docs: Input.docs,
-      jobs: Type.Optional(Type.Array(RunJob, { maxItems: 64 })),
+      jobs: Type.Optional(Type.Array(RunJob)),
       model: RouteModel,
       peon: Type.Optional(Type.String({ description: "Shared target: a runnable catalog template, like change-review@1" })),
       scope: Type.Optional(Type.Array(Type.String())),
       swarmId: Type.Optional(Type.String({ description: "Lowercase id, like drovr-dead-code-a. Default: a digest of the jobs" })),
       workType: Type.Optional(Type.String({ description: "Shared target work type. Default: research" })),
     }),
-    promptSnippet: "peon_swarm({ briefs: [...] }): the default for read-only fan-out (research, scan, gather, review, judge); watch peon_status({ swarmId })",
+    promptSnippet: `peon_swarm: up to ${DEEPSEEK_SWARM_MAX} for all-DeepSeek gather/locate/extract/summarize (~300 provider requests/min; 500 take minutes), never review or verdicts; otherwise ${SWARM_MAX}. Watch with peon_status({ swarmId }).`,
   });
   pi.registerTool({
     annotations: { openWorldHint: true, readOnlyHint: true },
-    description: "Inspect a peon or workflow run: its record (running, done, blocked, failed, refused), Mischief state, transitions, token line and doc sizes. Never doc contents.",
+    description: "Inspect a peon or workflow run: its record (running, done, blocked, failed, refused), Mischief state, transitions, token line and doc sizes. Never doc contents. Swarm status makes one inspect call per run (512 for a full wide swarm); poll a wide swarm every minute or so, not in a tight loop.",
     execute: execute("peon_status"),
     label: "Peon status",
     name: "peon_status",
