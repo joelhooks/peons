@@ -1,10 +1,11 @@
 import { Effect, Schema } from "effect";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 import { loadCatalog } from "../extensions/pi/catalog.ts";
 import { HostFailure, PlanRefused } from "../extensions/pi/host.ts";
 import type { RunHostPort } from "../extensions/pi/host.ts";
 import { makeTools } from "../extensions/pi/tools.ts";
+import * as compiler from "../src/compile.ts";
 import { ARTIFACT_DOC, mischiefRunId } from "../src/compile.ts";
 import type { RunReport } from "../src/run-report.ts";
 import { DESK, ROOT, fakeHost, memoryFiles, run } from "./support.ts";
@@ -80,7 +81,9 @@ it("refuses 65 mixed or 513 DeepSeek jobs and leaves 64 mixed jobs unchanged", a
   const { fake, store, toolsFor } = await setup();
   const tools = toolsFor();
   const mixed = { briefs: briefsOf(64), jobs: [{ brief: "Read a slice with Luna.", model: "luna" }], model: "deepseek" };
-  const refusals = await Promise.all([mixed, { briefs: briefsOf(513), workType: "skim" }].map(async (input) => await run(tools.peon_swarm(input))));
+  const oversized = briefsOf(513);
+  const inputs = [mixed, { briefs: oversized, workType: "skim" }, { jobs: oversized.map((brief) => ({ brief, workType: "skim" })) }];
+  const refusals = await Promise.all(inputs.map(async (input) => await run(tools.peon_swarm(input))));
   for (const refused of refusals) {
     expect(refused.text).toMatch(/^SwarmRefused:/u);
     expect(refused.text).toContain("64");
@@ -96,6 +99,39 @@ it("refuses 65 mixed or 513 DeepSeek jobs and leaves 64 mixed jobs unchanged", a
   expect(started.text.split("\n")).toHaveLength(66);
   const status = await run(tools.peon_status({ swarmId: "narrow" }));
   expect(status.text.split("\n")).toHaveLength(65);
+});
+
+it("refuses a wide swarm containing an earlier Sol think despite a DeepSeek final step", async () => {
+  const { fake, store, toolsFor } = await setup();
+  // Current DeepSeek profiles compile a single think. Exercise a future multi-step plan at the compiler seam.
+  const { compileRun } = compiler;
+  using spy = vi.spyOn(compiler, "compileRun").mockImplementation((...args) => {
+    const compiled = compileRun(...args);
+    if (compiled instanceof compiler.Prompt || args[0].runId !== "two-models-64") {return compiled;}
+    const { plan } = compiled;
+    return {
+      ...compiled,
+      plan: {
+        ...plan,
+        envelope: { ...plan.envelope, models: ["deepseek", "sol"] },
+        machine: {
+          ...plan.machine,
+          initial: "prepare",
+          states: {
+            ...plan.machine.states,
+            prepare: { meta: { step: { agent: { model: "sol" }, kind: "think", prompt: "Prepare the evidence." } }, on: { done: { target: plan.machine.initial } } },
+          },
+        },
+      },
+    };
+  });
+  const out = await run(toolsFor().peon_swarm({ briefs: briefsOf(65), swarmId: "two-models", workType: "skim" }));
+  expect(spy).toHaveBeenCalledTimes(65);
+  expect(out.text).toMatch(/^SwarmRefused:/u);
+  expect(out.text).toContain("64");
+  expect(fake.calls.inspect).toEqual([]);
+  expect(fake.calls.submit).toEqual([]);
+  expect(store.size).toBe(0);
 });
 
 it("keeps wide preflight refusals compact without allowing DeepSeek reviews", async () => {

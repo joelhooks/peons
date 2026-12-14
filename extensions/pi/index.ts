@@ -288,9 +288,10 @@ export default function peons(pi: ExtensionAPI) {
     name: "peon_swarm",
     parameters: Type.Object({
       base: Type.Optional(Type.Object({ repo: Type.String(), sha: Type.String() })),
-      briefs: Type.Optional(Type.Array(Type.String(), { description: "One peon per brief. Never include secrets.", maxItems: DEEPSEEK_SWARM_MAX })),
+      // tools.ts owns the combined, route-dependent cap and explains refusals.
+      briefs: Type.Optional(Type.Array(Type.String(), { description: "One peon per brief. Never include secrets." })),
       docs: Input.docs,
-      jobs: Type.Optional(Type.Array(RunJob, { maxItems: DEEPSEEK_SWARM_MAX })),
+      jobs: Type.Optional(Type.Array(RunJob)),
       model: RouteModel,
       peon: Type.Optional(Type.String({ description: "Shared target: a runnable catalog template, like change-review@1" })),
       scope: Type.Optional(Type.Array(Type.String())),
@@ -301,7 +302,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { openWorldHint: true, readOnlyHint: true },
-    description: "Inspect a peon or workflow run: its record (running, done, blocked, failed, refused), Mischief state, transitions, token line and doc sizes. Never doc contents.",
+    description: "Inspect a peon or workflow run: its record (running, done, blocked, failed, refused), Mischief state, transitions, token line and doc sizes. Never doc contents. Swarm status makes one inspect call per run (512 for a full wide swarm); poll a wide swarm every minute or so, not in a tight loop.",
     execute: execute("peon_status"),
     label: "Peon status",
     name: "peon_status",

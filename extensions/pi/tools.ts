@@ -12,8 +12,8 @@ import { StringDecoder } from "node:string_decoder";
 import { Effect, Option, Result, Schema } from "effect";
 
 import { Brief, Check, Checkout, PeonRequest } from "../../src/contract.ts";
-import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
-import type { Compiled, FrozenStep } from "../../src/compile.ts";
+import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
+import type { Compiled, FrozenStep, MischiefStep, MischiefSubmission, StateNode } from "../../src/compile.ts";
 import { withFrictionNote } from "../../src/friction.ts";
 import { RouteRefused, resolveRoute } from "../../src/routing.ts";
 import type { Resolved } from "../../src/routing.ts";
@@ -231,6 +231,25 @@ const swarmPreview = (results: readonly (PeonRunResult | null)[], runIds: readon
     lines.push(`… ${rows.length - visible.length} more runs in tool details (runIds and results). Use peon_status({ runId }) for a single submitted run.`);
   }
   return { counts, lines };
+};
+
+// Check the submitted machine, including all paths and branch steps. Only deterministic
+// routing and DeepSeek thinks qualify; judges, sketches and external calls cannot prove that.
+const isDeepSeekPlan = (plan: MischiefSubmission): boolean => {
+  const model = plan.defaults.agent.model ?? plan.envelope.models[0];
+  const stepIsDeepSeek = (step: MischiefStep): boolean => {
+    if (step.kind === "think") {return (step.agent?.model ?? model) === "deepseek";}
+    if (step.kind === "parallel") {
+      return Object.values(step.branches).every(({ states }) => Object.values(states).every(nodeIsDeepSeek));
+    }
+    return step.kind === "switch";
+  };
+  const nodeIsDeepSeek = (node: StateNode): boolean => {
+    if (isFinal(node)) {return true;}
+    if (isCompound(node)) {return Object.values(node.states).every(nodeIsDeepSeek);}
+    return stepIsDeepSeek(node.meta.step);
+  };
+  return model === "deepseek" && Object.values(plan.machine.states).every(nodeIsDeepSeek);
 };
 
 const swarmSizeRefused = (length: number) => prompt({
@@ -525,8 +544,7 @@ export const makeTools = (deps: ToolDeps) => {
       });
       const wide = given.jobs.length > SWARM_MAX;
       const ready = prepared.flatMap((one) => (Result.isSuccess(one) && !("refused" in one.success) ? [one.success] : []));
-      // Check the compiled model, not the raw override: a work type can route to DeepSeek on its own.
-      if (wide && ready.some(({ compiled }) => compiled.frozen.steps[compiled.frozen.final]?.profile.model !== "deepseek"))
+      if (wide && ready.some(({ compiled }) => !isDeepSeekPlan(compiled.plan)))
         {return yield* swarmSizeRefused(given.jobs.length);}
       if (refusals.length > 0) {
         const visible = wide ? refusals.slice(0, SWARM_PREVIEW_LINES) : refusals;
