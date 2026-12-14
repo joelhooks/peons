@@ -73,6 +73,10 @@ The run tools need a host, an identity and a desk name. A fleet desk needs no en
 
 `pnpm check:pi` type-checks `extensions/` against the installed Pi (`PI_CODING_AGENT_DIR`, else the `pi` launcher on PATH, else npm's global root). The gate is `tsc -p . && pnpm test && pnpm check:pi`.
 
+### Fleet issues
+
+The desk files what breaks in its peon runs on the fleet issue board through `fleet-issue`, as itself (`--as` its `RATKING_NAME`), because a cell has no identity or egress. Mischief host failures and runs that end `failed`, `stuck` or `amendment-refused` are filed in the background. Desk mistakes (prompt refusals, a submit 422) are not. A done run's optional `friction` list, the faults a peon worked around, is filed too: a top-level `"friction"` key in a JSON verdict, or a final `peon-friction` fenced block in free text. Without the CLI nothing changes; a failure is logged once per session, and the same thing plus error files once per session. Reports carry ids, statuses and error text, never docs or the brief. See [docs/fleet-issues.md](docs/fleet-issues.md), which also covers how peon authors return friction.
+
 ### Durable watches
 
 `watch_arm({ requestId, kind, condition, intervalSeconds, timeoutSeconds, notify, message, label })` schedules an allowlisted HTTPS GET or a Mischief peon-state check. Use `kind: "once"` or `"repeat"` and an interval of at least 60 seconds. `notify.to` wakes up to four recipients; `notify.cc` delivers quietly. Keep URLs and messages free of secrets and private session context. `watch_list({ owner?, target? })` filters by caller DID or recipient. `watch_status({ watchId })` shows the last check, cursor, evidence, and firings. The owner or Switchboard can stop checks with `watch_cancel` or `watch_complete`, both taking `{ watchId, requestId }`. Reuse the same request ID and inputs on a retry.
