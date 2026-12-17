@@ -31,6 +31,7 @@ import type { RunHostPort } from "./host.ts";
 import { observersFor, reportingHost } from "./fleet-issue.ts";
 import type { Reporter } from "./fleet-issue.ts";
 import { writeOutputFile } from "./output-file.ts";
+import { NonBlank, decodeToolParams } from "./tool-params.ts";
 
 export interface ToolOutput {
   readonly text: string;
@@ -60,12 +61,11 @@ export const DEEPSEEK_SWARM_MAX = 512;
 const SWARM_PREVIEW_LINES = 20;
 const SWARM_PREVIEW_LINE_LENGTH = 300;
 const SWARM_DIR = ".peons/swarms";
-const NonEmpty = Schema.String.check(Schema.isMinLength(1));
 
 const refusal = (refused: Prompt): ToolOutput => ({ data: { tag: refused.tag }, isError: true, text: refused.message });
 
 const params = <S extends Schema.Top & { readonly DecodingServices: never }>(tool: string, schema: S, shape: string) => (raw: unknown): Effect.Effect<S["Type"], Prompt> => {
-  const decoded = Schema.decodeUnknownResult(schema, { errors: "all", onExcessProperty: "error" })(raw);
+  const decoded = decodeToolParams(schema, raw);
   return Result.isFailure(decoded)
     ? Effect.fail(prompt({ accepted: shape, debug: DEBUG, did: `called ${tool}`, fix: `call ${tool}(${shape})`, tag: "ParamsRefused", why: `its arguments do not decode: ${issuesOf(decoded.failure)}` }))
     : Effect.succeed(decoded.success);
@@ -133,15 +133,15 @@ const finish = (tool: string) => (effect: Effect.Effect<ToolOutput, Prompt | { r
 const RUN_SHAPE = '{ workType: "<concept>" | peon: "<template>[@<version>]", brief: "<text>", docs?: { <slug>: "<text>" } | event: { name, data }, base?: { repo, sha }, checkout?: { repo: "<owner/repo>", sha: "<40 hex>" }, scope?: ["<path>"], runId?: "<id>" }';
 const RunParams = Schema.Struct({
   base: Schema.optionalKey(Schema.Struct({ repo: Schema.String, sha: Schema.String })),
-  brief: Schema.optionalKey(Schema.String),
+  brief: Schema.optionalKey(NonBlank),
   checkout: Schema.optionalKey(Schema.Struct({ repo: Schema.String, sha: Schema.String })),
   docs: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   event: Schema.optionalKey(Schema.Struct({ data: Schema.Json, name: Schema.String })),
   model: Schema.optionalKey(ModelOverride),
-  peon: Schema.optionalKey(Schema.String),
-  runId: Schema.optionalKey(Schema.String),
+  peon: Schema.optionalKey(NonBlank),
+  runId: Schema.optionalKey(NonBlank),
   scope: Schema.optionalKey(Schema.Array(Schema.String)),
-  workType: Schema.optionalKey(Schema.String),
+  workType: Schema.optionalKey(NonBlank),
 });
 
 const isBriefDocSlug = Schema.is(Brief.fields.docs.key);
@@ -409,7 +409,7 @@ const decodeStored = (bytes: Uint8Array) => {
 type Targeted = { readonly resolved: Resolved | null; readonly loaded: LoadedTemplate | null } | { readonly refused: ToolOutput };
 
 // Which route or template a request names, or the refusal that says why none runs.
-const targetOf = (catalog: Catalog, request: PeonRequest, templatesAccepted: string): Targeted => {
+const targetOf = (catalog: Catalog, request: Pick<PeonRequest, "desk" | "runId" | "target">, templatesAccepted: string): Targeted => {
   const refusedAs = (template: string, route: FrozenStep["route"], refused: Prompt): Targeted => ({ refused: output(refusedRecord(request, template, route, refused)) });
   if (request.target.kind === "work-type") {
     const route = resolveRoute(catalog.routing, request.target.workType);
@@ -426,9 +426,43 @@ const targetOf = (catalog: Catalog, request: PeonRequest, templatesAccepted: str
   return { loaded, resolved: null };
 };
 
+const decodeTarget = Schema.decodeUnknownOption(PeonRequest.fields.target);
+const targetInputOf = (given: typeof RunParams.Type) => {
+  const [name, version] = (given.peon ?? "").split("@");
+  return given.workType === undefined
+    ? { kind: "template", template: name, version: version === undefined ? null : Number(version) }
+    : { kind: "work-type", workType: given.workType };
+};
+
+const checkSwarmDocSlugs = (asked: typeof SwarmParams.Type) => Effect.gen(function* checkSwarmDocSlugsGen() {
+  yield* checkDocSlugs("peon_swarm", "docs", asked.docs);
+  for (const [index, job] of (asked.jobs ?? []).entries()) {
+    yield* checkDocSlugs("peon_swarm", `jobs[${index}].docs`, job.docs);
+  }
+});
+
+// For wide swarms the compiled plan settles the size limit before doc-slug errors.
+// Compile with only legal doc keys; the original arguments must still pass
+// checkSwarmDocSlugs before any manifest or host write, so a projected job never runs.
+const wideSwarmProbe = (job: typeof RunParams.Type): typeof RunParams.Type =>
+  job.docs === undefined ? job : { ...job, docs: Object.fromEntries(Object.entries(job.docs).filter(([slug]) => isBriefDocSlug(slug))) };
+
 export const makeTools = (deps: ToolDeps) => {
   const { catalog } = deps;
   const templatesAccepted = thinkNames(catalog.think).join(", ") || "none yet";
+  // Size checks do not need valid evidence docs. Unresolved routes get their usual
+  // refusal later; resolved wide routes still get a full compiled-plan check.
+  const usesOtherRoute = (job: typeof RunParams.Type, desk: string): boolean => {
+    if ((job.workType === undefined) === (job.peon === undefined)) {return false;}
+    const target = decodeTarget(targetInputOf(job));
+    if (Option.isNone(target)) {return false;}
+    const choice = targetOf(catalog, { desk, runId: job.runId ?? "swarm-preflight", target: target.value }, templatesAccepted);
+    if ("refused" in choice) {return false;}
+    const selected = selectModel(choice.resolved, choice.loaded, { ...job, checkout: job.checkout !== undefined, gatewayOnly: true, tool: "peon_swarm" });
+    if (selected instanceof Prompt) {return false;}
+    const specialist = selected?.route.specialist;
+    return choice.loaded !== null || (specialist !== undefined && "profile" in specialist && specialist.profile.model !== "deepseek");
+  };
   // Every host call a tool makes goes through the reporting wrapper, named for that tool.
   const { reporter } = deps;
   const hostFor = (tool: string) => (reporter === undefined ? deps.host : deps.host.pipe(Effect.map((host) => reportingHost(host, observersFor(reporter, tool)))));
@@ -481,8 +515,7 @@ export const makeTools = (deps: ToolDeps) => {
         {return yield* prompt({ accepted: RUN_SHAPE, debug: DEBUG, did: `called ${tool}`, fix: `call ${tool} with exactly one of workType or peon, like { workType: "research", brief }`, tag: "ParamsRefused", why: `it got ${given.workType === undefined ? "neither" : "both"}` });}
       const input = yield* inputOf(tool, given);
       yield* bareBaseOf(tool, given);
-      const [name, version] = (given.peon ?? "").split("@");
-      const target = given.workType === undefined ? { kind: "template", template: name, version: version === undefined ? null : Number(version) } : { kind: "work-type", workType: given.workType };
+      const target = targetInputOf(given);
       const { checkout } = given;
       const checkoutFields = checkout === undefined ? {} : { checkout };
       const content = { base: given.base ?? null, input, scope: given.scope ?? [], target };
@@ -514,18 +547,24 @@ export const makeTools = (deps: ToolDeps) => {
       return output(result, { mischiefRunId: prepared.compiled.runId });
     }).pipe(finish("peon_run"));
 
+  const prepareSwarmInput = (raw: unknown) => Effect.gen(function* prepareSwarmInputGen() {
+    const asked = yield* params("peon_swarm", SwarmParams, SWARM_SHAPE)(raw);
+    const count = (asked.jobs?.length ?? 0) + (asked.briefs?.length ?? 0);
+    if (count < 1 || count > DEEPSEEK_SWARM_MAX) {return yield* swarmSizeRefused(count);}
+    const jobs = expandSwarm(asked);
+    const wide = count > SWARM_MAX;
+    const desk = yield* deps.desk;
+    if (wide && jobs.some((job) => usesOtherRoute(job, desk))) {return yield* swarmSizeRefused(count);}
+    const checkSlugs = checkSwarmDocSlugs(asked);
+    if (!wide) {yield* checkSlugs;}
+    const swarmId = asked.swarmId ?? `swarm-${sha256(canonical(jobs)).slice(0, 16)}`;
+    return { checkSlugs, desk, jobs, swarmId, wide };
+  });
+
   const peon_swarm = (raw: unknown) =>
     Effect.gen(function* peonSwarmGen() {
-      const asked = yield* params("peon_swarm", SwarmParams, SWARM_SHAPE)(raw);
-      yield* checkDocSlugs("peon_swarm", "docs", asked.docs);
-      for (const [index, job] of (asked.jobs ?? []).entries()) {
-        yield* checkDocSlugs("peon_swarm", `jobs[${index}].docs`, job.docs);
-      }
-      const given = { jobs: expandSwarm(asked), ...(asked.swarmId === undefined ? {} : { swarmId: asked.swarmId }) };
-      if (given.jobs.length < 1 || given.jobs.length > DEEPSEEK_SWARM_MAX) {return yield* swarmSizeRefused(given.jobs.length);}
-      const desk = yield* deps.desk;
-      const swarmId = given.swarmId ?? `swarm-${sha256(canonical(given.jobs)).slice(0, 16)}`;
-      const planned = given.jobs.map((job, index) => job.runId ?? `${swarmId}-${index}`);
+      const { checkSlugs, desk, jobs: expanded, swarmId, wide } = yield* prepareSwarmInput(raw);
+      const planned = expanded.map((job, index) => job.runId ?? `${swarmId}-${index}`);
       const repeated = planned.filter((runId, index) => planned.indexOf(runId) !== index);
       if (repeated.length > 0)
         {return yield* prompt({ accepted: "a distinct runId per job, or no runId so each defaults to <swarmId>-<index>", debug: DEBUG, did: `called peon_swarm with ${planned.length} jobs`, fix: "give each job its own runId, or drop runId from the jobs", tag: "SwarmRefused", why: `runId ${[...new Set(repeated)].join(", ")} names more than one job, so they would collapse into one run` });}
@@ -534,18 +573,19 @@ export const makeTools = (deps: ToolDeps) => {
       const refuseReuse = () =>
         prompt({ accepted: "the same jobs as the first call with this swarmId, or a new swarmId", debug: `read ${nodePath.join(SWARM_DIR, `${swarmId}.json`)}`, did: `called peon_swarm with swarmId ${swarmId}`, fix: "call peon_swarm without swarmId, or with a new one", tag: "SwarmRefused", why: "an earlier swarm with this id holds different jobs (by run id or content digest), and reusing it would report its old results as answers to the new jobs" });
       const prepared = [];
-      for (const [index, job] of given.jobs.entries()) {
-        const one = yield* runOf("peon_swarm", job, desk, () => `${swarmId}-${index}`).pipe(Effect.result);
+      for (const [index, job] of expanded.entries()) {
+        const one = yield* runOf("peon_swarm", wide ? wideSwarmProbe(job) : job, desk, () => `${swarmId}-${index}`).pipe(Effect.result);
         prepared.push(one);
       }
       const refusals = prepared.flatMap((one, index) => {
         if (Result.isFailure(one)) {return [{ index, text: one.failure.message }];}
         return "refused" in one.success ? [{ index, text: one.success.refused.text }] : [];
       });
-      const wide = given.jobs.length > SWARM_MAX;
       const ready = prepared.flatMap((one) => (Result.isSuccess(one) && !("refused" in one.success) ? [one.success] : []));
-      if (wide && ready.some(({ compiled }) => !isDeepSeekPlan(compiled.plan)))
-        {return yield* swarmSizeRefused(given.jobs.length);}
+      if (wide) {
+        if (ready.some(({ compiled }) => !isDeepSeekPlan(compiled.plan))) {return yield* swarmSizeRefused(expanded.length);}
+        yield* checkSlugs;
+      }
       if (refusals.length > 0) {
         const visible = wide ? refusals.slice(0, SWARM_PREVIEW_LINES) : refusals;
         const lines = visible.map(({ index, text }) => {
@@ -553,7 +593,7 @@ export const makeTools = (deps: ToolDeps) => {
           return wide ? previewLine(line) : line;
         });
         if (visible.length < refusals.length) {lines.push(`… ${refusals.length - visible.length} more refusals in tool details (refusals).`);}
-        return { data: { refused: refusals.map(({ index }) => index), ...(wide ? { refusals } : {}), swarmId }, isError: true, text: [`SwarmRefused: you called peon_swarm with ${given.jobs.length} jobs, and ${refusals.length} would not start, so none started`, ...lines, "Fix: correct the refused jobs and call peon_swarm again; nothing was submitted.", `Debug: peon_catalog lists runnable peons and work-type routes; ${DEBUG}`].join("\n") };
+        return { data: { refused: refusals.map(({ index }) => index), ...(wide ? { refusals } : {}), swarmId }, isError: true, text: [`SwarmRefused: you called peon_swarm with ${expanded.length} jobs, and ${refusals.length} would not start, so none started`, ...lines, "Fix: correct the refused jobs and call peon_swarm again; nothing was submitted.", `Debug: peon_catalog lists runnable peons and work-type routes; ${DEBUG}`].join("\n") };
       }
       const jobs = ready.map((one) => ({ digest: one.digest, runId: one.request.runId }));
       if (stored !== null && !sameJobs(jobs)) {return yield* refuseReuse();}
@@ -600,7 +640,7 @@ export const makeTools = (deps: ToolDeps) => {
 
   const peon_status = (raw: unknown) =>
     Effect.gen(function* peonStatusGen() {
-      const asked = yield* params("peon_status", Schema.Union([Schema.Struct({ runId: NonEmpty }), Schema.Struct({ swarmId: NonEmpty })]), '{ runId: "<id>" } or { swarmId: "<id>" }')(raw);
+      const asked = yield* params("peon_status", Schema.Union([Schema.Struct({ runId: NonBlank }), Schema.Struct({ swarmId: NonBlank })]), '{ runId: "<id>" } or { swarmId: "<id>" }')(raw);
       if ("swarmId" in asked) {return yield* swarmStatus(asked.swarmId);}
       const given = asked;
       const { desk, report } = yield* inspected("peon_status", given.runId);
@@ -613,7 +653,7 @@ export const makeTools = (deps: ToolDeps) => {
 
   const peon_answer = (raw: unknown) =>
     Effect.gen(function* peonAnswerGen() {
-      const given = yield* params("peon_answer", Schema.Struct({ answer: NonEmpty, messageId: NonEmpty, runId: NonEmpty }), '{ runId: "<id>", messageId: "<awaited message id>", answer: "<text>" }')(raw);
+      const given = yield* params("peon_answer", Schema.Struct({ answer: NonBlank, messageId: NonBlank, runId: NonBlank }), '{ runId: "<id>", messageId: "<awaited message id>", answer: "<text>" }')(raw);
       const { desk, host, id, report } = yield* inspected("peon_answer", given.runId);
       const question = report.status === "waiting-for-joel" ? report.question : undefined;
       if (question !== undefined && given.messageId === escalationId(question)) {
@@ -658,7 +698,7 @@ export const makeTools = (deps: ToolDeps) => {
 
   const peon_read = (raw: unknown) =>
     Effect.gen(function* peonReadGen() {
-      const given = yield* params("peon_read", Schema.Struct({ doc: Schema.optionalKey(NonEmpty), runId: NonEmpty }), '{ runId: "<id>", doc?: "<doc name>" }')(raw);
+      const given = yield* params("peon_read", Schema.Struct({ doc: Schema.optionalKey(NonBlank), runId: NonBlank }), '{ runId: "<id>", doc?: "<doc name>" }')(raw);
       const { desk, id, report } = yield* inspected("peon_read", given.runId);
       const debug = `inspectRun({ runId: ${JSON.stringify(id)} })`;
       const did = `called peon_read for run ${JSON.stringify(given.runId)}`;
@@ -698,7 +738,7 @@ export const makeTools = (deps: ToolDeps) => {
   const VERIFY_SHAPE = '{ runId: "<id>", sha256?: "<claimed>" } | { path: "<file>", sha256: "<claimed>" }';
   const peon_verify = (raw: unknown) =>
     Effect.gen(function* peonVerifyGen() {
-      const given = yield* params("peon_verify", Schema.Struct({ commit: Schema.optionalKey(NonEmpty), path: Schema.optionalKey(NonEmpty), runId: Schema.optionalKey(NonEmpty), sha256: Schema.optionalKey(Schema.String) }), VERIFY_SHAPE)(raw);
+      const given = yield* params("peon_verify", Schema.Struct({ commit: Schema.optionalKey(NonBlank), path: Schema.optionalKey(NonBlank), runId: Schema.optionalKey(NonBlank), sha256: Schema.optionalKey(NonBlank) }), VERIFY_SHAPE)(raw);
       if (given.commit !== undefined)
         {return yield* prompt({ accepted: VERIFY_SHAPE, debug: DEBUG, did: "asked peon_verify to check a commit", fix: "call packet_verify for the commit, or peon_verify for a doc or file artifact", tag: "VerifyRefused", why: "commit artifacts need a checkout, base and dirty paths, which packet_verify owns" });}
       if (given.path !== undefined) {
@@ -819,7 +859,7 @@ export const makeTools = (deps: ToolDeps) => {
   const WORKFLOW_RUN_SHAPE = `{ workflow: "<path workflow_define wrote>", runId?: "<v1 id>", ${INPUT_SHAPE} }`;
   const workflow_run = (raw: unknown) =>
     Effect.gen(function* workflowRunGen() {
-      const given = yield* params("workflow_run", Schema.Struct({ runId: Schema.optionalKey(NonEmpty), workflow: NonEmpty, ...InputParams }), WORKFLOW_RUN_SHAPE)(raw);
+      const given = yield* params("workflow_run", Schema.Struct({ runId: Schema.optionalKey(NonBlank), workflow: NonBlank, ...InputParams }), WORKFLOW_RUN_SHAPE)(raw);
       const desk = yield* deps.desk;
       const input = yield* inputOf("workflow_run", given);
       const path = nodePath.isAbsolute(given.workflow) ? given.workflow : nodePath.join(deps.cwd, given.workflow);

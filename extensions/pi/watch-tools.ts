@@ -3,6 +3,7 @@ import { Effect, Schema } from "effect";
 import { prompt } from "../../src/compile.ts";
 import type { Prompt } from "../../src/compile.ts";
 import type { HostFailure } from "./host.ts";
+import { decodeToolParams } from "./tool-params.ts";
 import type { ToolOutput } from "./tools.ts";
 import { ArmWatch, ListWatches, WatchId, WatchMutation } from "./watch-contract.ts";
 import type { WatchHostPort, WatchList, WatchRefused, WatchStatus } from "./watch-contract.ts";
@@ -27,7 +28,7 @@ interface WatchDeps {
 }
 
 const params = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, raw: unknown, tool: string, shape: string) =>
-  Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(raw).pipe(Effect.mapError(() => prompt({
+  Effect.fromResult(decodeToolParams(schema, raw)).pipe(Effect.mapError(() => prompt({
     accepted: shape, debug: DEBUG, did: `called ${tool}`, fix: `call ${tool} with ${shape}`, tag: "ParamsRefused", why: "the arguments do not match its schema",
   })));
 

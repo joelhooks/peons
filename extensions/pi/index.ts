@@ -47,6 +47,8 @@ const RunJob = Type.Object({
   scope: Type.Optional(Type.Array(Type.String())),
 });
 
+const NO_NETWORK = "Peons have no network or web access: fetch sources at your desk (web_search, url_to_markdown, gh) and pass them as docs.";
+
 const PEON_TOOLS = ["peon_catalog", "peon_run", "peon_swarm", "peon_status", "peon_read", "peon_answer", "peon_verify", "workflow_define", "workflow_run"];
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -273,7 +275,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status. Customer data stays on sol or luna, never deepseek.",
+    description: `Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status. Customer data stays on sol or luna, never deepseek. ${NO_NETWORK}`,
     execute: execute("peon_run"),
     label: "Peon run",
     name: "peon_run",
@@ -282,7 +284,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }).`,
+    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${NO_NETWORK}`,
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",
@@ -345,7 +347,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "V1: submit one Mischief plan, idempotent on runId; watch with peon_status. V2: omit runId; reconcile the composition, submit only missing attempts, and re-call with identical input after leaves settle. Each v1 workflow leaf stays one plan with its gates intact. V2 writes a manifest before aborting resumable halts or submitting attempts. A replacement starts only after the old attempt is terminal; provider waits stay active. No background watcher starts.",
+    description: `V1: submit one Mischief plan, idempotent on runId; watch with peon_status. V2: omit runId; reconcile the composition, submit only missing attempts, and re-call with identical input after leaves settle. Each v1 workflow leaf stays one plan with its gates intact. V2 writes a manifest before aborting resumable halts or submitting attempts. A replacement starts only after the old attempt is terminal; provider waits stay active. No background watcher starts. ${NO_NETWORK}`,
     execute: execute("workflow_run"),
     label: "Workflow run",
     name: "workflow_run",

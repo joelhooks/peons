@@ -13,6 +13,7 @@ import { arm, cancel, list, showListing, showStatus, status } from "../../host-w
 import type { Caller, Host } from "../../host-watch/cli.ts";
 import { FIRES, NotAllowedError, RefusedError, mayActAs, roundInterval } from "../../host-watch/core.ts";
 import type { ArmRequest } from "../../host-watch/core.ts";
+import { NonBlank, decodeToolParams } from "./tool-params.ts";
 import type { ToolOutput } from "./tools.ts";
 import type { MovableUntil, UntilPort } from "./watch-until.ts";
 
@@ -23,20 +24,20 @@ const Arm = Schema.Struct({
   action: Schema.Literal("arm"),
   cc: Schema.optionalKey(Names),
   checkTimeoutSeconds: Schema.optionalKey(Schema.Int),
-  condition: Schema.optionalKey(Schema.String),
-  cwd: Schema.optionalKey(Schema.String),
+  condition: Schema.optionalKey(NonBlank),
+  cwd: Schema.optionalKey(NonBlank),
   dedupe: Schema.optionalKey(Schema.Boolean),
   fire: Schema.optionalKey(Schema.Literals(FIRES)),
   first: Schema.optionalKey(Schema.Literals(["now", "afterInterval"])),
   heavy: Schema.optionalKey(Schema.Boolean),
-  host: Schema.optionalKey(Schema.String),
-  id: Schema.optionalKey(Schema.String),
+  host: Schema.optionalKey(NonBlank),
+  id: Schema.optionalKey(NonBlank),
   intervalSeconds: Schema.optionalKey(Schema.Int),
   kind: Schema.optionalKey(Schema.Literals(["once", "repeat"])),
-  label: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(NonBlank),
   message: Schema.String,
-  onCalendar: Schema.optionalKey(Schema.String),
-  owner: Schema.optionalKey(Schema.String),
+  onCalendar: Schema.optionalKey(NonBlank),
+  owner: Schema.optionalKey(NonBlank),
   quiet: Schema.optionalKey(Schema.Boolean),
   summary: Schema.String,
   timeoutSeconds: Schema.optionalKey(Schema.Int),
@@ -45,12 +46,12 @@ const Arm = Schema.Struct({
 const FromUntil = Schema.Struct({
   action: Schema.Literal("arm"),
   fromUntil: Schema.String.check(Schema.isMinLength(1)),
-  owner: Schema.optionalKey(Schema.String),
+  owner: Schema.optionalKey(NonBlank),
   timeoutSeconds: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
 });
-const Status = Schema.Struct({ action: Schema.Literal("status"), id: Schema.String });
-const Cancel = Schema.Struct({ action: Schema.Literal("cancel"), id: Schema.String });
-const List = Schema.Struct({ action: Schema.Literal("list"), owner: Schema.optionalKey(Schema.String) });
+const Status = Schema.Struct({ action: Schema.Literal("status"), id: NonBlank });
+const Cancel = Schema.Struct({ action: Schema.Literal("cancel"), id: NonBlank });
+const List = Schema.Struct({ action: Schema.Literal("list"), owner: Schema.optionalKey(NonBlank) });
 const Input = Schema.Union([FromUntil, Arm, Status, Cancel, List]);
 const SHAPE = '{ action: "arm", summary, message, intervalSeconds | onCalendar, condition?, host?, fire?, kind?, to?, cc?, quiet?, timeoutSeconds?, owner? } | { action: "arm", fromUntil, timeoutSeconds? } | { action: "list", owner? } | { action: "status" | "cancel", id }';
 
@@ -126,7 +127,7 @@ export const requestFromUntil = ({ receipt, definition, sessionId }: MovableUnti
 const ok = (data: unknown, text: string): ToolOutput => ({ data, isError: false, text });
 
 export const makeHostWatchTool = ({ cwd, host, self, until }: HostWatchDeps) => (raw: unknown): Effect.Effect<ToolOutput> => Effect.gen(function* hostWatchGen() {
-  const input = yield* Schema.decodeUnknownEffect(Input, { onExcessProperty: "error" })(raw).pipe(Effect.mapError(() => refuse("called host_watch", "the arguments do not match its schema", `call host_watch with ${SHAPE}`, "ParamsRefused")));
+  const input = yield* Effect.fromResult(decodeToolParams(Input, raw)).pipe(Effect.mapError(() => refuse("called host_watch", "the arguments do not match its schema", `call host_watch with ${SHAPE}`, "ParamsRefused")));
   const me = yield* self;
   const caller: Caller = { kind: "desk", name: me };
   if (input.action === "list") {

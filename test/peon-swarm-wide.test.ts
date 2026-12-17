@@ -101,13 +101,42 @@ it("refuses 65 mixed or 513 DeepSeek jobs and leaves 64 mixed jobs unchanged", a
   expect(status.text.split("\n")).toHaveLength(65);
 });
 
-it("refuses a wide swarm containing an earlier Sol think despite a DeepSeek final step", async () => {
+it.each([
+  { accepted: true, count: 512, mixed: false },
+  { accepted: false, count: 513, mixed: false },
+  { accepted: true, count: 64, mixed: true },
+  { accepted: false, count: 65, mixed: true },
+])("checks the raw jobs array at $count entries (mixed: $mixed)", async ({ accepted, count, mixed }) => {
+  const { fake, toolsFor } = await setup();
+  const jobs = briefsOf(count).map((brief, index) => ({ brief, model: mixed && index === count - 1 ? "luna" : "deepseek", workType: "scan" }));
+  const out = await run(toolsFor().peon_swarm({ jobs }));
+  expect(out.isError, out.text).toBe(!accepted);
+  expect(fake.calls.submit).toHaveLength(accepted ? count : 0);
+  if (!accepted) {expect(out).toMatchObject({ data: { tag: "SwarmRefused" } });}
+});
+
+it.each([{ count: 513, mixed: false }, { count: 65, mixed: true }])("refuses $count jobs for size before checking an invalid doc slug", async ({ count, mixed }) => {
+  const { fake, toolsFor } = await setup();
+  const out = await run(toolsFor().peon_swarm({
+    briefs: briefsOf(count - 1),
+    jobs: [{ brief: "Read this.", docs: { invalid_slug: "source" }, model: mixed ? "luna" : "deepseek" }],
+    model: "deepseek",
+    workType: "scan",
+  }));
+  expect(out).toMatchObject({ data: { tag: "SwarmRefused" }, isError: true });
+  expect(out.text).toContain(`${count} jobs exceed`);
+  expect(out.text).not.toContain("invalid_slug");
+  expect(fake.calls.inspect).toEqual([]);
+  expect(fake.calls.submit).toEqual([]);
+});
+
+it.each([false, true])("refuses a wide swarm with an earlier Sol think and a DeepSeek final step (bad doc slug: %s)", async (badSlug) => {
   const { fake, store, toolsFor } = await setup();
   // Current DeepSeek profiles compile a single think. Exercise a future multi-step plan at the compiler seam.
   const { compileRun } = compiler;
   using spy = vi.spyOn(compiler, "compileRun").mockImplementation((...args) => {
     const compiled = compileRun(...args);
-    if (compiled instanceof compiler.Prompt || args[0].runId !== "two-models-64") {return compiled;}
+    if (compiled instanceof compiler.Prompt || args[0].runId !== "two-models-0") {return compiled;}
     const { plan } = compiled;
     return {
       ...compiled,
@@ -125,10 +154,26 @@ it("refuses a wide swarm containing an earlier Sol think despite a DeepSeek fina
       },
     };
   });
-  const out = await run(toolsFor().peon_swarm({ briefs: briefsOf(65), swarmId: "two-models", workType: "skim" }));
+  const out = await run(toolsFor().peon_swarm({
+    briefs: briefsOf(64),
+    jobs: [{ brief: "Probe the first think.", ...(badSlug ? { docs: { invalid_slug: "evidence" } } : {}), runId: "two-models-0" }],
+    swarmId: "two-models",
+    workType: "skim",
+  }));
   expect(spy).toHaveBeenCalledTimes(65);
-  expect(out.text).toMatch(/^SwarmRefused:/u);
-  expect(out.text).toContain("64");
+  expect(out).toMatchObject({ data: { tag: "SwarmRefused" }, isError: true });
+  expect(out.text).toContain("65 jobs exceed");
+  expect(out.text).not.toContain("invalid_slug");
+  expect(fake.calls.inspect).toEqual([]);
+  expect(fake.calls.submit).toEqual([]);
+  expect(store.size).toBe(0);
+});
+
+it("still refuses invalid doc slugs in a wide all-DeepSeek swarm before submitting", async () => {
+  const { fake, store, toolsFor } = await setup();
+  const out = await run(toolsFor().peon_swarm({ briefs: briefsOf(64), jobs: [{ brief: "Read this.", docs: { invalid_slug: "source" } }], workType: "skim" }));
+  expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+  expect(out.text).toContain('jobs[0].docs slug "invalid_slug"');
   expect(fake.calls.inspect).toEqual([]);
   expect(fake.calls.submit).toEqual([]);
   expect(store.size).toBe(0);

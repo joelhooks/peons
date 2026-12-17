@@ -13,6 +13,7 @@ import { Effect, Result, Schema } from "effect";
 
 import { prompt } from "../../src/compile.ts";
 import type { Prompt } from "../../src/compile.ts";
+import { looksLikeCredential } from "../../host-watch/core.ts";
 import { RunReport } from "../../src/run-report.ts";
 import { AnswerRefused, HostFailure, PlanRefused, ReplyRefused, UnknownRun } from "./host.ts";
 import type { RunHostPort } from "./host.ts";
@@ -81,6 +82,48 @@ export interface LiveOptions {
 
 const unexpected = (name: string) => (error: { readonly _tag: string }) => Effect.fail(failure(`called Mischief ${name}`, `the worker answered ${error._tag}, which ${name} does not declare`, "retry the same call"));
 
+const decodeHttpRefusal = Schema.decodeUnknownOption(Schema.Struct({
+  _tag: Schema.optionalKey(Schema.Unknown),
+  code: Schema.optionalKey(Schema.Unknown),
+  error: Schema.optionalKey(Schema.Unknown),
+  message: Schema.optionalKey(Schema.Unknown),
+  reason: Schema.optionalKey(Schema.Unknown),
+}));
+
+const asText = (value: unknown) => typeof value === "string" && value.trim() !== "" ? value : undefined;
+const opaqueCredential = /[A-Za-z0-9+/_-]{24,}|\beyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/u;
+// These exact wire constants are known labels, not reflected opaque values.
+const safeLongLabels = new Set(["FleetDirectoryUnconfirmed", "FleetKeyRefreshCoolingDown"]);
+const sensitiveRefusalText = (text: string, token: string) => text.includes(token) || opaqueCredential.test(text) || looksLikeCredential(text);
+const refusalHint = (reported: ReadonlySet<string | undefined>, status: number) => {
+  if (reported.has("UnknownRun")) {return "that run ID isn't yours, or doesn't exist";}
+  if (reported.has("NotRegistered") || reported.has("UnknownCaller")) {return "make sure your Rat King name is registered (ratking status), then ask peons/desk";}
+  if (reported.has("NotGranted") || status === 403) {return "ask peons/desk to check this caller's capability grant";}
+  return "ask peons/desk to check why Mischief could not authenticate this request";
+};
+
+const authRefused = (did: string, status: number, body: unknown, token: string) => {
+  const decoded = decodeHttpRefusal(body);
+  const fields = decoded._tag === "Some" ? decoded.value : {};
+  const error = asText(fields.error);
+  const reason = asText(fields.message) ?? asText(fields.reason);
+  // Mischief's capability errors use _tag; its HTTP admission layer also uses code/error.
+  const tag = asText(fields._tag) ?? (reason === undefined ? undefined : error);
+  const code = typeof fields.code === "number" && Number.isFinite(fields.code) ? String(fields.code) : asText(fields.code);
+  const message = reason ?? error;
+  const labels = [...new Set([tag, code])].filter((label): label is string => label !== undefined && (
+    ((label === fields._tag || label === fields.code) && safeLongLabels.has(label))
+    || (/^[A-Za-z0-9_.-]{1,40}$/u.test(label) && !sensitiveRefusalText(label, token))
+  ));
+  if (message !== undefined && !labels.includes(message)) {
+    labels.push(sensitiveRefusalText(message, token) ? "[refusal details withheld: possible credential]" : message);
+  }
+  const detail = labels.join(": ");
+  const preview = detail.length > 300 ? `${detail.slice(0, 299)}…` : detail;
+  const fix = refusalHint(new Set([tag, code, error]), status);
+  return failure(did, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, fix);
+};
+
 const signedCapability = (options: LiveOptions) => {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   return (name: string, input: unknown) =>
@@ -102,6 +145,10 @@ const signedCapability = (options: LiveOptions) => {
             signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
           }),
       });
+      if (response.status === 401 || response.status === 403) {
+        const refusalBody = yield* Effect.tryPromise(async (): Promise<unknown> => await response.json()).pipe(Effect.orElseSucceed(() => null));
+        return yield* authRefused(did, response.status, refusalBody, token);
+      }
       const body: unknown = yield* Effect.tryPromise({
         catch: () => failure(did, `the worker returned non-JSON (HTTP ${response.status})`, "check that MISCHIEF_HOST points at a Mischief worker"),
         try: async (): Promise<unknown> => await response.json(),
@@ -111,7 +158,7 @@ const signedCapability = (options: LiveOptions) => {
 };
 
 const httpRefused = (name: string, status: number) =>
-  failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})`, status === 401 || status === 403 ? "check that this desk's DID is on the worker's caller list and has the capability grant" : "inspect the worker version and capability projection");
+  failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})`, "inspect the worker version and capability projection");
 
 export const liveRunHost = (options: LiveOptions): RunHostPort => {
   const send = signedCapability(options);
@@ -126,13 +173,6 @@ export const liveRunHost = (options: LiveOptions): RunHostPort => {
           if (value._tag === "PlanRefused") {return yield* new PlanRefused({ errors: value.errors });}
           if (value._tag === "AnswerRefused") {return yield* new AnswerRefused({ reason: value.reason, runId: value.runId });}
           return yield* new ReplyRefused({ reason: value.reason, replyTo: value.replyTo });
-        }
-        if (status === 401) {
-          return yield* failure(
-            `called Mischief ${name}`,
-            "the worker refused the call (HTTP 401): this Rat King name isn't on Mischief's caller list. New Muster worker names are missing until the next caller refresh (fleet issue #17)",
-            "ask your desk to run the peon or swarm, or file the 401 on fleet issue #17",
-          );
         }
         return yield* httpRefused(name, status);
       }
