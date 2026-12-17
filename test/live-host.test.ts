@@ -82,27 +82,53 @@ describe("live run host", () => {
     expect(Exit.isFailure(bad) && JSON.stringify(bad.cause)).not.toContain("SECRETVALUE");
   });
 
-  it("tells a Peons caller refused with HTTP 401 to ask its desk to run the job", async () => {
+  const registrationHint = "make sure your Rat King name is registered (ratking status), then ask peons/desk";
+  const grantHint = "ask peons/desk to check this caller's capability grant";
+  it.each([
+    { body: { _tag: "NotGranted", message: "This caller cannot inspect runs." }, detail: ": NotGranted: This caller cannot inspect runs.", hint: grantHint, status: 401 },
+    { body: { _tag: "NotGranted", code: 17, message: "No inspectRun grant.", reason: true }, detail: ": NotGranted: 17: No inspectRun grant.", hint: grantHint, status: 401 },
+    { body: { _tag: "NotGranted", code: [17], message: "No inspectRun grant." }, detail: ": NotGranted: No inspectRun grant.", hint: grantHint, status: 401 },
+    { body: null, detail: "", hint: "ask peons/desk to check why Mischief could not authenticate this request", status: 401 },
+    { body: { code: "NotRegistered", error: "No matching directory entry." }, detail: ": NotRegistered: No matching directory entry.", hint: registrationHint, status: 401 },
+    { body: { _tag: "Directory.Miss", code: "Caller.NotFound" }, detail: ": Directory.Miss: Caller.NotFound", hint: grantHint, status: 403 },
+    { body: { _tag: "NotGranted", message: "fleet.directory.lookup" }, detail: ": NotGranted: fleet.directory.lookup", hint: grantHint, status: 403 },
+    { body: { _tag: "FleetDirectoryUnconfirmed", message: "FleetKeyRefreshCoolingDown" }, detail: ": FleetDirectoryUnconfirmed: [refusal details withheld: possible credential]", hint: grantHint, status: 403 },
+    { body: { error: "NotGranted", message: "No inspectRun grant." }, detail: ": NotGranted: No inspectRun grant.", hint: grantHint, status: 403 },
+    { body: { _tag: "UnknownRun", message: "That run is not visible.", runId: "run-x" }, detail: ": UnknownRun: That run is not visible.", hint: "that run ID isn't yours, or doesn't exist", status: 401 },
+    { body: { _tag: "NotGranted", message: "word ".repeat(64) }, detail: `: NotGranted: ${"word ".repeat(64).slice(0, 287)}…`, hint: grantHint, status: 403 },
+  ])("shows Mischief's HTTP $status refusal: $detail", async ({ body, detail, hint, status }) => {
     const { text } = await identity();
     const signer = leasedSigner("fixture", () => Effect.succeed(text));
-    const host = (status: number) => liveRunHost({ audience: "aud", endpoint: "http://m.example/", fetch: async () => await jsonResponse({ error: "AuthRequired" }, status), signer });
-    const [runRefused, swarmRefused, forbidden] = await Promise.all([
-      Effect.runPromise(toolsWith(host(401)).peon_run({ brief: "Find callers.", workType: "scan" })),
-      Effect.runPromise(toolsWith(host(401)).peon_swarm({ briefs: ["Find callers."], workType: "scan" })),
-      Effect.runPromise(toolsWith(host(403)).peon_run({ brief: "Find callers.", workType: "scan" })),
+    const host = liveRunHost({ audience: "aud", endpoint: "http://m.example/", fetch: async () => body === null ? new Response(null, { status }) : await jsonResponse(body, status), signer });
+    const out = await Effect.runPromise(toolsWith(host).peon_run({ brief: "Find callers.", workType: "scan" }));
+    expect(out).toMatchObject({ data: { tag: "HostFailure" }, isError: true });
+    expect(out.text.split("\n")).toEqual([
+      `HostFailure: you called Mischief inspectRun, and it failed because the worker refused the call (HTTP ${status})${detail}`,
+      "Accepted: a Mischief worker that answers its capability schema",
+      `Fix: ${hint}`,
+      "Debug: read extensions/pi/live-host.ts in joelhooks/peons",
     ]);
-    for (const out of [runRefused, swarmRefused]) {
-      expect(out.isError).toBe(true);
-      expect(out.data).toEqual({ tag: "HostFailure" });
-      expect(out.text.split("\n")).toEqual([
-        "HostFailure: you called Mischief inspectRun, and it failed because the worker refused the call (HTTP 401): this Rat King name isn't on Mischief's caller list. New Muster worker names are missing until the next caller refresh (fleet issue #17)",
-        "Accepted: a Mischief worker that answers its capability schema",
-        "Fix: ask your desk to run the peon or swarm, or file the 401 on fleet issue #17",
-        "Debug: read extensions/pi/live-host.ts in joelhooks/peons",
-      ]);
-    }
-    expect(forbidden.text).toContain("Fix: check that this desk's DID is on the worker's caller list and has the capability grant");
-    expect(forbidden.text).not.toContain("#17");
+  });
+
+  it.each([
+    { credential: [JSON.stringify({ alg: "HS256" }), JSON.stringify({ sub: "fixture" }), "signature"].map((part) => Buffer.from(part).toString("base64url")).join("."), kind: "reflected JWT" },
+    { credential: Buffer.alloc(20, 0xab).toString("hex"), kind: "opaque 40-hex token" },
+    { credential: Buffer.alloc(18, 0xff).toString("base64url"), kind: "opaque base64url" },
+    { credential: Buffer.alloc(18, 0xff).toString("base64"), kind: "opaque base64" },
+    { credential: null, kind: "signed request token" },
+  ])("withholds a $kind before truncation, but keeps the tag and code", async ({ credential }) => {
+    const { text } = await identity();
+    const signer = leasedSigner("fixture", () => Effect.succeed(text));
+    let reflected = "";
+    const host = liveRunHost({ audience: "aud", endpoint: "http://m.example/", fetch: async (_url, init) => {
+      reflected = credential ?? new Headers(init?.headers).get("authorization")?.replace(/^Bearer /u, "") ?? "";
+      const message = `${"word ".repeat(57)}rejected ${reflected}`;
+      return await jsonResponse({ _tag: "NotGranted", code: 4037, message }, 403);
+    }, signer });
+    const out = await Effect.runPromise(toolsWith(host).peon_run({ brief: "Find callers.", workType: "scan" }));
+    expect(reflected).not.toBe("");
+    expect(out.text).toContain("NotGranted: 4037: [refusal details withheld: possible credential]");
+    expect(out.text).not.toContain(reflected.slice(0, 6));
   });
 
   it("refuses with a 4-line prompt when MISCHIEF_HOST or PEONS_IDENTITY_SECRET is missing or malformed", () => {
