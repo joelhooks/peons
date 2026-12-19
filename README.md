@@ -66,6 +66,7 @@ The route is provisional and needs Mischief's OpenCode Go provider enabled. It u
 The run tools need a host, an identity and a desk name. A fleet desk needs no env beyond its `RATKING_NAME`:
 
 - `MISCHIEF_HOST`: the worker origin, like `http://host:port/`. When it's unset, the tools read `mischiefHost` from `~/.config/peons/config.json` (`PEONS_CONFIG` overrides the path). The address is private: it lives in that machine file, never in this repo.
+- `peonTools` in the same config defaults to `"off"`. Set it to `"on"` only when the selected Mischief worker has `MISCHIEF_PEON_TOOLS=on`. With it on, `peon_run` and `peon_swarm` grant read-only web and GitHub tools to research, gather, scan, investigation and skim jobs by default. `tools: []` opts out; a nonempty `tools` list replaces the defaults. With it off, no live tools are granted, even when requested. A job with both a checkout and research grants gathers public evidence in a separate step before the shell-only checkout step.
 - `PEONS_IDENTITY_SECRET`: the agent-secrets name of the desk's Rat King identity. Every call is signed with that identity's DID. When it's unset, it follows Lockjaw's fleet naming, `rat_king_fleet_agent_<project>.<row>_identity`, from the desk name.
 - `PEONS_DESK`: the desk's Rat King name. When it's unset, the tools fall back to `RATKING_NAME`.
 

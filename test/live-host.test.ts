@@ -1,7 +1,7 @@
 import { Effect, Exit, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
-import { leasedSigner, liveEnv, liveRunHost } from "../extensions/pi/live-host.ts";
+import { leasedSigner, liveEnv, liveRunHost, makeLiveConnection } from "../extensions/pi/live-host.ts";
 import { Prompt } from "../src/compile.ts";
 import { CatalogEntry } from "../src/contract.ts";
 import { RoutingTable } from "../src/routing.ts";
@@ -26,6 +26,46 @@ const identity = async () => {
 const report = { docs: {}, planId: "peon-x", planVersion: 1, runId: "run-abc", status: "running", transitions: 0, value: "work" };
 
 describe("live run host", () => {
+  it("routes the next call to the changed config origin without restarting, and keys the signer and audience", async () => {
+    const { text } = await identity();
+    const seen: string[] = [];
+    const signerNames: string[] = [];
+    const connect = makeLiveConnection({
+      fetch: async (url) => {
+        seen.push(urlText(url));
+        return await jsonResponse(report);
+      },
+      signerFor: (name) => {
+        signerNames.push(name);
+        return leasedSigner(name, () => Effect.succeed(text));
+      },
+    });
+    let config = { mischiefHost: new URL("https://first.example/").href, peonTools: "off" } as const satisfies Parameters<typeof connect>[0]["config"];
+    const env = { MISCHIEF_AUDIENCE: "first-audience", PEONS_DESK: "agent-graph/desk" };
+    const current = () => {
+      const connection = connect({ config, env, tool: "peon_status" });
+      if (connection instanceof Prompt) {throw connection;}
+      return connection;
+    };
+    const first = current();
+    await Effect.runPromise(first.host.inspect("run-abc"));
+    expect(current()).toBe(first);
+    config = { ...config, mischiefHost: new URL("https://second.example/").href };
+    const second = current();
+    await Effect.runPromise(second.host.inspect("run-abc"));
+    expect(second.host).not.toBe(first.host);
+    expect(seen).toEqual(["https://first.example/inspectRun", "https://second.example/inspectRun"]);
+    env.PEONS_DESK = "agent-graph/reader";
+    const third = current();
+    expect(third.options.signer).not.toBe(second.options.signer);
+    env.MISCHIEF_AUDIENCE = "next-audience";
+    expect(current().options.audience).toBe("next-audience");
+    expect(signerNames).toEqual([
+      "rat_king_fleet_agent_agent-graph.desk_identity", "rat_king_fleet_agent_agent-graph.desk_identity",
+      "rat_king_fleet_agent_agent-graph.reader_identity", "rat_king_fleet_agent_agent-graph.reader_identity",
+    ]);
+  });
+
   it("signs each capability call as the desk's DID with a verifiable low-S ES256 service token", async () => {
     const { text, publicKey } = await identity();
     let leases = 0;

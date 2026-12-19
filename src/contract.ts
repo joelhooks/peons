@@ -41,6 +41,8 @@ export const Base = Schema.Struct({
 });
 
 export const WORKSPACE_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
+export const RESEARCH_TOOLS = ["web_search", "web_fetch", "github_search", "github_read"] as const;
+export const ResearchTool = Schema.Literals(RESEARCH_TOOLS);
 
 export const Checkout = Schema.Struct({
   repo: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/u)),

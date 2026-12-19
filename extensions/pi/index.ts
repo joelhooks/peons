@@ -11,13 +11,12 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import { Cause, Effect, Exit, Schema } from "effect";
 import { Type } from "typebox";
 
-import { PeonRequest } from "../../src/contract.ts";
+import { PeonRequest, RESEARCH_TOOLS } from "../../src/contract.ts";
 import { Prompt, prompt } from "../../src/compile.ts";
 import { loadCatalog } from "./catalog.ts";
 import type { Catalog } from "./catalog.ts";
-import { leasedSigner, liveEnv, liveRunHost, liveWatchHost } from "./live-host.ts";
+import { leasedSigner, liveWatchHost, makeLiveConnection } from "./live-host.ts";
 import type { FleetConfig, LiveOptions } from "./live-host.ts";
-import type { RunHostPort } from "./host.ts";
 import { makeReporter } from "./fleet-issue.ts";
 import { DEEPSEEK_SWARM_MAX, SWARM_MAX, makeTools } from "./tools.ts";
 import type { Files, ToolOutput } from "./tools.ts";
@@ -37,6 +36,10 @@ const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("
   description: 'Override a workType profile. Use "deepseek" only for read-only gathering, with evidence in docs.',
 }));
 
+const ResearchTools = Type.Optional(Type.Array(Type.String({ enum: [...RESEARCH_TOOLS] }), {
+  description: "Explicit read-only tool grants when peonTools is on, replacing route defaults. [] grants none.",
+}));
+
 const RunJob = Type.Object({
   peon: Type.Optional(Type.String({ description: "A runnable catalog template, like change-review@1" })),
   workType: Type.Optional(Type.String({ description: "A work-type concept, like research or bugfix" })),
@@ -45,9 +48,10 @@ const RunJob = Type.Object({
   model: RouteModel,
   runId: Type.Optional(Type.String({ description: "Idempotency key. Default: a digest of the request" })),
   scope: Type.Optional(Type.Array(Type.String())),
+  tools: ResearchTools,
 });
 
-const NO_NETWORK = "Peons have no network or web access: fetch sources at your desk (web_search, url_to_markdown, gh) and pass them as docs.";
+const TOOL_ACCESS = "When peon tools are on, research, gather, scan, investigation and skim can search and fetch the web and search and read GitHub (read-only). Other peons use your docs unless you grant tools; checkout jobs use shell tools in the workspace and gather web or GitHub evidence in a separate step. Missing required tools return NeedsTool.";
 
 const PEON_TOOLS = ["peon_catalog", "peon_run", "peon_swarm", "peon_status", "peon_read", "peon_answer", "peon_verify", "workflow_define", "workflow_run"];
 
@@ -77,15 +81,18 @@ const files: Files = {
     }),
 };
 
-// The machine's peons config: { mischiefHost }. Missing is fine (env may carry it); malformed is refused.
-const FleetConfigFile = Schema.fromJsonString(Schema.Struct({ mischiefHost: Schema.optionalKey(Schema.String) }));
+// Missing config is fine; live research stays off unless explicitly enabled.
+const FleetConfigFile = Schema.fromJsonString(Schema.Struct({
+  mischiefHost: Schema.optionalKey(Schema.String),
+  peonTools: Schema.optionalKey(Schema.Literals(["on", "off"])),
+}));
 const CONFIG_PATH = process.env.PEONS_CONFIG ?? nodePath.join(homedir(), ".config", "peons", "config.json");
 const fleetConfig: Effect.Effect<FleetConfig, Prompt> = files.read(CONFIG_PATH).pipe(
   Effect.flatMap((bytes) =>
     bytes === null
       ? Effect.succeed({})
       : Schema.decodeUnknownEffect(FleetConfigFile)(new TextDecoder().decode(bytes)).pipe(
-          Effect.mapError(() => prompt({ accepted: '{ "mischiefHost": "http://host:port/" }', debug: DEBUG, did: `read ${CONFIG_PATH}`, fix: `fix ${CONFIG_PATH}, or set MISCHIEF_HOST, then retry`, tag: "ConfigUnreadable", why: "the peons config is not that JSON shape" })),
+          Effect.mapError(() => prompt({ accepted: 'optional mischiefHost (worker origin) and peonTools ("on" or "off")', debug: DEBUG, did: `read ${CONFIG_PATH}`, fix: `fix ${CONFIG_PATH}, then retry`, tag: "ConfigUnreadable", why: "the peons config is not that JSON shape" })),
         ),
   ),
 );
@@ -227,29 +234,24 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
 
 export default function peons(pi: ExtensionAPI) {
   let catalog: Promise<Catalog> | null = null;
-  let host: RunHostPort | null = null;
-  let live: LiveOptions | null = null;
+  const connect = makeLiveConnection({ fetch, signerFor: leasedSigner });
   // Files what breaks in peon runs as this desk. Optional: without the CLI, nothing changes.
   const reporter = makeReporter({ env: process.env });
   pi.on("session_start", reporter.reset);
-  const liveOptions = (tool: string) => Effect.gen(function* liveOptionsGen() {
-    if (live !== null) {return live;}
-    const config = yield* fleetConfig;
-    const env = liveEnv(process.env, tool, config);
-    if (env instanceof Prompt) {return yield* Effect.fail(env);}
-    live = { audience: env.audience, endpoint: env.endpoint, fetch, signer: leasedSigner(env.secretName) };
-    return live;
+  const connection = (tool: string, configForCall?: FleetConfig) => Effect.gen(function* connectionGen() {
+    const config = configForCall ?? (yield* fleetConfig);
+    const selected = connect({ config, env: process.env, tool });
+    if (selected instanceof Prompt) {return yield* Effect.fail(selected);}
+    return selected;
   });
+  const liveOptions = (tool: string) => connection(tool).pipe(Effect.map(({ options }) => options));
   const tools = (cwd: string, tool: string) =>
     Effect.gen(function* toolsGen() {
       catalog ??= Effect.runPromise(loadCatalog(ROOT));
       const loaded = yield* Effect.tryPromise({ catch: () => prompt({ accepted: "a peons checkout whose pnpm test passes", debug: DEBUG, did: "loaded the peons catalog", fix: "run pnpm test in joelhooks/peons, fix what fails, then /reload", tag: "CatalogUnreadable", why: "routing.json, catalog.json or templates/ did not decode" }), try: async () => await (catalog ?? Promise.reject(new Error("unloaded"))) });
-      const hostEffect = Effect.gen(function* hostGen() {
-        if (host !== null) {return host;}
-        host = liveRunHost(yield* liveOptions(tool));
-        return host;
-      });
-      return makeTools({ catalog: loaded, checkout: process.env.PEONS_CHECKOUT === "on", cwd, desk: deskName(process.env), files, host: hostEffect, reporter });
+      const config = tool === "peon_run" || tool === "peon_swarm" ? yield* fleetConfig : undefined;
+      const hostEffect = connection(tool, config).pipe(Effect.map(({ host }) => host));
+      return makeTools({ catalog: loaded, checkout: process.env.PEONS_CHECKOUT === "on", cwd, desk: deskName(process.env), files, host: hostEffect, peonTools: config?.peonTools ?? "off", reporter });
     });
 
   const execute = (name: keyof ReturnType<typeof makeTools>) => async (_id: string, params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: { readonly cwd: string }) => {
@@ -275,7 +277,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status. Customer data stays on sol or luna, never deepseek. ${NO_NETWORK}`,
+    description: `Run one peon on Mischief: { workType } or { peon: template@version }, with a brief (and the template's input docs) or an event. A think template compiles through think-template.ts and its verdict is decoded before the run counts as done. Returns a handle or a record at once. Idempotent on runId: the same runId returns the existing run. Watch it with peon_status. Customer data stays on sol or luna, never deepseek. ${TOOL_ACCESS}`,
     execute: execute("peon_run"),
     label: "Peon run",
     name: "peon_run",
@@ -284,7 +286,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${NO_NETWORK}`,
+    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${TOOL_ACCESS}`,
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",
@@ -298,6 +300,7 @@ export default function peons(pi: ExtensionAPI) {
       peon: Type.Optional(Type.String({ description: "Shared target: a runnable catalog template, like change-review@1" })),
       scope: Type.Optional(Type.Array(Type.String())),
       swarmId: Type.Optional(Type.String({ description: "Lowercase id, like drovr-dead-code-a. Default: a digest of the jobs" })),
+      tools: ResearchTools,
       workType: Type.Optional(Type.String({ description: "Shared target work type. Default: research" })),
     }),
     promptSnippet: `peon_swarm: up to ${DEEPSEEK_SWARM_MAX} for all-DeepSeek gather/locate/extract/summarize (~300 provider requests/min; 500 take minutes), never review or verdicts; otherwise ${SWARM_MAX}. Watch with peon_status({ swarmId }).`,
@@ -347,7 +350,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `V1: submit one Mischief plan, idempotent on runId; watch with peon_status. V2: omit runId; reconcile the composition, submit only missing attempts, and re-call with identical input after leaves settle. Each v1 workflow leaf stays one plan with its gates intact. V2 writes a manifest before aborting resumable halts or submitting attempts. A replacement starts only after the old attempt is terminal; provider waits stay active. No background watcher starts. ${NO_NETWORK}`,
+    description: `V1: submit one Mischief plan, idempotent on runId; watch with peon_status. V2: omit runId; reconcile the composition, submit only missing attempts, and re-call with identical input after leaves settle. Each v1 workflow leaf stays one plan with its gates intact. V2 writes a manifest before aborting resumable halts or submitting attempts. A replacement starts only after the old attempt is terminal; provider waits stay active. No background watcher starts. Pass live evidence in as docs; workflow steps do not get web or GitHub tools.`,
     execute: execute("workflow_run"),
     label: "Workflow run",
     name: "workflow_run",
