@@ -6,7 +6,7 @@
 //
 // RunReport is derived from mischief/packages/core/src/runs/schema.ts (RunReportSchema and
 // ReplyLineSchema), keeping the fields this mapping reads; decoding ignores the rest.
-import { Result, Schema } from "effect";
+import { Option, Result, Schema } from "effect";
 
 import { ResearchTool } from "./contract.ts";
 import type { PeonRunResult as RunResult } from "./contract.ts";
@@ -42,13 +42,16 @@ export const Awaiting = Schema.Struct({ key: Schema.String, message: Schema.opti
 // The question a judge escalation waits on, answered with answerRun and one of its options.
 export const Question = Schema.Struct({ answered: Count, key: Schema.String, options: Schema.Array(Schema.String), question: Schema.String, reason: Schema.optionalKey(Schema.String) });
 
+const decodeNeedsTool = Schema.decodeUnknownOption(Schema.TaggedStruct("NeedsTool", { tool: ResearchTool }));
+
 export const RunReport = Schema.Struct({
   awaiting: Schema.optionalKey(Schema.Array(Awaiting)),
   docs: Schema.Record(Schema.String, Schema.Json),
   failures: Schema.optionalKey(Schema.Array(Schema.Struct({
     key: Schema.String,
     reason: Schema.String,
-    refusal: Schema.optionalKey(Schema.TaggedStruct("NeedsTool", { tool: ResearchTool })),
+    // Keep unfamiliar tags and future tool names readable rather than rejecting the report.
+    refusal: Schema.optionalKey(Schema.Json),
   }))),
   // Optional host-reported list cost. Absence means unknown, never zero dollars.
   listCostUsd: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
@@ -201,16 +204,19 @@ const doneRecord = ({ report, request, base, frozen, final, debugAt, failed }: R
 
 const failedRecord = ({ report, request, frozen, debugAt, stepFor, failed }: Run): PeonRunResult => {
   const first = report.failures?.[0];
-  const failure = report.failures?.find(({ refusal }) => refusal !== undefined) ?? first;
+  const tagged = report.failures?.map((failure) => ({ failure, needsTool: Option.getOrUndefined(decodeNeedsTool(failure.refusal)) }));
+  const known = tagged?.find(({ needsTool }) => needsTool !== undefined);
+  const failure = known?.failure ?? report.failures?.find(({ refusal }) => refusal !== undefined) ?? first;
   const step = failure === undefined ? frozen.final : stepOfKey(failure.key, report.planId);
-  const tool = failure?.refusal?.tool;
+  const tool = known?.needsTool?.tool;
   const genericTag = failure === undefined ? "step-failed" : failureTag(failure.reason);
+  const fallback = tool === undefined && failure?.refusal !== undefined ? `; refusal: ${bounded(docText(failure.refusal))}` : "";
   return failed(step, stepFor(step.split(".")[0] ?? step), {
     accepted: "a run whose steps all finish",
-    debug: failure === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} ${failure === first ? "failures[0]" : "failure"} at ${failure.key}: ${bounded(failure.reason)}`,
+    debug: failure === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} ${failure === first ? "failures[0]" : "failure"} at ${failure.key}: ${bounded(failure.reason)}${fallback}`,
     fix: tool === undefined
       ? `call peon_run with a new runId after reading ${statusCall(request.runId)}; the failed run keeps its docs`
-      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] or pass the evidence as docs. Retry with a new runId.`,
+      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] (only when this host's peon tools are on) or pass the evidence as docs. Retry with a new runId.`,
     tag: tool === undefined ? genericTag : "NeedsTool",
   });
 };

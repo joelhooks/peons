@@ -718,9 +718,9 @@ export const makeTools = (deps: ToolDeps) => {
       if (frozen?.desk !== desk || frozen.runId !== given.runId) {
         return yield* prompt({ accepted: "a run belonging to this desk", debug, did, fix: "use a runId returned to this desk by peon_run or workflow_run", tag: "UnknownRun", why: "the run's frozen record does not match this desk and runId" });
       }
-      if (report.status === "failed") {
+      if (report.status === "failed" && report.failures?.some((entry) => entry.refusal !== undefined) === true) {
         const result = fromRunReport(report, { desk, runId: given.runId });
-        if ("type" in result && result.type === "peon.failed" && result.tag === "NeedsTool") {return { ...output(result), isError: true };}
+        if ("type" in result && result.type === "peon.failed") {return { ...output(result), isError: true };}
       }
       if (report.status !== "done" || report.value === "rejected") {
         return yield* prompt({ accepted: "a finished, non-rejected run", debug, did, fix: `call peon_status({ runId: ${JSON.stringify(given.runId)} })`, tag: "ReadRefused", why: report.value === "rejected" ? "the run was rejected" : `the run is ${report.status}` });

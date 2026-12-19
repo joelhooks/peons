@@ -159,7 +159,11 @@ describe("peon research tools", () => {
     expect(submissions).toHaveLength(0);
   });
 
-  it("shows the structured NeedsTool refusal in status and read", async () => {
+  it.each([
+    { message: `Needs tool github_read. Grant it with tools: ["github_read"] (only when this host's peon tools are on) or pass the evidence as docs.`, refusal: { _tag: "NeedsTool", tool: "github_read" }, tag: "NeedsTool" },
+    { message: 'refusal: {"_tag":"UnfamiliarRefusal","reason":"check the worker"}', refusal: { _tag: "UnfamiliarRefusal", reason: "check the worker" }, tag: "step-failed" },
+    { message: 'refusal: {"_tag":"NeedsTool","tool":"future_tool"}', refusal: { _tag: "NeedsTool", tool: "future_tool" }, tag: "step-failed" },
+  ])("shows $refusal in status and read without rejecting the report", async ({ message, refusal, tag }) => {
     const { fake, submissions, tools } = fixture("on");
     const runId = "missing-tool";
     const single = await run(tools.peon_run({ ...job, runId, tools: [] }));
@@ -168,13 +172,13 @@ describe("peon research tools", () => {
     const report = id === undefined ? undefined : fake.runs.get(id)?.report;
     if (report === undefined) {throw new Error("expected an inspected run");}
     fake.patch(report.runId, Schema.decodeSync(RunReport)({ ...report, failures: [
-      { key: "work", reason: "the brief needs live evidence", refusal: { _tag: "NeedsTool", tool: "github_read" } },
+      { key: "work", reason: "the brief needs live evidence", refusal },
     ], status: "failed" }));
     const status = await run(tools.peon_status({ runId }));
     const read = await run(tools.peon_read({ runId }));
     for (const result of [status, read]) {
-      expect(result.data).toMatchObject({ result: { tag: "NeedsTool", type: "peon.failed" } });
-      expect(result.text).toContain('Needs tool github_read. Grant it with tools: ["github_read"] or pass the evidence as docs.');
+      expect(result.data).toMatchObject({ result: { tag, type: "peon.failed" } });
+      expect(result.text).toContain(message);
     }
     expect(read.isError).toBe(true);
   });
