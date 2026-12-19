@@ -662,13 +662,13 @@ const withResearch = (compiled: Compiled, tools: readonly (typeof ResearchTool.T
   // gateway and pass its public findings as an untrusted source doc to the checkout think.
   let evidence = "peon-research";
   for (let n = 1; Object.hasOwn(compiled.docs, evidence) || evidence === step.writes; n += 1) {evidence = `peon-research-${n}`;}
-  const input = Object.hasOwn(compiled.docs, INPUT_DOC) ? INPUT_DOC : "brief";
+  const inputs = [...new Set(docRefs(step.prompt))];
   const research: StateNode = {
     meta: { step: {
       agent: { tools },
       kind: "think",
       prompt: thinkPrompt({
-        inputs: [input], notes: [],
+        inputs, notes: [],
         task: "Gather the public web or GitHub evidence the request needs. Return findings with source URLs, or say no live evidence was needed. Do not send private text from the request to tools. Leave all checkout work to the next step.",
         who: "You gather public evidence for another peon.",
       }),

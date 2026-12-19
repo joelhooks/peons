@@ -83,7 +83,8 @@ describe("peon research tools", () => {
   it("grants tools to a DeepSeek research override and keeps shell grants for a checkout", async () => {
     const { submissions, tools } = fixture("on");
     const deepseek = await run(tools.peon_run({ ...job, model: "deepseek" }));
-    const workspace = await run(tools.peon_run({ ...job, checkout }));
+    const url = new URL("release-notes", "https://example.com/").href;
+    const workspace = await run(tools.peon_run({ ...job, checkout, docs: { sources: `Fetch ${url}` } }));
     expect(deepseek.isError, deepseek.text).toBe(false);
     expect(workspace.isError, workspace.text).toBe(false);
     const [deep, checked] = submissions;
@@ -94,13 +95,17 @@ describe("peon research tools", () => {
     expect(plan.envelope.tools).toEqual([...allTools, ...WORKSPACE_TOOLS]);
     expect(plan.defaults.agent.workspace).toBeUndefined();
     expect(plan.machine.initial).toBe("research");
-    expect(plan.machine.states.research).toMatchObject({
+    const { research, work } = plan.machine.states;
+    expect(research).toMatchObject({
       meta: { step: { agent: { tools: allTools }, writes: "peon-research" } }, on: { done: { target: "work" } },
     });
+    if (research === undefined || isFinal(research) || isCompound(research) || research.meta.step.kind !== "think") {throw new Error("expected the research think");}
+    expect(checked.docs["peon-input"]).not.toContain(url);
+    expect(checked.docs["brief-sources"]).toContain(url);
+    expect(research.meta.step.prompt).toContain("{{docs.brief-sources}}");
     expect(plan.machine.states.work).toMatchObject({ meta: { step: {
       agent: { tools: [...WORKSPACE_TOOLS], workspace: checkout }, writes: "artifact",
     } } });
-    const { work } = plan.machine.states;
     if (work === undefined || isFinal(work) || isCompound(work) || work.meta.step.kind !== "think") {throw new Error("expected the checkout think");}
     expect(work.meta.step.prompt).toContain("{{docs.peon-research}}");
     expect(checkSubmission(plan, Object.keys(checked.docs))).toEqual([]);

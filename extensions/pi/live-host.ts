@@ -11,8 +11,7 @@ import { randomUUID } from "node:crypto";
 
 import { Effect, Result, Schema } from "effect";
 
-import { prompt } from "../../src/compile.ts";
-import type { Prompt } from "../../src/compile.ts";
+import { Prompt, prompt } from "../../src/compile.ts";
 import { looksLikeCredential } from "../../host-watch/core.ts";
 import { RunReport } from "../../src/run-report.ts";
 import { AnswerRefused, HostFailure, PlanRefused, ReplyRefused, UnknownRun } from "./host.ts";
@@ -242,6 +241,21 @@ export const liveEnv = (env: Readonly<Record<string, string | undefined>>, tool:
   if (Result.isFailure(Schema.decodeResult(Endpoint)(endpoint)))
     {return prompt({ accepted, debug: DEBUG, did: `called ${tool}`, fix: `set MISCHIEF_HOST to the worker origin ending in /, /reload, then call ${tool} again`, tag: "HostUnset", why: "MISCHIEF_HOST is not an origin without credentials, path, query or fragment" });}
   return { audience: env.MISCHIEF_AUDIENCE ?? DEFAULT_AUDIENCE, endpoint, secretName };
+};
+
+// Cache the connection and its signer together, not the selection. A resolved
+// worker change must never send the new worker's grants to the previous one.
+export const makeLiveConnection = ({ fetch, signerFor }: { readonly fetch: LiveOptions["fetch"]; readonly signerFor: (name: string) => LiveOptions["signer"] }) => {
+  let latest: { readonly env: LiveEnv; readonly options: LiveOptions; readonly host: RunHostPort } | undefined;
+  return ({ env, tool, config }: { readonly env: Readonly<Record<string, string | undefined>>; readonly tool: string; readonly config: FleetConfig }) => {
+    const resolved = liveEnv(env, tool, config);
+    if (resolved instanceof Prompt) {return resolved;}
+    const { audience, endpoint, secretName } = resolved;
+    if (latest?.env.endpoint === endpoint && latest.env.secretName === secretName && latest.env.audience === audience) {return latest;}
+    const options = { audience, endpoint, fetch, signer: signerFor(secretName) };
+    latest = { env: resolved, host: liveRunHost(options), options };
+    return latest;
+  };
 };
 
 const leaseRefused = (why: string) =>

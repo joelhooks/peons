@@ -15,9 +15,8 @@ import { PeonRequest, RESEARCH_TOOLS } from "../../src/contract.ts";
 import { Prompt, prompt } from "../../src/compile.ts";
 import { loadCatalog } from "./catalog.ts";
 import type { Catalog } from "./catalog.ts";
-import { leasedSigner, liveEnv, liveRunHost, liveWatchHost } from "./live-host.ts";
+import { leasedSigner, liveWatchHost, makeLiveConnection } from "./live-host.ts";
 import type { FleetConfig, LiveOptions } from "./live-host.ts";
-import type { RunHostPort } from "./host.ts";
 import { makeReporter } from "./fleet-issue.ts";
 import { DEEPSEEK_SWARM_MAX, SWARM_MAX, makeTools } from "./tools.ts";
 import type { Files, ToolOutput } from "./tools.ts";
@@ -52,7 +51,7 @@ const RunJob = Type.Object({
   tools: ResearchTools,
 });
 
-const TOOL_ACCESS = "When peon tools are on, research, gather, scan, investigation and skim can search and fetch the web and search and read GitHub (read-only). Other peons use your docs unless you grant tools. Missing required tools return NeedsTool.";
+const TOOL_ACCESS = "When peon tools are on, research, gather, scan, investigation and skim can search and fetch the web and search and read GitHub (read-only). Other peons use your docs unless you grant tools; checkout jobs use shell tools in the workspace and gather web or GitHub evidence in a separate step. Missing required tools return NeedsTool.";
 
 const PEON_TOOLS = ["peon_catalog", "peon_run", "peon_swarm", "peon_status", "peon_read", "peon_answer", "peon_verify", "workflow_define", "workflow_run"];
 
@@ -235,29 +234,23 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
 
 export default function peons(pi: ExtensionAPI) {
   let catalog: Promise<Catalog> | null = null;
-  let host: RunHostPort | null = null;
-  let live: LiveOptions | null = null;
+  const connect = makeLiveConnection({ fetch, signerFor: leasedSigner });
   // Files what breaks in peon runs as this desk. Optional: without the CLI, nothing changes.
   const reporter = makeReporter({ env: process.env });
   pi.on("session_start", reporter.reset);
-  const liveOptions = (tool: string, configForCall?: FleetConfig) => Effect.gen(function* liveOptionsGen() {
-    if (live !== null) {return live;}
+  const connection = (tool: string, configForCall?: FleetConfig) => Effect.gen(function* connectionGen() {
     const config = configForCall ?? (yield* fleetConfig);
-    const env = liveEnv(process.env, tool, config);
-    if (env instanceof Prompt) {return yield* Effect.fail(env);}
-    live = { audience: env.audience, endpoint: env.endpoint, fetch, signer: leasedSigner(env.secretName) };
-    return live;
+    const selected = connect({ config, env: process.env, tool });
+    if (selected instanceof Prompt) {return yield* Effect.fail(selected);}
+    return selected;
   });
+  const liveOptions = (tool: string) => connection(tool).pipe(Effect.map(({ options }) => options));
   const tools = (cwd: string, tool: string) =>
     Effect.gen(function* toolsGen() {
       catalog ??= Effect.runPromise(loadCatalog(ROOT));
       const loaded = yield* Effect.tryPromise({ catch: () => prompt({ accepted: "a peons checkout whose pnpm test passes", debug: DEBUG, did: "loaded the peons catalog", fix: "run pnpm test in joelhooks/peons, fix what fails, then /reload", tag: "CatalogUnreadable", why: "routing.json, catalog.json or templates/ did not decode" }), try: async () => await (catalog ?? Promise.reject(new Error("unloaded"))) });
       const config = tool === "peon_run" || tool === "peon_swarm" ? yield* fleetConfig : undefined;
-      const hostEffect = Effect.gen(function* hostGen() {
-        if (host !== null) {return host;}
-        host = liveRunHost(yield* liveOptions(tool, config));
-        return host;
-      });
+      const hostEffect = connection(tool, config).pipe(Effect.map(({ host }) => host));
       return makeTools({ catalog: loaded, checkout: process.env.PEONS_CHECKOUT === "on", cwd, desk: deskName(process.env), files, host: hostEffect, peonTools: config?.peonTools ?? "off", reporter });
     });
 
