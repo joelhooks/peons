@@ -226,6 +226,7 @@ export interface LiveEnv {
 // An explicit env value always wins.
 export interface FleetConfig {
   readonly mischiefHost?: string;
+  readonly peonTools?: "on" | "off";
 }
 
 export const identitySecretOf = (desk: string | undefined): string | undefined =>

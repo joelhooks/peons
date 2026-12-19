@@ -11,8 +11,8 @@ import { StringDecoder } from "node:string_decoder";
 
 import { Effect, Option, Result, Schema } from "effect";
 
-import { Brief, Check, Checkout, PeonRequest } from "../../src/contract.ts";
-import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, selectModel, sha256, thinkNames } from "../../src/compile.ts";
+import { Brief, Check, Checkout, PeonRequest, ResearchTool } from "../../src/contract.ts";
+import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, researchToolsFor, selectModel, sha256, thinkNames } from "../../src/compile.ts";
 import type { Compiled, FrozenStep, MischiefStep, MischiefSubmission, StateNode } from "../../src/compile.ts";
 import { withFrictionNote } from "../../src/friction.ts";
 import { RouteRefused, resolveRoute } from "../../src/routing.ts";
@@ -51,6 +51,7 @@ export interface ToolDeps {
   readonly files: Files;
   readonly cwd: string;
   readonly checkout?: boolean;
+  readonly peonTools?: "on" | "off";
   // Files run failures and peon friction on the fleet issue board as this desk (fleet-issue.ts).
   readonly reporter?: Reporter;
 }
@@ -80,6 +81,7 @@ const resultText = (result: PeonRunResult, readHint = false): string => {
     return `⏸ blocked · ${result.runId} · step ${result.step} · message ${result.messageId}\n${result.question}${result.choices.length === 0 ? "" : `\nChoices: ${result.choices.join(", ")}`}`;
   }
   if (result.type === "peon.failed") {
+    if (result.tag === "NeedsTool") {return `${result.tag}: ${result.fix}\nRun: ${result.runId} failed at step ${result.step}`;}
     return `${result.tag}: run ${result.runId} failed at step ${result.step}\nAccepted: ${result.accepted}\nFix: ${result.fix}\nDebug: ${result.debug}`;
   }
   return `${result.tag}: run ${result.runId} was refused before it started\nAccepted: ${result.accepted}\nFix: ${result.fix}\nDebug: ${result.debug}`;
@@ -130,7 +132,7 @@ const finish = (tool: string) => (effect: Effect.Effect<ToolOutput, Prompt | { r
     }),
   );
 
-const RUN_SHAPE = '{ workType: "<concept>" | peon: "<template>[@<version>]", brief: "<text>", docs?: { <slug>: "<text>" } | event: { name, data }, base?: { repo, sha }, checkout?: { repo: "<owner/repo>", sha: "<40 hex>" }, scope?: ["<path>"], runId?: "<id>" }';
+const RUN_SHAPE = '{ workType: "<concept>" | peon: "<template>[@<version>]", brief: "<text>", docs?: { <slug>: "<text>" } | event: { name, data }, base?: { repo, sha }, checkout?: { repo: "<owner/repo>", sha: "<40 hex>" }, scope?: ["<path>"], tools?: ["web_search" | "web_fetch" | "github_search" | "github_read", ...], runId?: "<id>" }';
 const RunParams = Schema.Struct({
   base: Schema.optionalKey(Schema.Struct({ repo: Schema.String, sha: Schema.String })),
   brief: Schema.optionalKey(NonBlank),
@@ -141,6 +143,7 @@ const RunParams = Schema.Struct({
   peon: Schema.optionalKey(NonBlank),
   runId: Schema.optionalKey(NonBlank),
   scope: Schema.optionalKey(Schema.Array(Schema.String)),
+  tools: Schema.optionalKey(Schema.Array(ResearchTool)),
   workType: Schema.optionalKey(NonBlank),
 });
 
@@ -167,7 +170,7 @@ const SwarmManifest = Schema.Union([
 ]);
 const swarmRunIds = (manifest: typeof SwarmManifest.Type): readonly string[] => ("jobs" in manifest ? manifest.jobs.map(({ runId }) => runId) : manifest.runIds);
 
-const SWARM_SHAPE = `{ briefs: ["<text>", ...] and/or jobs: [${RUN_SHAPE}, ...] (1 to ${SWARM_MAX} in all, or up to ${DEEPSEEK_SWARM_MAX} if every job resolves to DeepSeek), plus shared workType | peon, model, docs, base, checkout, scope; swarmId?: "<id>" }`;
+const SWARM_SHAPE = `{ briefs: ["<text>", ...] and/or jobs: [${RUN_SHAPE}, ...] (1 to ${SWARM_MAX} in all, or up to ${DEEPSEEK_SWARM_MAX} if every job resolves to DeepSeek), plus shared workType | peon, model, docs, base, checkout, scope, tools; swarmId?: "<id>" }`;
 const SharedJob = RunParams.mapFields(({ brief: _brief, event: _event, runId: _runId, ...shared }) => shared);
 const SwarmParams = Schema.Struct({
   ...SharedJob.fields,
@@ -449,6 +452,11 @@ const wideSwarmProbe = (job: typeof RunParams.Type): typeof RunParams.Type =>
 
 export const makeTools = (deps: ToolDeps) => {
   const { catalog } = deps;
+  const grantsOf = (job: typeof RunParams.Type) => ({ peonTools: deps.peonTools ?? "off", ...(job.tools === undefined ? {} : { tools: job.tools }) });
+  const grantIdentity = (job: typeof RunParams.Type) => {
+    const tools = researchToolsFor(job.workType, grantsOf(job));
+    return tools.length === 0 ? {} : { tools };
+  };
   const templatesAccepted = thinkNames(catalog.think).join(", ") || "none yet";
   // Size checks do not need valid evidence docs. Unresolved routes get their usual
   // refusal later; resolved wide routes still get a full compiled-plan check.
@@ -519,7 +527,7 @@ export const makeTools = (deps: ToolDeps) => {
       const { checkout } = given;
       const checkoutFields = checkout === undefined ? {} : { checkout };
       const content = { base: given.base ?? null, input, scope: given.scope ?? [], target };
-      const identity = withModel({ ...content, ...checkoutFields }, given.model);
+      const identity = withModel({ ...content, ...checkoutFields, ...grantIdentity(given) }, given.model);
       const runId = given.runId ?? defaultRunId(identity);
       const request = yield* decodeRequest(tool, { desk, runId, schema: "peons.request.v1", ...content });
       const refusedAs = (template: string, route: FrozenStep["route"], refused: Prompt) => ({ refused: output(refusedRecord(request, template, route, refused)) });
@@ -530,7 +538,7 @@ export const makeTools = (deps: ToolDeps) => {
       const resolved = selectModel(routed, loaded, { ...given, checkout: checkout !== undefined, gatewayOnly: true, tool });
       if (resolved instanceof Prompt) {return refusedAs(refusedName, routeOf(routed), resolved);}
       if (checkout !== undefined) {yield* checkoutOf(tool, checkout, deps.checkout === true);}
-      const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded);
+      const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded, grantsOf(given));
       if (compiled instanceof Prompt) {return refusedAs(refusedName, routeOf(resolved), compiled);}
       return { compiled: { ...compiled, plan: withFrictionNote(compiled.plan) }, digest: sha256(canonical(identity)), refusedName, request, route: compiled.frozen.steps[compiled.frozen.final]?.route ?? null };
     });
@@ -557,7 +565,11 @@ export const makeTools = (deps: ToolDeps) => {
     if (wide && jobs.some((job) => usesOtherRoute(job, desk))) {return yield* swarmSizeRefused(count);}
     const checkSlugs = checkSwarmDocSlugs(asked);
     if (!wide) {yield* checkSlugs;}
-    const swarmId = asked.swarmId ?? `swarm-${sha256(canonical(jobs)).slice(0, 16)}`;
+    const identity = jobs.map((job) => {
+      const { tools: _tools, ...content } = job;
+      return { ...content, ...grantIdentity(job) };
+    });
+    const swarmId = asked.swarmId ?? `swarm-${sha256(canonical(identity)).slice(0, 16)}`;
     return { checkSlugs, desk, jobs, swarmId, wide };
   });
 
@@ -705,6 +717,10 @@ export const makeTools = (deps: ToolDeps) => {
       const frozen = frozenOf(report);
       if (frozen?.desk !== desk || frozen.runId !== given.runId) {
         return yield* prompt({ accepted: "a run belonging to this desk", debug, did, fix: "use a runId returned to this desk by peon_run or workflow_run", tag: "UnknownRun", why: "the run's frozen record does not match this desk and runId" });
+      }
+      if (report.status === "failed") {
+        const result = fromRunReport(report, { desk, runId: given.runId });
+        if ("type" in result && result.type === "peon.failed" && result.tag === "NeedsTool") {return { ...output(result), isError: true };}
       }
       if (report.status !== "done" || report.value === "rejected") {
         return yield* prompt({ accepted: "a finished, non-rejected run", debug, did, fix: `call peon_status({ runId: ${JSON.stringify(given.runId)} })`, tag: "ReadRefused", why: report.value === "rejected" ? "the run was rejected" : `the run is ${report.status}` });

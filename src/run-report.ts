@@ -8,6 +8,7 @@
 // ReplyLineSchema), keeping the fields this mapping reads; decoding ignores the rest.
 import { Result, Schema } from "effect";
 
+import { ResearchTool } from "./contract.ts";
 import type { PeonRunResult as RunResult } from "./contract.ts";
 import { FROZEN_DOC, Frozen, canonical, issuesOf, sha256 } from "./compile.ts";
 import type { FrozenStep } from "./compile.ts";
@@ -44,7 +45,11 @@ export const Question = Schema.Struct({ answered: Count, key: Schema.String, opt
 export const RunReport = Schema.Struct({
   awaiting: Schema.optionalKey(Schema.Array(Awaiting)),
   docs: Schema.Record(Schema.String, Schema.Json),
-  failures: Schema.optionalKey(Schema.Array(Schema.Struct({ key: Schema.String, reason: Schema.String }))),
+  failures: Schema.optionalKey(Schema.Array(Schema.Struct({
+    key: Schema.String,
+    reason: Schema.String,
+    refusal: Schema.optionalKey(Schema.TaggedStruct("NeedsTool", { tool: ResearchTool })),
+  }))),
   // Optional host-reported list cost. Absence means unknown, never zero dollars.
   listCostUsd: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
   planId: Schema.String,
@@ -196,13 +201,17 @@ const doneRecord = ({ report, request, base, frozen, final, debugAt, failed }: R
 
 const failedRecord = ({ report, request, frozen, debugAt, stepFor, failed }: Run): PeonRunResult => {
   const first = report.failures?.[0];
-  const step = first === undefined ? frozen.final : stepOfKey(first.key, report.planId);
-  const tag = first === undefined ? "step-failed" : failureTag(first.reason);
+  const failure = report.failures?.find(({ refusal }) => refusal !== undefined) ?? first;
+  const step = failure === undefined ? frozen.final : stepOfKey(failure.key, report.planId);
+  const tool = failure?.refusal?.tool;
+  const genericTag = failure === undefined ? "step-failed" : failureTag(failure.reason);
   return failed(step, stepFor(step.split(".")[0] ?? step), {
     accepted: "a run whose steps all finish",
-    debug: first === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} failures[0] at ${first.key}: ${bounded(first.reason)}`,
-    fix: `call peon_run with a new runId after reading ${statusCall(request.runId)}; the failed run keeps its docs`,
-    tag,
+    debug: failure === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} ${failure === first ? "failures[0]" : "failure"} at ${failure.key}: ${bounded(failure.reason)}`,
+    fix: tool === undefined
+      ? `call peon_run with a new runId after reading ${statusCall(request.runId)}; the failed run keeps its docs`
+      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] or pass the evidence as docs. Retry with a new runId.`,
+    tag: tool === undefined ? genericTag : "NeedsTool",
   });
 };
 
