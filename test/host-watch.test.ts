@@ -123,6 +123,18 @@ const tick = (made: Definition, results: readonly (ExecResult | null)[]) => {
   return { mailed, state };
 };
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const sweepSetup = async (reply: () => ExecResult | Promise<ExecResult>, { aged = true, lock = memoryLock() }: { readonly aged?: boolean; readonly lock?: ReturnType<typeof memoryLock> } = {}) => {
+  const f = await fake(lock);
+  const host: Host = { ...f.host, exec: async (argv, options) => (argv.includes("ActiveState") ? await reply() : await f.host.exec(argv, options)) };
+  await arm(host, { ...base, condition: "c", id: "hw-sweep1", kind: "once" }, OP);
+  expect(await run(host, "hw-sweep1")).toBe("fired");
+  if (aged) {f.clock.now += DAY_MS + 60_000;}
+  return { f, host, lock, service: nodePath.join(f.host.unitDir, "hostwatch-hw-sweep1.service") };
+};
+
+
 describe("define", () => {
   it("defaults to a repeat, success-fired, deduped watch that mails its owner through the fixed relay", () => {
     expect(def({ condition: "true" })).toMatchObject({ checkTimeoutSeconds: 60, dedupe: true, fire: "success", first: "now", kind: "repeat", relay: "peons/desk", to: ["switchboard/ea"] });
@@ -354,9 +366,57 @@ describe("runner", () => {
     expect(checksIn(f)).toHaveLength(1);
     expect(await loadState(f.host, "hw-once01")).toMatchObject({ fires: 1, status: "done" });
     expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-once01.timer"))).toBe(false);
-    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-once01.service"))).toBe(false);
+    // The tick keeps its own .service so systemd keeps its TimeoutStartSec (#380); the next arm sweeps it.
+    expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-once01.service"))).toBe(true);
     expect(await run(f.host, "hw-once01")).toBe("stopped");
     expect(sendsIn(f)).toHaveLength(2);
+  });
+
+  describe("orphan .service sweep on arm (#380)", () => {
+    it.each(["inactive", "failed"])("removes a finished watch's leftover .service when systemd reads %s", async (state) => {
+      const { host, service, f } = await sweepSetup(() => ok(`${state}\n`));
+      await arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP);
+      expect(await exists(service)).toBe(false);
+      expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-sweep2.service"))).toBe(true);
+    });
+
+    it.each([
+      ["activating", () => ok("activating\n")],
+      ["active", () => ok("active\n")],
+      ["an empty read", () => ok("")],
+      ["a nonzero exit", () => fail(1)],
+      ["a thrown read", () => {throw new Error("timed out");}],
+    ] as const)("keeps it on %s, and the arm still succeeds", async (_label, reply) => {
+      const { host, service } = await sweepSetup(reply);
+      await expect(arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP)).resolves.toMatchObject({ created: true });
+      expect(await exists(service)).toBe(true);
+    });
+
+    it("keeps the .service of a watch that ended under a day ago, even when systemd reads inactive", async () => {
+      const { host, service } = await sweepSetup(() => ok("inactive\n"), { aged: false });
+      await arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP);
+      expect(await exists(service)).toBe(true);
+    });
+
+    it("keeps it while the watch's lock is held, even when systemd reads inactive", async () => {
+      const { host, service } = await sweepSetup(() => ok("inactive\n"));
+      const busy = await host.lock(nodePath.join(host.root, "hw-sweep1", "lock"), 0);
+      expect(busy).not.toBeNull();
+      await arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP);
+      expect(await exists(service)).toBe(true);
+      await busy?.release();
+      await arm(host, { ...base, condition: "c", id: "hw-sweep3" }, OP);
+      expect(await exists(service)).toBe(false);
+    });
+
+    it("never touches the .service of an active watch, even with no timer beside it", async () => {
+      const f = await fake();
+      const host: Host = { ...f.host, exec: async (argv, options) => (argv.includes("ActiveState") ? ok("inactive\n") : await f.host.exec(argv, options)) };
+      await arm(host, { ...base, condition: "c", id: "hw-live01" }, OP);
+      await rm(nodePath.join(f.host.unitDir, "hostwatch-hw-live01.timer"), { force: true });
+      await arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP);
+      expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-live01.service"))).toBe(true);
+    });
   });
 
   it("delivers a fire mail still pending at expiry before the expiry mail", async () => {

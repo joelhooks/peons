@@ -353,11 +353,60 @@ export const installRunner = async (host: Host) => {
 
 const systemctl = async (host: Host, ...args: string[]) => await host.exec([host.bins.systemctl, "--user", ...args], { env: cleanEnv(process.env), timeoutMs: 30_000 });
 
-const removeUnits = async (host: Host, id: string) => {
+/**
+ * A tick that removes its own watch keeps its .service file: deleting the unit a running tick
+ * belongs to and reloading makes systemd forget its TimeoutStartSec, so the 90 s default kills
+ * any tick already older than that and marks a delivered watch failed (fleet issue #380).
+ * The leftover file has no timer and is swept by the next arm.
+ */
+const removeUnits = async (host: Host, id: string, { fromOwnTick = false }: { readonly fromOwnTick?: boolean } = {}) => {
   await systemctl(host, "disable", "--now", `${unitName(id)}.timer`);
   await rm(unitPath(host, id, "timer"), { force: true });
-  await rm(unitPath(host, id, "service"), { force: true });
+  if (!fromOwnTick) {await rm(unitPath(host, id, "service"), { force: true });}
   await systemctl(host, "daemon-reload");
+};
+
+const SWEEP_LIMIT = 4;
+const SWEEP_TIMEOUT_MS = 2000;
+/** A watch that ended this long ago has no tick in flight and no plausible queued start. */
+const SWEEP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Remove .service files left by self-removing ticks. Only a watch whose own state ended over a day
+ * ago qualifies: arm refuses to reuse such an id, so no timer can come back for it, and nothing
+ * should still start it. The check and the unlink also happen under that watch's lock, taken
+ * without waiting, and only after a clean "inactive" or "failed" read. At most SWEEP_LIMIT files
+ * are examined per arm, each systemctl call is short-timed, and the sweep runs after the arm.
+ */
+const sweepOrphanServices = async (host: Host) => {
+  const quick = async (...args: string[]) => await host.exec([host.bins.systemctl, "--user", ...args], { env: cleanEnv(process.env), timeoutMs: SWEEP_TIMEOUT_MS });
+  const names = await readdir(host.unitDir).catch(() => [] as string[]);
+  const prefix = unitName("");
+  let removed = 0;
+  let tried = 0;
+  for (const name of names) {
+    if (tried >= SWEEP_LIMIT) {break;}
+    if (!name.startsWith(prefix) || !name.endsWith(".service")) {continue;}
+    const id = name.slice(prefix.length, -".service".length);
+    if (existsSync(unitPath(host, id, "timer"))) {continue;}
+    tried += 1;
+    const state = await loadState(host, id).catch(() => null);
+    const ended = state?.endedAt === null || state?.endedAt === undefined ? Number.NaN : Date.parse(state.endedAt);
+    if (state === null || state.status === "active" || !(host.now() - ended >= SWEEP_MIN_AGE_MS)) {continue;}
+    const held = await takeLock(host, id, 0).catch(() => null);
+    if (held === null) {continue;}
+    try {
+      // A running oneshot is "activating", not "active"; only a clean inactive or failed read is safe.
+      const shown = await quick("show", "-p", "ActiveState", "--value", name).catch(() => null);
+      if (shown === null || shown.code !== 0 || !["inactive", "failed"].includes(shown.stdout.trim())) {continue;}
+      if (existsSync(unitPath(host, id, "timer"))) {continue;}
+      await rm(unitPath(host, id, "service"), { force: true });
+      removed += 1;
+    } finally {
+      await held.release();
+    }
+  }
+  if (removed > 0) {await quick("daemon-reload").catch(() => null);}
 };
 
 const MIN_NODE = [22, 18] as const;
@@ -505,6 +554,8 @@ export const arm = async (host: Host, request: ArmRequest, caller: Caller): Prom
   // The first "now" check is a direct start, not a timer trigger.
   if (def.first === "now" && def.onCalendar === undefined) {await systemctl(host, "start", "--no-block", `${unitName(def.id)}.service`);}
   await log(host, def.id, { event: "armed", runner: cli });
+  // Housekeeping after the arm's own work is done; bounded, and it can never fail the arm.
+  await sweepOrphanServices(host).catch(() => null);
   return { created: true, definition: def, runner: cli };
 };
 
@@ -534,7 +585,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
   let deliveredThisTick = false;
   for (let step = 0; step < 6; step += 1) {
     const next = plan(def, state, host.now(), host.hostname);
-    if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id); return deliveredThisTick ? finished(state) : "stopped";}
+    if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id, { fromOwnTick: true }); return deliveredThisTick ? finished(state) : "stopped";}
     if (next.kind === "deliver") {
       const done = await deliverPending(host, def, state, tick);
       ({ state } = done);
