@@ -142,6 +142,69 @@ describe("failure policy", () => {
 });
 
 describe("workflow tools", () => {
+  it("reports only the known step's frozen profile while running, blocked or stopped", async () => {
+    const fake = fakeHost();
+    const tools = toolsWith(fake.host);
+    const workflow = definitionOf({ steps: [
+      { concept: "scan", fromEarlier: 0, fromInput: true, gate: "none", target: "work-type" },
+      { concept: "work", fromEarlier: 1, fromInput: false, gate: "none", target: "fix-review" },
+    ], version: 1 });
+    await run(tools.workflow_define({ workflow }));
+    const runId = "progress";
+    const first = await run(tools.workflow_run({ brief: "Check", runId, workflow: ".peons/workflows/measure-tick/v1.json" }));
+    const [id] = fake.calls.submit;
+    if (id === undefined) {throw new Error(first.text);}
+    const inspect = async () => await run(tools.peon_status({ runId }));
+    const profile = { model: "openai-codex/gpt-6-luna", thinking: "low" };
+    expect(first.text).toContain("gpt-6-luna low");
+    fake.patch(id, { value: "s1" });
+    const second = await inspect();
+    expect(second.text).toContain("sol high");
+    fake.patch(id, { value: "unknown" });
+    const running = await inspect();
+    expect(running.data).not.toHaveProperty("result.profile");
+    expect(running.text).not.toMatch(/sol high|luna low/u);
+    fake.patch(id, { awaiting: [{ key: "unknown", messageId: "ask", to: DESK, writes: null }], status: "waiting-for-reply" });
+    const blocked = await inspect();
+    expect(blocked.data).toMatchObject({ result: { type: "peon.blocked" } });
+    expect(blocked.data).not.toHaveProperty("result.profile");
+    expect(blocked.text).not.toMatch(/sol high|luna low/u);
+    fake.patch(id, { status: "aborted", value: "s0" });
+    const stopped = await inspect();
+    expect(stopped.data).toMatchObject({ result: { profile, route: { concept: "scan" }, step: "s0", template: null, type: "peon.failed" } });
+    expect(stopped.text).toContain("step s0 · openai-codex/gpt-6-luna low");
+    fake.patch(id, { status: "envelope-exceeded", value: "unknown" });
+    const unknown = await inspect();
+    expect(unknown.data).toMatchObject({ result: { profile: { model: "sol", thinking: "high" }, type: "peon.failed" } });
+    expect(unknown.text).not.toMatch(/sol high|luna low/u);
+  });
+
+  it("shows a sole profile even before the host names a state", async () => {
+    const fake = fakeHost();
+    const tools = toolsWith(fake.host);
+    const runId = "starting";
+    await run(tools.peon_run({ brief: "Check", runId, workType: "scan" }));
+    const [id] = fake.calls.submit;
+    if (id === undefined) {throw new Error("No submission");}
+    fake.patch(id, { value: null });
+    const starting = await run(tools.peon_status({ runId }));
+    expect(starting.text).toContain("luna low");
+  });
+
+  it("compiles a max Opus route to xhigh in the workflow step, receipt and envelope", () => {
+    const workflow = definitionOf({ steps: [{ concept: "work", fromEarlier: 0, fromInput: true, gate: "none", target: "work-type" }], version: 1 });
+    const { routing } = deps;
+    const { work } = routing.routes;
+    if (work === undefined) {throw new Error("Missing work route");}
+    const specialist = { profile: { model: "opus", thinking: "max" } } as const;
+    const defined = defineWorkflow(workflow, { ...deps, routing: { ...routing, routes: { ...routing.routes, work: { ...work, specialist } } } });
+    if (defined instanceof Prompt) {throw defined;}
+    const profile = { model: "opus", thinking: "xhigh" };
+    expect(defined.steps.s0?.profile).toEqual(profile);
+    expect(defined.plan.machine.states.s0).toMatchObject({ meta: { step: { agent: profile } } });
+    expect(defined.plan.envelope.maxThinking).toBe("xhigh");
+  });
+
   it("writes a versioned workflow doc once, refuses a changed body under the same version, and runs it idempotently", async () => {
     const fake = fakeHost();
     const { files, store } = memoryFiles();

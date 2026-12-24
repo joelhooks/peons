@@ -75,7 +75,9 @@ const params = <S extends Schema.Top & { readonly DecodingServices: never }>(too
 };
 
 const resultText = (result: PeonRunResult, readHint = false): string => {
-  const label = "profile" in result ? `${result.runId} · ${result.profile.model} ${result.profile.thinking}` : result.runId;
+  const profile = "profile" in result && !("profileFallback" in result) ? result.profile : undefined;
+  const detail = profile === undefined ? "" : ` · ${profile.model} ${profile.thinking}`;
+  const label = `${result.runId}${detail}`;
   if (!("type" in result)) {return `🪓 running · ${label} · ${result.template === null ? "no template" : nameOf(result.template.template, result.template.version)}. Watch it with peon_status({ runId: ${JSON.stringify(result.runId)} }).`;}
   if (result.type === "peon.done") {
     return `✅ done · ${label} · artifact ${result.artifact.kind === "doc" ? result.artifact.name : "artifact"} sha256 ${result.artifact.kind === "commit" ? result.artifact.sha : result.artifact.sha256}. Check it with peon_verify.${readHint ? ` Read it with peon_read({ runId: ${JSON.stringify(result.runId)} }).` : ""}`;
@@ -84,8 +86,8 @@ const resultText = (result: PeonRunResult, readHint = false): string => {
     return `⏸ blocked · ${label} · step ${result.step} · message ${result.messageId}\n${result.question}${result.choices.length === 0 ? "" : `\nChoices: ${result.choices.join(", ")}`}`;
   }
   if (result.type === "peon.failed") {
-    if (result.tag === "NeedsTool") {return `${result.tag}: ${result.fix}\nRun: ${result.runId} failed at step ${result.step} · ${result.profile.model} ${result.profile.thinking}`;}
-    return `${result.tag}: run ${result.runId} failed at step ${result.step} · ${result.profile.model} ${result.profile.thinking}\nAccepted: ${result.accepted}\nFix: ${result.fix}\nDebug: ${result.debug}`;
+    if (result.tag === "NeedsTool") {return `${result.tag}: ${result.fix}\nRun: ${result.runId} failed at step ${result.step}${detail}`;}
+    return `${result.tag}: run ${result.runId} failed at step ${result.step}${detail}\nAccepted: ${result.accepted}\nFix: ${result.fix}\nDebug: ${result.debug}`;
   }
   return `${result.tag}: run ${result.runId} was refused before it started\nAccepted: ${result.accepted}\nFix: ${result.fix}\nDebug: ${result.debug}`;
 };

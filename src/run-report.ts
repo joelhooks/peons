@@ -177,14 +177,14 @@ interface Run {
   readonly frozen: Frozen;
   readonly final: FrozenStep;
   readonly debugAt: string;
-  readonly stepFor: (state: string) => FrozenStep;
-  readonly failed: (step: string, frozenStep: FrozenStep, four: FourLines) => PeonRunResult;
+  readonly stepFor: (state: string | null) => FrozenStep | undefined;
+  readonly failed: (step: string, frozenStep: FrozenStep | undefined, four: FourLines) => PeonRunResult;
 }
 
-const doneRecord = ({ report, request, base, frozen, final, debugAt, failed }: Run, usage: TokenUsage): PeonRunResult => {
+const doneRecord = ({ report, request, base, frozen, final, debugAt, failed, stepFor }: Run, usage: TokenUsage): PeonRunResult => {
   const doc = report.docs[frozen.writes];
   if (report.value === "rejected")
-    {return failed("rejected", final, { accepted: "a gate that passes: verify judged pass, or the owner replied approve", debug: `${debugAt} ended in its rejected state`, fix: `call peon_run or workflow_run with a new runId once the input is fixed`, tag: "Rejected" });}
+    {return failed("rejected", stepFor("rejected"), { accepted: "a gate that passes: verify judged pass, or the owner replied approve", debug: `${debugAt} ended in its rejected state`, fix: `call peon_run or workflow_run with a new runId once the input is fixed`, tag: "Rejected" });}
   if (doc === undefined)
     {return failed(frozen.final, final, { accepted: `a finished run whose ${frozen.writes} doc is written`, debug: `${debugAt} finished without doc ${frozen.writes}`, fix: `call ${statusCall(request.runId)} and read which step skipped writing ${frozen.writes}`, tag: "ArtifactMissing" });}
   const checks = [];
@@ -212,11 +212,11 @@ const failedRecord = ({ report, request, frozen, debugAt, stepFor, failed }: Run
   const tagged = report.failures?.map((failure) => ({ failure, needsTool: Option.getOrUndefined(decodeNeedsTool(failure.refusal)) }));
   const known = tagged?.find(({ needsTool }) => needsTool !== undefined);
   const failure = known?.failure ?? report.failures?.find(({ refusal }) => refusal !== undefined) ?? first;
-  const step = failure === undefined ? frozen.final : stepOfKey(failure.key, report.planId);
+  const state = failure === undefined ? report.value : stepOfKey(failure.key, report.planId);
   const tool = known?.needsTool?.tool;
   const genericTag = failure === undefined ? "step-failed" : failureTag(failure.reason);
   const fallback = tool === undefined && failure?.refusal !== undefined ? `; refusal: ${bounded(docText(failure.refusal))}` : "";
-  return failed(step, stepFor(step.split(".")[0] ?? step), {
+  return failed(state ?? frozen.final, stepFor(state), {
     accepted: "a run whose steps all finish",
     debug: failure === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} ${failure === first ? "failures[0]" : "failure"} at ${failure.key}: ${bounded(failure.reason)}${fallback}`,
     fix: tool === undefined
@@ -226,8 +226,8 @@ const failedRecord = ({ report, request, frozen, debugAt, stepFor, failed }: Run
   });
 };
 
-const stoppedRecord = ({ report, request, frozen, final, debugAt, failed }: Run): PeonRunResult =>
-  failed(report.value ?? frozen.final, final, {
+const stoppedRecord = ({ report, request, frozen, stepFor, debugAt, failed }: Run): PeonRunResult =>
+  failed(report.value ?? frozen.final, stepFor(report.value), {
     accepted: "a run that reaches its final state inside its envelope",
     debug: `${debugAt} is ${report.status} at ${report.value ?? "no state"}`,
     fix: report.status === "envelope-exceeded" ? `ask the run's owner to extendRun({ runId: ${JSON.stringify(report.runId)}, maxSteps }), then call ${statusCall(request.runId)}` : `call peon_run with a new runId`,
@@ -238,17 +238,17 @@ const replyBlocked = ({ report, request, base, stepFor }: Run): PeonRunResult | 
   const ask = report.awaiting?.[0];
   if (ask === undefined) {return undefined;}
   const step = stepOfKey(ask.key, report.planId);
-  const owner = stepFor(step.split(".")[0] ?? step);
+  const owner = stepFor(step);
   return {
     ...base,
     choices: [],
     messageId: ask.messageId,
-    profile: owner.profile,
+    ...(owner === undefined ? {} : { profile: owner.profile }),
     question: ask.message !== undefined && ask.message.trim() !== "" ? ask.message : `Step ${step} asked ${ask.to} and waits for the reply to message ${ask.messageId}. Read it in that queue, then answer with peon_answer({ runId: ${JSON.stringify(request.runId)}, messageId: ${JSON.stringify(ask.messageId)}, answer }).`,
     recommendation: null,
-    route: owner.route,
+    route: owner?.route ?? null,
     step,
-    template: owner.template,
+    template: owner?.template ?? null,
     type: "peon.blocked",
   };
 };
@@ -257,17 +257,17 @@ const joelBlocked = ({ report, base, stepFor }: Run): PeonRunResult | undefined 
   const {question} = report;
   if (question === undefined) {return undefined;}
   const step = stepOfKey(question.key, report.planId);
-  const owner = stepFor(step.split(".")[0] ?? step);
+  const owner = stepFor(step);
   return {
     ...base,
     choices: question.options.filter((option) => option !== ""),
     messageId: escalationId(question),
-    profile: owner.profile,
+    ...(owner === undefined ? {} : { profile: owner.profile }),
     question: question.question.trim() === "" ? `Step ${step} escalated a judgement; answer with one of its choices.` : question.question,
     recommendation: null,
-    route: owner.route,
+    route: owner?.route ?? null,
     step,
-    template: owner.template,
+    template: owner?.template ?? null,
     type: "peon.blocked",
   };
 };
@@ -307,20 +307,29 @@ export const fromRunReport = (input: RunReport | SubmitRefused, request: Address
   if (final === undefined) {
     return { ...base, accepted: `a ${FROZEN_DOC} doc with at least one step`, debug: `inspectRun({ runId: ${JSON.stringify(report.runId)} })`, fix: `call ${statusCall(request.runId)} again after resubmitting through peon_run`, route: null, tag: "FrozenRouteMissing", template: "unknown", type: "peon.refused" };
   }
-  const stepFor = (state: string): FrozenStep => frozen.steps[frozen.states[state] ?? ""] ?? final;
+  const only = Object.keys(frozen.steps).length === 1 ? final : undefined;
+  const stepFor = (state: string | null) => {
+    const key = state?.split(".")[0];
+    const owner = key === undefined ? undefined : frozen.states[key];
+    return owner === undefined ? only : frozen.steps[owner];
+  };
   const tokens = report.thinking?.tokens ?? { cacheRead: 0, input: 0, output: 0 };
   const usage = usageOf(report.thinking) ?? { ...tokens, cacheWrite: tokens.cacheWrite ?? 0 };
   const debugAt = `inspectRun({ runId: ${JSON.stringify(report.runId)} })`;
-  const failed = (step: string, frozenStep: FrozenStep, four: FourLines): PeonRunResult => ({
+  const failed = (step: string, frozenStep: FrozenStep | undefined, four: FourLines): PeonRunResult => ({
     ...base,
     ...four,
-    profile: frozenStep.profile,
-    route: frozenStep.route,
+    profile: (frozenStep ?? final).profile,
+    ...(frozenStep === undefined ? { profileFallback: true as const } : {}),
+    route: frozenStep?.route ?? null,
     step,
-    template: frozenStep.template,
+    template: frozenStep?.template ?? null,
     tokens: usage,
     type: "peon.failed",
   });
-  const active = stepFor(report.value?.split(".")[0] ?? "");
-  return settled({ base, debugAt, failed, final, frozen, report, request, stepFor }, usage) ?? { profile: active.profile, runId: request.runId, status: "running", template: active.template };
+  const active = stepFor(report.value);
+  return settled({ base, debugAt, failed, final, frozen, report, request, stepFor }, usage) ?? {
+    ...(active === undefined ? {} : { profile: active.profile }),
+    runId: request.runId, status: "running", template: active?.template ?? null,
+  };
 };

@@ -78,7 +78,7 @@ export const PeonRequest = Schema.Struct({
 });
 
 export const PeonHandle = Schema.Struct({
-  profile: Profile,
+  profile: Schema.optionalKey(Profile),
   runId: RunId,
   status: Schema.Literal("running"),
   template: Schema.NullOr(TemplateRef),
@@ -127,7 +127,7 @@ export const PeonBlocked = Schema.Struct({
   choices: Schema.Array(NonEmpty),
   desk: DeskName,
   messageId: NonEmpty,
-  profile: Profile,
+  profile: Schema.optionalKey(Profile),
   question: NonEmpty,
   recommendation: Schema.NullOr(Schema.String),
   route: Schema.NullOr(Route),
@@ -141,6 +141,8 @@ export const PeonBlocked = Schema.Struct({
 export const PeonFailed = Schema.Struct({
   desk: DeskName,
   profile: Profile,
+  // Legacy failures require a profile even when the host reports no identifiable step.
+  profileFallback: Schema.optionalKey(Schema.Literal(true)),
   route: Schema.NullOr(Route),
   runId: RunId,
   schema: Schema.Literal("peons.record.v1"),
