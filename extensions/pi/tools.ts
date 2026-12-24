@@ -154,10 +154,10 @@ const RunParams = Schema.Struct({
 
 // Pi 1.5.2 and 1.11.0 core/tools/{read,bash}: inspect only the final line.
 // A quoted notice or a notice between joined files is indistinguishable from prose.
-const rangeNotice = /^\[Showing lines (?<start>\d+)-(?<end>\d+) of (?<total>\d+)(?: \(50\.0KB limit\))?\. (?:Use offset=(?<offset>\d+) to continue\.|(?:Full output|Could not save the full output): .+)\]$/u;
-const pageNotice = /^\[(?<remaining>\d+) more lines in file\. Use offset=(?<offset>\d+) to continue\.\]$/u;
-const longLineNotice = /^\[Line (?<line>\d+) is \d+\.\d[KM]B, exceeds 50\.0KB limit\. Use bash: sed -n '\k<line>p' .+ \| head -c 51200\]$/u;
-const tailNotice = /^\[Showing last (?:\d+B|\d+\.\d[KM]B) of line (?<line>\d+) \(line is (?:\d+B|\d+\.\d[KM]B)\)\. (?:Full output|Could not save the full output): .+\]$/u;
+const rangeNotice = /^\[Showing lines (?<start>\d{1,9})-(?<end>\d{1,9}) of (?<total>\d{1,9})(?: \(50\.0KB limit\))?\. (?:Use offset=(?<offset>\d{1,9}) to continue\.|(?:Full output|Could not save the full output): .+)\]$/u;
+const pageNotice = /^\[(?<remaining>\d{1,9}) more lines in file\. Use offset=(?<offset>\d{1,9}) to continue\.\]$/u;
+const longLineNotice = /^\[Line (?<line>\d{1,9}) is \d{1,9}\.\d[KM]B, exceeds 50\.0KB limit\. Use bash: sed -n '\k<line>p' .+ \| head -c 51200\]$/u;
+const tailNotice = /^\[Showing last (?:\d{1,9}B|\d{1,9}\.\d[KM]B) of line (?<line>\d{1,9}) \(line is (?:\d{1,9}B|\d{1,9}\.\d[KM]B)\)\. (?:Full output|Could not save the full output): .+\]$/u;
 
 const checkText = (tool: string, field: string, text: string) => {
   const trimmed = text.trimEnd();
@@ -168,15 +168,17 @@ const checkText = (tool: string, field: string, text: string) => {
   const tail = tailNotice.exec(line)?.groups;
   if (!range && !page && !long && !tail) {return Effect.void;}
   const offset = range?.offset ?? page?.offset ?? "1";
-  let seen = `only the tail of line ${tail?.line}`;
+  const target = long?.line ?? tail?.line;
+  let seen = `only the tail of line ${target}`;
   if (range) {seen = `only lines ${range.start} to ${range.end} of ${range.total}`;}
   if (page) {seen = `only through line ${Number(offset) - 1} of ${Number(offset) - 1 + Number(page.remaining)}`;}
   if (long) {seen = `a size warning instead of line ${long.line}`;}
+  const recover = target === undefined ? `page the source with offset=${offset} and limit, or split it into docs` : `fetch line ${target} with bash or split that line into smaller docs`;
   return Effect.fail(prompt({
     accepted: "complete evidence or an intentional excerpt",
     debug: "Pi read and bash append a notice when they cut output",
     did: `called ${tool}`,
-    fix: `page the source with offset=${offset} and limit, or split it into docs; compare the combined byte count with wc -c. For an intentional excerpt, remove the notice line and retry`,
+    fix: `in codemode, tools.bash({ command: "cat <file>" }) returns up to 1 MB whole (check truncated); tools.read cuts at 50 KB. Otherwise ${recover}; compare the combined byte count with wc -c. For an intentional excerpt, remove the notice line and retry`,
     tag: "CutEvidence",
     why: `${field} ends with a Pi truncation notice; the peon would see ${seen}`,
   }));
