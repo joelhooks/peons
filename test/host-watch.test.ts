@@ -271,7 +271,7 @@ describe("deliveries", () => {
   it("sends every value as --flag=value so a markdown list is never read as flags", () => {
     const [delivery] = deliveries(def({ to: ["switchboard"] }), mail);
     if (delivery === undefined) {throw new Error("no delivery");}
-    const argv = sendArgv("ratking", delivery, { body: "- Check dashboard\n- Restart worker\n---", kind: "fire", summary: "-leading dash" });
+    const argv = sendArgv("ratking", delivery, { body: "- Check dashboard\n- Restart worker\n---", kind: "fire", summary: "-leading dash" }, base.owner);
     expect(argv).toEqual(["ratking", "send", "--as=switchboard/ea", "--to=switchboard", "--summary=-leading dash", "--body=- Check dashboard\n- Restart worker\n---", "--json"]);
     expect(argv).not.toContain("--allow-secret");
   });
@@ -301,7 +301,7 @@ describe("schedule and units", () => {
     expect(unit).not.toContain("Environment=PATH");
     expect(unit).toContain("Description=host-watch hw-test01: 50%% done next");
     const budget = Number(/TimeoutStartSec=(?<seconds>\d+)/u.exec(unit)?.groups?.seconds);
-    expect(budget).toBeGreaterThanOrEqual(60 + 3 * 3 * 60 + MAX_LOOKUPS * (3 + 5) + 65);
+    expect(budget).toBeGreaterThanOrEqual(60 + 15 + 3 * 3 * 65 + 60 + MAX_LOOKUPS * (3 + 5) + 65);
   });
   it("refuses unit values that would need quoting instead of quoting them", () => {
     expect(() => envFile({ HOSTWATCH_ROOT: "/home/u/$foo" })).toThrow(/quoting/u);
@@ -333,6 +333,113 @@ const fillSlots = async (f: Fake, id: string, count: number, to: string) => {
   }));
   await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...initialState, awaiting }));
 };
+
+const notice = "Automatic alarm from your own watch. No reply needed: a reply would go to peons/desk, not to you or the watch.";
+
+describe("stuck sends", () => {
+  it("retries exit 3 next tick, checks through backoff and distinguishes a second incident", async () => {
+    const { f, id, read, runTick } = await setup({ fire: "failure" });
+    f.checks.push(fail(1, "first"), fail(1), ok(), fail(1, "second"), fail(1), fail(1));
+    await runTick(fail(3, "offline"));
+    expect(await read()).toMatchObject({ awaiting: [{ attempts: 0, id: null }], fires: 1, pending: null });
+    await runTick(fail(3, "still down"));
+    expect(checksIn(f)).toHaveLength(2);
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(flag(sendsIn(f)[1] ?? [], "--body")).toContain("the first copy was dropped");
+    await runTick();
+    await runTick(admitted);
+    expect(flag(sendsIn(f)[2] ?? [], "--body")).toContain("second");
+    const shown = showStatus({ ...await status(f.host, id, OP), log: [] });
+    expect(shown).toContain(`alarm stuck since ${new Date(T0).toISOString()} · last error: exit 3: still down`);
+    f.clock.now += 600_000;
+    await runTick(admitted);
+    await runTick();
+    expect(sendsIn(f)).toHaveLength(4);
+    expect(flag(sendsIn(f)[3] ?? [], "--body")).toContain("first");
+    expect(await read()).toMatchObject({ awaiting: [], fires: 2, ticks: 6 });
+  });
+
+  it.each([true, false])("marks possible duplicates on timeout or signal (timeout: %s)", async (timedOut) => {
+    const { f, runTick } = await setup();
+    await runTick({ ...ok(), code: timedOut ? 0 : null, timedOut });
+    await runTick(admitted);
+    expect(flag(sendsIn(f)[1] ?? [], "--body")).toContain("the first copy may also have arrived");
+  });
+
+  it("reserves a stuck retry before a crash and holds once open until it lands", async () => {
+    const { f, read, runTick, timer } = await setup({ kind: "once" });
+    await runTick(fail(3));
+    await expect(runTick(new Error("crash"))).rejects.toThrow("crash");
+    await runTick();
+    expect(await timer()).toBe(true);
+    expect(await read()).toMatchObject({ awaiting: [{ attempts: 1, nextAttemptAt: T0 + 600_000 }] });
+    f.clock.now += 600_000;
+    await runTick(admitted);
+    expect(await timer()).toBe(false);
+    expect(checksIn(f)).toHaveLength(1);
+    expect(sendsIn(f)).toHaveLength(3);
+  });
+
+  it("holds expiry for a stuck fire, then records the loss at 24 hours", async () => {
+    const { f, read, runTick, timer } = await setup({ timeoutSeconds: 300 });
+    await runTick(fail(3));
+    f.clock.now += 300_000;
+    await runTick(fail(3), admitted);
+    expect(await timer()).toBe(true);
+    expect(flag(sendsIn(f)[2] ?? [], "--summary")).toContain("Watch expired");
+    f.clock.now = T0 + DAY_MS;
+    expect(await runTick()).toBe("expired");
+    expect(await timer()).toBe(false);
+    const state = await read();
+    expect(state?.lastSendError).toContain("24 hours");
+    expect(sendsIn(f)).toHaveLength(3);
+  });
+
+  it("re-arms a continuing failure after giving up on a refused alarm", async () => {
+    const { f, read, runTick } = await setup();
+    await runTick(fail(3));
+    f.clock.now += DAY_MS;
+    await runTick(admitted);
+    const state = await read();
+    expect(state).toMatchObject({ awaiting: [], fires: 2, ticks: 2 });
+    expect(state?.lastSendError).toContain("24 hours");
+  });
+
+  it("retries behind a full batch of queued ids without an extra lookup", async () => {
+    const { f, id, read, runTick } = await setup({ to: ["fleet/desk"] });
+    await fillSlots(f, id, MAX_LOOKUPS, "fleet/desk");
+    await runTick(...queuedBatch(0), fail(3));
+    await runTick(...queuedBatch(0), admitted);
+    const state = await read();
+    expect(state?.awaiting).toHaveLength(MAX_LOOKUPS);
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(f.calls.filter(([, verb]) => verb === "delivery")).toHaveLength(2 * MAX_LOOKUPS);
+  });
+
+  it("adds the relay warning exactly once to legacy pending mail and its replacement, never to separate cc", async () => {
+    const { f, id, read, runTick } = await setup({ cc: ["fleet/desk"] });
+    const mail = { body: "old body", kind: "fire", summary: "old" };
+    await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...initialState, pending: mail }));
+    await runTick(fail(3), admitted);
+    const saved = await read();
+    expect(saved?.awaiting?.[0]?.mail).toEqual(mail);
+    await runTick(admitted);
+    const bodies = sendsIn(f).map((args) => flag(args, "--body"));
+    expect(bodies[0]).toBe(`${notice}\n\nold body`);
+    expect(bodies[1]).toBe("old body");
+    expect(bodies[2]?.split(notice)).toHaveLength(2);
+    expect(bodies[2]).toContain(`${notice}\n\nold body`);
+  });
+
+  it("leaves owner-signed mail with inline cc alone", async () => {
+    const { f, runTick } = await setup({ cc: ["fleet/desk"], to: [base.owner, "switchboard"] });
+    await runTick();
+    const [self = [], other = []] = sendsIn(f);
+    expect(flag(self, "--body")).toBe(`${notice}\n\n${flag(other, "--body")}`);
+    expect(flag(other, "--body")).not.toContain("No reply needed");
+    expect(flag(other, "--cc")).toBe("fleet/desk");
+  });
+});
 
 describe("outbox receipts", () => {
   it("keeps probing and fires on a new failure while an earlier alarm awaits delivery", async () => {
@@ -585,12 +692,11 @@ describe("runner", () => {
     await arm(f.host, { ...base, condition: "c", id: "hw-partial", to: ["switchboard", "fleet/desk", "switchboard/ea"] }, OP);
     f.sends.push(admitted, fail(1));
     expect(await run(f.host, "hw-partial")).toBe("sendFailed");
-    await expect(loadState(f.host, "hw-partial")).resolves.toMatchObject({ pending: { delivered: ["switchboard/ea>switchboard"] } });
-    expect(await run(f.host, "hw-partial")).toBe("fired");
-    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>fleet/desk", "switchboard/ea>fleet/desk", "peons/desk>switchboard/ea"]);
-    expect(await loadState(f.host, "hw-partial")).toMatchObject({ fires: 1, pending: null });
-    // The retry tick delivered and did not also check.
-    expect(checksIn(f)).toHaveLength(1);
+    expect(await loadState(f.host, "hw-partial")).toMatchObject({ awaiting: [{ key: "switchboard/ea>fleet/desk" }], fires: 1, pending: null });
+    expect(await run(f.host, "hw-partial")).toBe("checked");
+    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>fleet/desk", "peons/desk>switchboard/ea", "switchboard/ea>fleet/desk"]);
+    expect(await loadState(f.host, "hw-partial")).toMatchObject({ awaiting: [], fires: 1, pending: null });
+    expect(checksIn(f)).toHaveLength(2);
   });
 
   it("keeps a delivery that landed before a crash, so the next tick does not re-send it", async () => {

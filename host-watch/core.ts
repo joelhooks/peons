@@ -78,6 +78,7 @@ export interface Awaiting {
   readonly id: string | null;
   readonly ambiguous: boolean;
   readonly firstDropped?: boolean;
+  readonly lastError?: string;
   readonly attempts: number;
   readonly nextAttemptAt: number;
   readonly deliverBy: string;
@@ -85,7 +86,7 @@ export interface Awaiting {
   readonly mail: Mail;
 }
 
-/** delivered is the legacy skip list: includes sends now owned by the outbox. */
+/** Routes handed off, including those now tracked in awaiting. */
 export interface Pending { readonly firedAt?: string; readonly mail: Mail; readonly delivered: readonly string[] }
 
 export interface State {
@@ -426,7 +427,7 @@ const isNames = (value: unknown): value is readonly string[] => isStrings(value)
 const isDate = (value: unknown) => isString(value) && Number.isFinite(Date.parse(value));
 const isAwaiting = (raw: unknown) => Array.isArray(raw) && raw.length <= FIRE_SLOTS + 1 && raw.every((item: unknown) =>
   isFields(item) && isString(item.key) && isMail(item.mail) && isDate(item.firedAt) && isDate(item.deliverBy)
-  && (item.id === null || isReceiptId(item.id)) && isBoolean(item.ambiguous) && optional(item, "firstDropped", isBoolean)
+  && (item.id === null || isReceiptId(item.id)) && isBoolean(item.ambiguous) && optional(item, "firstDropped", isBoolean) && optional(item, "lastError", isString)
   && isNumber(item.attempts) && Number.isSafeInteger(item.attempts) && item.attempts >= 0 && isNumber(item.nextAttemptAt) && Number.isFinite(new Date(item.nextAttemptAt).getTime()));
 
 const isReceiptId = (value: unknown): value is string => isString(value) && /^[a-zA-Z0-9_-]{1,256}$/u.test(value) && !value.startsWith("-");
@@ -628,7 +629,7 @@ export const decide = (def: Definition, state: State, result: CheckResult | null
 export const SEND_TIMEOUT_SECONDS = 60;
 export const KILL_GRACE_SECONDS = 5;
 /** Allow leftover, new and expiry mail, all lookups and one replacement per tick. */
-export const startBudgetSeconds = (def: Definition) => def.checkTimeoutSeconds + 15 + 3 * (def.to.length + def.cc.length + 1) * SEND_TIMEOUT_SECONDS + 60
+export const startBudgetSeconds = (def: Definition) => def.checkTimeoutSeconds + 15 + 3 * (def.to.length + def.cc.length + 1) * (SEND_TIMEOUT_SECONDS + KILL_GRACE_SECONDS) + 60
   + MAX_LOOKUPS * (LOOKUP_SECONDS + KILL_GRACE_SECONDS) + SEND_TIMEOUT_SECONDS + KILL_GRACE_SECONDS;
 
 export interface UnitPaths {
