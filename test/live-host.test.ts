@@ -2,12 +2,12 @@ import { Effect, Exit, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
 import { leasedSigner, liveEnv, liveRunHost, makeLiveConnection } from "../extensions/pi/live-host.ts";
-import { Prompt } from "../src/compile.ts";
+import { mischiefRunId, Prompt } from "../src/compile.ts";
 import { CatalogEntry } from "../src/contract.ts";
 import { RoutingTable } from "../src/routing.ts";
 import { ThinkTemplate } from "../src/think-template.ts";
 import { loadCatalog } from "../extensions/pi/catalog.ts";
-import { ROOT, bodyText, catalog, fakeHost, jsonResponse, toolsWith, urlText } from "./support.ts";
+import { DESK, ROOT, bodyText, catalog, fakeHost, jsonResponse, toolsWith, urlText } from "./support.ts";
 
 const P256_HALF = 0xff_ff_ff_ff_00_00_00_00_ff_ff_ff_ff_ff_ff_ff_ff_bc_e6_fa_ad_a7_17_9e_84_f3_b9_ca_c2_fc_63_25_51n / 2n;
 const fromB64 = (text: string) => Buffer.from(text, "base64url");
@@ -24,6 +24,18 @@ const identity = async () => {
 };
 
 const report = { docs: {}, planId: "peon-x", planVersion: 1, runId: "run-abc", status: "running", transitions: 0, value: "work" };
+
+// Only the selected job goes through HTTP; the other submissions use the in-memory host.
+const failingJob = async (respond: typeof fetch) => {
+  const { text } = await identity();
+  const denied = liveRunHost({ audience: "aud", endpoint: "http://m.example/", fetch: respond, signer: leasedSigner("fixture", () => Effect.succeed(text)) });
+  const fake = fakeHost();
+  const id = mischiefRunId(DESK, "batch-2");
+  let failing = true;
+  const tools = toolsWith({ ...fake.host, submit: (key, plan, docs) => (failing && key === id ? denied : fake.host).submit(key, plan, docs) });
+  const swarm = async () => await Effect.runPromise(tools.peon_swarm({ briefs: Array.from({ length: 16 }, (_, index) => `private brief ${index}`), swarmId: "batch", workType: "scan" }));
+  return { fake, recover: () => {failing = false;}, swarm, tools };
+};
 
 describe("live run host", () => {
   it("routes the next call to the changed config origin without restarting, and keys the signer and audience", async () => {
@@ -123,6 +135,7 @@ describe("live run host", () => {
   });
 
   const registrationHint = "make sure your Rat King name is registered (ratking status), then ask peons/desk";
+  const authHint = "ask peons/desk to check why Mischief could not authenticate this request";
   const grantHint = "ask peons/desk to check this caller's capability grant";
   it.each([
     { body: { _tag: "NotGranted", message: "This caller cannot inspect runs." }, detail: ": NotGranted: This caller cannot inspect runs.", hint: grantHint, status: 401 },
@@ -130,9 +143,9 @@ describe("live run host", () => {
     { body: { _tag: "NotGranted", code: [17], message: "No inspectRun grant." }, detail: ": NotGranted: No inspectRun grant.", hint: grantHint, status: 401 },
     { body: null, detail: "", hint: "ask peons/desk to check why Mischief could not authenticate this request", status: 401 },
     { body: { code: "NotRegistered", error: "No matching directory entry." }, detail: ": NotRegistered: No matching directory entry.", hint: registrationHint, status: 401 },
-    { body: { _tag: "Directory.Miss", code: "Caller.NotFound" }, detail: ": Directory.Miss: Caller.NotFound", hint: grantHint, status: 403 },
+    { body: { _tag: "Directory.Miss", code: "Caller.NotFound" }, detail: ": Directory.Miss: Caller.NotFound", hint: authHint, status: 403 },
     { body: { _tag: "NotGranted", message: "fleet.directory.lookup" }, detail: ": NotGranted: fleet.directory.lookup", hint: grantHint, status: 403 },
-    { body: { _tag: "FleetDirectoryUnconfirmed", message: "FleetKeyRefreshCoolingDown" }, detail: ": FleetDirectoryUnconfirmed: [refusal details withheld: possible credential]", hint: grantHint, status: 403 },
+    { body: { _tag: "FleetDirectoryUnconfirmed", message: "FleetKeyRefreshCoolingDown" }, detail: ": FleetDirectoryUnconfirmed: [refusal details withheld: possible credential]", hint: authHint, status: 403 },
     { body: { error: "NotGranted", message: "No inspectRun grant." }, detail: ": NotGranted: No inspectRun grant.", hint: grantHint, status: 403 },
     { body: { _tag: "UnknownRun", message: "That run is not visible.", runId: "run-x" }, detail: ": UnknownRun: That run is not visible.", hint: "that run ID isn't yours, or doesn't exist", status: 401 },
     { body: { _tag: "NotGranted", message: "word ".repeat(64) }, detail: `: NotGranted: ${"word ".repeat(64).slice(0, 287)}…`, hint: grantHint, status: 403 },
@@ -169,6 +182,60 @@ describe("live run host", () => {
     expect(reflected).not.toBe("");
     expect(out.text).toContain("NotGranted: 4037: [refusal details withheld: possible credential]");
     expect(out.text).not.toContain(reflected.slice(0, 6));
+  });
+
+  it.each([
+    [403, "FleetCredentialScanLimit", "This submission could not be checked for credentials. Send a smaller JSON object and retry.", "smaller"],
+    [403, "FleetSubmissionRefused", "this brief carries a credential; pass its secret-store name instead", "secret-store"],
+    [413, "FleetBodyTooLarge", "Directory requests may carry at most 12345 bytes. Send a smaller JSON body and retry.", "smaller"],
+  ] as const)("isolates a %s %s and explains it on both tools", async (status, error, message, fix) => {
+    const { fake, swarm, tools } = await failingJob(async () => await jsonResponse({ error, message }, status));
+    const single = await Effect.runPromise(tools.peon_run({ brief: "private brief", runId: "batch-2", workType: "scan" }));
+    expect(single.isError).toBe(true);
+    expect(single.text).toContain(message);
+    expect(single.text.split("\n")[2]).toContain(fix);
+    expect(single.text).not.toContain("grant");
+    const out = await swarm();
+    expect(out.isError, out.text).toBe(false);
+    const { results } = Schema.decodeUnknownSync(Schema.Struct({ results: Schema.Array(Schema.Unknown) }))(out.data);
+    expect(results[2]).toMatchObject({ runId: "batch-2", tag: error, type: "peon.refused" });
+    expect(out.text).toContain(message);
+    expect(out.text).not.toContain("private brief");
+    expect(fake.calls.submit).toHaveLength(15);
+  });
+
+  it("never reflects an unexpected scanner message into a refusal", async () => {
+    const { tools } = await failingJob(async () => await jsonResponse({ error: "FleetSubmissionRefused", message: "private brief 2 and private evidence" }, 403));
+    const out = await Effect.runPromise(tools.peon_run({ brief: "private brief 2", docs: { patch: "private evidence" }, runId: "batch-2", workType: "scan" }));
+    expect(out.text).toContain("FleetSubmissionRefused");
+    expect(JSON.stringify(out)).not.toContain("private");
+  });
+
+  it.each([
+    [403, "NotGranted", "capability grant"],
+    [401, "AuthRequired", "authenticate"],
+    [403, "Unrecognized", "authenticate"],
+    [500, "FleetSubmissionRefused", "HTTP 500"],
+    [0, "offline", "connection"],
+  ] as const)("stops on %s %s, counts confirmed submissions and resumes", async (status, error, hint) => {
+    const { fake, recover, swarm } = await failingJob(async () => {
+      if (status === 0) {throw new Error("offline");}
+      return await jsonResponse({ error, message: "private brief 2" }, status);
+    });
+    const out = await swarm();
+    expect(out.isError).toBe(true);
+    expect(out.text).toContain(hint);
+    expect(out.text.split("\n")).toHaveLength(4);
+    expect(out.text).toContain("job 2 (batch-2)");
+    expect(out.text).toContain(`${fake.calls.submit.length} of 16`);
+    expect(out.text).toMatch(/same call.*without starting.*twice/u);
+    expect(out.text).not.toContain("private brief");
+    expect(fake.calls.submit.length).toBeLessThan(15);
+    recover();
+    const resumed = await swarm();
+    expect(resumed.isError).toBe(false);
+    expect(fake.calls.submit).toHaveLength(16);
+    expect(new Set(fake.calls.submit).size).toBe(16);
   });
 
   it("refuses with a 4-line prompt when MISCHIEF_HOST or PEONS_IDENTITY_SECRET is missing or malformed", () => {
