@@ -78,6 +78,7 @@ export const PeonRequest = Schema.Struct({
 });
 
 export const PeonHandle = Schema.Struct({
+  profile: Profile,
   runId: RunId,
   status: Schema.Literal("running"),
   template: Schema.NullOr(TemplateRef),
@@ -126,6 +127,7 @@ export const PeonBlocked = Schema.Struct({
   choices: Schema.Array(NonEmpty),
   desk: DeskName,
   messageId: NonEmpty,
+  profile: Profile,
   question: NonEmpty,
   recommendation: Schema.NullOr(Schema.String),
   route: Schema.NullOr(Route),

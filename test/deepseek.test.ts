@@ -23,7 +23,7 @@ it.each([
   { job: { workType: "skim" }, model: "deepseek", thinking: "low" },
   { job: { model: "luna", workType: "research" }, model: "luna", thinking: "medium" },
   { job: { model: "sol", workType: "research" }, model: "sol", thinking: "medium" },
-  { job: { model: "opus", workType: "research" }, model: "opus", thinking: "medium" },
+  { job: { model: "opus", workType: "research" }, model: "opus", thinking: "high" },
 ])("submits $job as $model at $thinking and freezes the submitted profile", async ({ job, model, thinking }) => {
   const { fake, tools } = await setup();
   const out = await run(tools.peon_run({ ...evidence, ...job }));
@@ -35,6 +35,8 @@ it.each([
   if (plan._tag !== "Success") {throw plan.failure;}
   expect(plan.success.defaults.agent).toEqual({ model, thinking });
   expect(plan.success.envelope.models).toEqual([model]);
+  expect(plan.success.envelope.maxThinking).toBe(thinking);
+  expect(out.text).toContain(`${model} ${thinking}`);
   expect(plan.success.machine.states.work).toMatchObject({ meta: { step: { agent: { model, thinking }, kind: "think" } } });
   const frozen = Schema.decodeUnknownSync(Frozen)(submitted.report.docs[FROZEN_DOC]);
   expect(frozen.steps.work?.profile).toEqual({ model, thinking });

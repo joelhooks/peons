@@ -243,6 +243,7 @@ const replyBlocked = ({ report, request, base, stepFor }: Run): PeonRunResult | 
     ...base,
     choices: [],
     messageId: ask.messageId,
+    profile: owner.profile,
     question: ask.message !== undefined && ask.message.trim() !== "" ? ask.message : `Step ${step} asked ${ask.to} and waits for the reply to message ${ask.messageId}. Read it in that queue, then answer with peon_answer({ runId: ${JSON.stringify(request.runId)}, messageId: ${JSON.stringify(ask.messageId)}, answer }).`,
     recommendation: null,
     route: owner.route,
@@ -261,6 +262,7 @@ const joelBlocked = ({ report, base, stepFor }: Run): PeonRunResult | undefined 
     ...base,
     choices: question.options.filter((option) => option !== ""),
     messageId: escalationId(question),
+    profile: owner.profile,
     question: question.question.trim() === "" ? `Step ${step} escalated a judgement; answer with one of its choices.` : question.question,
     recommendation: null,
     route: owner.route,
@@ -319,5 +321,6 @@ export const fromRunReport = (input: RunReport | SubmitRefused, request: Address
     tokens: usage,
     type: "peon.failed",
   });
-  return settled({ base, debugAt, failed, final, frozen, report, request, stepFor }, usage) ?? { runId: request.runId, status: "running", template: final.template };
+  const active = stepFor(report.value?.split(".")[0] ?? "");
+  return settled({ base, debugAt, failed, final, frozen, report, request, stepFor }, usage) ?? { profile: active.profile, runId: request.runId, status: "running", template: active.template };
 };
