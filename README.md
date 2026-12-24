@@ -87,7 +87,7 @@ The run tools need a host, an identity and a desk name. A fleet desk needs no en
 
 `MISCHIEF_AUDIENCE` overrides the default worker audience. `retry-once-on:<tag>` is refused until Mischief can route a step failure by tag.
 
-`pnpm check:pi` type-checks `extensions/` against the installed Pi (`PI_CODING_AGENT_DIR`, else the `pi` launcher on PATH, else npm's global root). The gate is `tsc -p . && pnpm test && pnpm check:pi`.
+`pnpm check:pi` type-checks `extensions/` against the installed Pi (`PI_CODING_AGENT_DIR` first, then the `pi` launcher on PATH, then global npm). For a pinned launcher, including one behind a mise shim, it checks the sibling candidate’s `BUILD` and package version instead of falling back to another build. `PiUnfound` lists the version and paths checked. The gate is `tsc -p . && pnpm test && pnpm check:pi`.
 
 ### Fleet issues
 
