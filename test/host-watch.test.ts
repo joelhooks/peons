@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, showStatus, status } from "../host-watch/cli.ts";
 import type { Caller, Exec, ExecResult, Host, Lock } from "../host-watch/cli.ts";
 import {
-  MAX_AWAITING, NotAllowedError, RefusedError, armRequestFrom, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
+  FIRE_SLOTS, MAX_LOOKUPS, NotAllowedError, RefusedError, armRequestFrom, backoffMs, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
   looksLikeCredential, queue, roundInterval, serviceUnit, settle, timerUnit,
 } from "../host-watch/core.ts";
 import type { ArmRequest, Definition, Mail } from "../host-watch/core.ts";
@@ -29,9 +29,9 @@ const def = (extra: Partial<ArmRequest> = {}) => define({ ...base, ...extra }, T
 const ok = (stdout = ""): ExecResult => ({ code: 0, stderr: "", stdout, timedOut: false });
 const fail = (code: number, stdout = ""): ExecResult => ({ code, stderr: "", stdout, timedOut: false });
 
-const admitted = ok(JSON.stringify({ command: "send", id: "landed", ok: true }));
-const outboxSend = (id = "first") => ok(JSON.stringify({
-  command: "send", ok: true, queued: { deliverBy: new Date(T0 + 60_000).toISOString(), id, outbox: 1, to: base.owner },
+const admitted = ok(JSON.stringify({ command: "send", delivered: { id: "landed", recipients: [base.owner], seq: 5, to: base.owner }, ok: true }));
+const outboxSend = (id = "first", now = T0) => ok(JSON.stringify({
+  command: "send", ok: true, queued: { deliverBy: new Date(now + 60_000).toISOString(), id, outbox: 1, to: base.owner },
 }));
 const lookupResult = (state: string, id = "first", code?: string) => ok(JSON.stringify({ code, id, state }));
 
@@ -301,7 +301,7 @@ describe("schedule and units", () => {
     expect(unit).not.toContain("Environment=PATH");
     expect(unit).toContain("Description=host-watch hw-test01: 50%% done next");
     const budget = Number(/TimeoutStartSec=(?<seconds>\d+)/u.exec(unit)?.groups?.seconds);
-    expect(budget).toBeGreaterThanOrEqual(60 + 3 * 3 * 60 + MAX_AWAITING * (3 + 5) + 65);
+    expect(budget).toBeGreaterThanOrEqual(60 + 3 * 3 * 60 + MAX_LOOKUPS * (3 + 5) + 65);
   });
   it("refuses unit values that would need quoting instead of quoting them", () => {
     expect(() => envFile({ HOSTWATCH_ROOT: "/home/u/$foo" })).toThrow(/quoting/u);
@@ -314,7 +314,7 @@ describe("schedule and units", () => {
 const setup = async (options: Partial<ArmRequest> = {}) => {
   const f = await fake();
   const id = "hw-outbox";
-  await arm(f.host, { ...base, condition: "c", id, ...options }, OP);
+  await arm(f.host, { ...base, condition: "c", dedupe: true, id, ...options }, OP);
   return {
     f, id, read: async () => await loadState(f.host, id),
     runTick: async (...results: (ExecResult | Error)[]) => {
@@ -323,6 +323,15 @@ const setup = async (options: Partial<ArmRequest> = {}) => {
     },
     timer: async () => await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-outbox.timer")),
   };
+};
+
+const queuedBatch = (offset: number) => Array.from({ length: MAX_LOOKUPS }, (_, i) => lookupResult("queued", String(offset + i)));
+const fillSlots = async (f: Fake, id: string, count: number, to: string) => {
+  const awaiting = Array.from({ length: count }, (_, index) => ({
+    ambiguous: false, attempts: 0, deliverBy: new Date(T0 + 60_000).toISOString(), firedAt: new Date(T0).toISOString(), id: String(index),
+    key: `${base.owner}>${to}`, mail: { body: "alarm", kind: "fire", summary: "test" }, nextAttemptAt: 0,
+  }));
+  await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...initialState, awaiting }));
 };
 
 describe("outbox receipts", () => {
@@ -364,6 +373,7 @@ describe("outbox receipts", () => {
     expect(sendsIn(f)).toHaveLength(1);
     f.clock.now += 2;
     await runTick(result, admitted);
+    expect(flag(sendsIn(f)[1] ?? [], "--body")).toContain("may also have arrived");
     expect(sendsIn(f)).toHaveLength(2);
     expect(await read()).toMatchObject({ awaiting: [], ticks: 3 });
   });
@@ -398,61 +408,146 @@ describe("outbox receipts", () => {
     expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>fleet/desk", "switchboard/ea>switchboard", "switchboard/ea>switchboard"]);
   });
 
-  it("spends the replacement before a crash between send and save", async () => {
+  it("backs off after a crash between replacement and save without losing the alarm", async () => {
     const { f, read, runTick } = await setup();
     await runTick(outboxSend());
     await expect(runTick(lookupResult("failed"), new Error("crash"))).rejects.toThrow("crash");
-    await runTick(lookupResult("failed"));
+    await runTick();
     expect(sendsIn(f)).toHaveLength(2);
-    const state = await read();
-    expect(state?.lastSendError).toContain("resend limit");
+    expect(await read()).toMatchObject({ awaiting: [{ attempts: 1, nextAttemptAt: T0 + 600_000 }] });
+    f.clock.now += 600_000;
+    await runTick(admitted);
+    expect(sendsIn(f)).toHaveLength(3);
+    expect(await read()).toMatchObject({ awaiting: [], fires: 1 });
   });
 
-  it("retries unreadable success only once and surfaces the loss", async () => {
+  it.each(["oops", '{"command":"send","ok":true}', '{"command":"send","ok":true,"delivered":{}}'])("limits ambiguous success to one uncertain replacement: %s", async (text) => {
     const { f, read, runTick } = await setup();
-    await runTick(ok("oops"));
-    await runTick(ok("oops"));
+    await runTick(ok(text));
+    await runTick(ok(text));
+    f.clock.now += DAY_MS;
     await runTick();
     expect(sendsIn(f)).toHaveLength(2);
     const state = await read();
     expect(state?.lastSendError).toContain("unreadable");
   });
 
-  it("bounds queued replacements and logs exhaustion even after a new fire", async () => {
-    const { f, id, read, runTick } = await setup({ dedupe: false });
+  it("delivers after both copies are rejected while the check keeps matching", async () => {
+    const { f, read, runTick } = await setup();
     await runTick(outboxSend());
-    await runTick(lookupResult("failed"), outboxSend("retry"), admitted);
-    await runTick(lookupResult("failed", "retry"), admitted);
-    expect(sendsIn(f)).toHaveLength(4);
+    await runTick(lookupResult("failed", "first", "Rejected"), outboxSend("retry"));
+    await runTick(lookupResult("failed", "retry", "Rejected"));
+    expect(sendsIn(f)).toHaveLength(2);
+    f.clock.now += 600_000;
+    await runTick(admitted);
+    expect(sendsIn(f)).toHaveLength(3);
+    expect(flag(sendsIn(f)[2] ?? [], "--body")?.match(/First fired/gu)).toHaveLength(1);
+    expect(await read()).toMatchObject({ awaiting: [], fires: 1, ticks: 4 });
+  });
+
+  it("caps backoff at two hours", () => {
+    expect([0, 1, 2, 3, 4, 5].map((attempt) => backoffMs(attempt) / 60_000)).toEqual([10, 20, 40, 80, 120, 120]);
+  });
+
+  it("keeps an expiry retry alive but retires it after 24 hours", async () => {
+    const { f, read, runTick, timer } = await setup({ timeoutSeconds: 60 });
+    f.clock.now += 60_000;
+    await runTick(outboxSend("expiry", f.clock.now));
+    await runTick(lookupResult("failed", "expiry"), fail(1));
+    expect(await timer()).toBe(true);
+    f.clock.now += DAY_MS;
+    expect(await runTick()).toBe("expired");
     const state = await read();
-    expect(state?.lastSendError).toContain("resend limit");
+    expect(state?.lastSendError).toContain("24 hours");
+    expect(await timer()).toBe(false);
+    expect(sendsIn(f)).toHaveLength(2);
+  });
+
+  it("keeps once active across outright failures and doubles the delay", async () => {
+    const { f, read, runTick, timer } = await setup({ kind: "once" });
+    await runTick(outboxSend());
+    await runTick(lookupResult("failed"), fail(1));
+    f.clock.now += 600_000;
+    await runTick(fail(1));
+    expect(await read()).toMatchObject({ awaiting: [{ attempts: 2, nextAttemptAt: T0 + 1_800_000 }] });
+    f.clock.now += 1_199_999;
+    await runTick();
+    expect(await timer()).toBe(true);
+    f.clock.now += 1;
+    expect(await runTick(admitted)).toBe("fired");
+    expect(await timer()).toBe(false);
+    expect(sendsIn(f)).toHaveLength(4);
+  });
+
+  it("gives up after a day and re-alarms on the same matching check", async () => {
+    const { f, id, read, runTick } = await setup();
+    await runTick(outboxSend());
+    await runTick(lookupResult("failed"), fail(1));
+    f.clock.now += DAY_MS;
+    await runTick(outboxSend("fresh", f.clock.now));
+    const state = await read();
+    expect(state).toMatchObject({ awaiting: [{ attempts: 0, id: "fresh" }], fires: 2 });
+    expect(state?.lastSendError).toContain("24 hours");
     const shown = await status(f.host, id, OP);
     expect(shown.log.join(" ")).toContain("deliveryLimit");
+    await runTick(lookupResult("queued", "fresh"));
+    expect(sendsIn(f)).toHaveLength(3);
   });
 
   it("defers a second replacement but keeps checking", async () => {
     const { f, id, read, runTick } = await setup({ to: ["switchboard", "fleet/desk"] });
     await runTick(outboxSend(), outboxSend("second"));
     await runTick(lookupResult("failed"), admitted, lookupResult("failed", "second"));
-    expect(await read()).toMatchObject({ awaiting: [{ id: "second" }], ticks: 2 });
+    expect(await read()).toMatchObject({ awaiting: [{ firstDropped: true, id: null, key: "switchboard/ea>fleet/desk" }], ticks: 2 });
     const shown = await status(f.host, id, OP);
     expect(shown.log.join(" ")).toContain("resendDeferred");
-    await runTick(lookupResult("failed", "second"), admitted);
+    await runTick(admitted);
     expect(await read()).toMatchObject({ awaiting: [], ticks: 3 });
     expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>fleet/desk", "switchboard/ea>switchboard", "switchboard/ea>fleet/desk"]);
   });
 
-  it("bounds awaiting bodies and reports overflow", async () => {
-    const { f, id, read, runTick } = await setup({ dedupe: false });
-    const full = Array.from({ length: MAX_AWAITING }, (_, index) => ({
-      deliverBy: new Date(T0 + 60_000).toISOString(), firedAt: new Date(T0).toISOString(), id: String(index),
-      key: "peons/desk>switchboard/ea", mail: { body: "alarm", kind: "fire", summary: "test" }, resent: false,
-    }));
-    await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...initialState, awaiting: full }));
-    await runTick(...full.map((item) => lookupResult("queued", item.id)), outboxSend("extra"));
+  it("tracks 4 to plus 8 bundled cc and the nine-route owner-only shape", async () => {
+    const cc = Array.from({ length: 8 }, (_, index) => `cc${index}`);
+    const four = await setup({ cc, to: ["one", "two", "three", "four"] });
+    await four.runTick(...Array.from({ length: 4 }, (_, i) => outboxSend(String(i))));
+    expect(sendsIn(four.f)).toHaveLength(4);
+    expect(sendsIn(four.f).flatMap((args) => flags(args, "--cc"))).toEqual(cc);
+    const nine = await setup({ cc });
+    await nine.runTick(...Array.from({ length: 9 }, (_, i) => outboxSend(String(i))));
+    expect(sendsIn(nine.f)).toHaveLength(9);
+    const state = await nine.read();
+    expect(state?.awaiting).toHaveLength(9);
+    await nine.runTick(...Array.from({ length: 4 }, (_, i) => lookupResult("queued", String(i))));
+    await nine.runTick(...Array.from({ length: 4 }, (_, i) => lookupResult("delivered", String(i + 4))));
+    const rotated = await nine.read();
+    expect(rotated?.awaiting?.map((item) => item.id)).toEqual(["8", "0", "1", "2", "3"]);
+  });
+
+  it("defers the whole fire when one slot short and retries on the next match", async () => {
+    const { f, id, read, runTick } = await setup({ to: ["one", "two"] });
+    await fillSlots(f, id, FIRE_SLOTS - 1, "one");
+    await runTick(...queuedBatch(0));
+    expect(sendsIn(f)).toHaveLength(0);
+    const deferred = await read();
+    expect(deferred?.lastOutcome).toBeNull();
+    expect(deferred?.lastSendError).toContain("awaiting limit");
+    await runTick(lookupResult("delivered", "4"), ...queuedBatch(5).slice(0, 3), outboxSend("a"), outboxSend("b"));
+    expect(sendsIn(f)).toHaveLength(2);
     const state = await read();
-    expect(state?.awaiting).toHaveLength(MAX_AWAITING);
-    expect(state?.lastSendError).toContain("awaiting limit");
+    expect(state?.awaiting).toHaveLength(FIRE_SLOTS);
+    expect(state?.fires).toBe(1);
+  });
+
+  it("reserves expiry even with every fire slot occupied", async () => {
+    const { f, id, read, runTick, timer } = await setup({ timeoutSeconds: 60, to: ["one"] });
+    await fillSlots(f, id, FIRE_SLOTS, "one");
+    f.clock.now += 60_000;
+    await runTick(...queuedBatch(0), outboxSend("expiry"));
+    expect(sendsIn(f)).toHaveLength(1);
+    const state = await read();
+    expect(state?.awaiting).toHaveLength(FIRE_SLOTS + 1);
+    expect(state?.awaiting?.at(-1)).toMatchObject({ id: "expiry", mail: { kind: "expired" } });
+    expect(await timer()).toBe(true);
   });
 });
 
@@ -923,6 +1018,37 @@ const mails = async (sent: string) => {
 describe("cli end to end", () => {
   const cli = nodePath.resolve("host-watch/cli.ts");
   const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive([process.execPath, cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+
+  it("SIGTERM after reservation but before sending costs a backoff, not the alarm", async () => {
+    const { env, sent } = await cliSetup(`if [ "$1" = delivery ]; then
+      echo '${lookupResult("failed").stdout}'
+    elif [ ! -f "$0.initial" ]; then
+      touch "$0.initial"
+      echo '${outboxSend().stdout}'
+    elif [ ! -f "$0.interrupted" ]; then
+      touch "$0.interrupted"
+      kill -TERM "$PPID"
+      exit 1
+    else
+      echo '${admitted.stdout}'
+    fi`);
+    const id = "hw-reserve";
+    const request = JSON.stringify({ ...base, condition: "true", dedupe: true, id });
+    await runCli(["arm", "--request", request], operator(env));
+    await runCli(["run", id], env);
+    const child = spawn(process.execPath, [cli, "run", id], { env: cliEnv(env), stdio: "ignore" });
+    expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
+    const path = nodePath.join(env.HOSTWATCH_ROOT, id, "state.json");
+    const state: unknown = JSON.parse(await readFile(path, "utf-8"));
+    if (!isState(state)) {throw new Error("bad state");}
+    expect(state.awaiting).toMatchObject([{ attempts: 1, id: null }]);
+    await runCli(["run", id], env);
+    expect(await mails(sent)).toHaveLength(3);
+    await writeFile(path, JSON.stringify({ ...state, awaiting: state.awaiting?.map((item) => ({ ...item, nextAttemptAt: Date.now() - 1 })) }));
+    await runCli(["run", id], env);
+    expect(await mails(sent)).toHaveLength(4);
+    expect(JSON.parse(await readFile(path, "utf-8"))).toMatchObject({ awaiting: [], fires: 1 });
+  });
 
   it("keeps a once timer until the fake binary confirms late delivery", async () => {
     const { env, sent } = await cliSetup(`case "$1" in

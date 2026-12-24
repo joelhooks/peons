@@ -63,20 +63,26 @@ export interface Delivery {
   readonly quiet: boolean;
 }
 
-// Bound retained bodies and lookup time during an outage. One replacement at most:
-// a missing receipt can duplicate an alarm, but must never start a resend loop.
-export const MAX_AWAITING = 8;
+// Bound retained mail during an outage, but never strand an expiry behind fires.
+// Rotate four lookups per tick so hung commands don't consume a minute probe.
+export const FIRE_SLOTS = 12;
+export const MAX_LOOKUPS = 4;
+export const GIVE_UP_MS = 24 * 60 * 60_000;
+export const backoffMs = (attempts: number) => Math.min(120, 10 * 2 ** attempts) * 60_000;
 export const LOOKUP_SECONDS = 3;
 export const GRACE_MS = 120_000;
 
 export interface Awaiting {
   readonly key: string;
-  // No usable receipt: allow one uncertain retry next tick.
+  // No id: either a known retry between attempts or an unreadable send.
   readonly id: string | null;
+  readonly ambiguous: boolean;
+  readonly firstDropped?: boolean;
+  readonly attempts: number;
+  readonly nextAttemptAt: number;
   readonly deliverBy: string;
   readonly firedAt: string;
   readonly mail: Mail;
-  readonly resent: boolean;
 }
 
 /** delivered is the legacy skip list: includes sends now owned by the outbox. */
@@ -418,9 +424,10 @@ const isPending = (value: unknown): value is Pending => isFields(value) && isMai
 const isPositive = (value: unknown) => isNumber(value) && value > 0;
 const isNames = (value: unknown): value is readonly string[] => isStrings(value) && value.every((name) => NAME.test(name));
 const isDate = (value: unknown) => isString(value) && Number.isFinite(Date.parse(value));
-const isAwaiting = (raw: unknown) => Array.isArray(raw) && raw.length <= MAX_AWAITING && raw.every((item: unknown) =>
+const isAwaiting = (raw: unknown) => Array.isArray(raw) && raw.length <= FIRE_SLOTS + 1 && raw.every((item: unknown) =>
   isFields(item) && isString(item.key) && isMail(item.mail) && isDate(item.firedAt) && isDate(item.deliverBy)
-  && (item.id === null || isReceiptId(item.id)) && isBoolean(item.resent));
+  && (item.id === null || isReceiptId(item.id)) && isBoolean(item.ambiguous) && optional(item, "firstDropped", isBoolean)
+  && isNumber(item.attempts) && Number.isSafeInteger(item.attempts) && item.attempts >= 0 && isNumber(item.nextAttemptAt) && Number.isFinite(new Date(item.nextAttemptAt).getTime()));
 
 const isReceiptId = (value: unknown): value is string => isString(value) && /^[a-zA-Z0-9_-]{1,256}$/u.test(value) && !value.startsWith("-");
 
@@ -435,7 +442,7 @@ export const sendReceipt = (text: string) => {
   const doc = documentOf(text);
   if (doc?.command !== "send" || doc.ok !== true) {return null;}
   const { queued } = doc;
-  if (queued === undefined) {return "admitted";}
+  if (queued === undefined) {return isFields(doc.delivered) && isReceiptId(doc.delivered.id) ? "admitted" : null;}
   if (!isFields(queued) || !isReceiptId(queued.id) || !isString(queued.deliverBy) || !isDate(queued.deliverBy)) {return null;}
   return { deliverBy: queued.deliverBy, id: queued.id };
 };
@@ -445,6 +452,15 @@ export const deliveryReceipt = (text: string, id: string) => {
   if (doc?.id !== id || doc.ok === false) {return "unavailable";}
   if (doc.state === "failed") {return doc.code === "Uncertain" ? "uncertain" : "failed";}
   return oneOf(["queued", "delivered", "unknown"])(doc.state) ? doc.state : "unavailable";
+};
+
+export const retryPlan = (item: Awaiting, outcome: ReturnType<typeof deliveryReceipt>, now: number, replaced: boolean) => {
+  if (outcome === "delivered") {return "landed";}
+  const exhausted = now >= Date.parse(item.firedAt) + GIVE_UP_MS;
+  if (!exhausted && outcome !== "failed" && outcome !== "uncertain" && now < Date.parse(item.deliverBy) + GRACE_MS) {return "wait";}
+  if (item.ambiguous && item.attempts > 0) {return "unconfirmed";}
+  if (!item.ambiguous && exhausted) {return "giveUp";}
+  return now < item.nextAttemptAt || replaced ? "defer" : "send";
 };
 
 const isLastCheck = (value: unknown) => isFields(value) && isDate(value.at) && (value.exitCode === null || isNumber(value.exitCode)) && isBoolean(value.timedOut) && isBoolean(value.matched);
@@ -540,6 +556,11 @@ export const deliveries = (def: Definition, mail: Mail): readonly Delivery[] => 
   return ownerSigned === -1 ? [...sends, ...def.cc.map((cc) => one(def.owner, cc, [], true))] : sends;
 };
 
+// Under the tick lock, only this pending mail can create new routes. A replacement
+// consumes its own slot, so this reservation survives partial sends and restarts.
+export const hasRoom = (def: Definition, state: State, mail: Mail) =>
+  (state.awaiting?.length ?? 0) + deliveries(def, mail).length <= FIRE_SLOTS + (mail.kind === "expired" ? 1 : 0);
+
 export const remaining = (def: Definition, pending: Pending) => deliveries(def, pending.mail).filter((delivery) => !pending.delivered.includes(delivery.key));
 
 // ---------- one tick ----------
@@ -608,7 +629,7 @@ export const SEND_TIMEOUT_SECONDS = 60;
 export const KILL_GRACE_SECONDS = 5;
 /** Allow leftover, new and expiry mail, all lookups and one replacement per tick. */
 export const startBudgetSeconds = (def: Definition) => def.checkTimeoutSeconds + 15 + 3 * (def.to.length + def.cc.length + 1) * SEND_TIMEOUT_SECONDS + 60
-  + MAX_AWAITING * (LOOKUP_SECONDS + KILL_GRACE_SECONDS) + SEND_TIMEOUT_SECONDS + KILL_GRACE_SECONDS;
+  + MAX_LOOKUPS * (LOOKUP_SECONDS + KILL_GRACE_SECONDS) + SEND_TIMEOUT_SECONDS + KILL_GRACE_SECONDS;
 
 export interface UnitPaths {
   readonly node: string;

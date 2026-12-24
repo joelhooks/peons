@@ -21,7 +21,7 @@ import nodePath from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
-  GRACE_MS, KILL_GRACE_SECONDS, LOOKUP_SECONDS, MAX_AWAITING, deliveries, deliveryReceipt, sendReceipt,
+  KILL_GRACE_SECONDS, LOOKUP_SECONDS, MAX_LOOKUPS, backoffMs, deliveries, deliveryReceipt, hasRoom, retryPlan, sendReceipt,
   NotAllowedError, PRIVILEGED, RefusedError, armRequestFrom, checkArgv, decide, define, delivered, envFile, initialState, isDefinition, isState,
   mayActAs, migrateState, plan, queue, randomId, remaining, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
 } from "./core.ts";
@@ -518,11 +518,11 @@ const recordSend = async (ctx: Context, state: State, item: Awaiting, stdout: st
     await tick.record(state);
     return state;
   }
-  if (receipt === null && item.resent) {return await lostAlarm(ctx, state, item, "unreadable resend receipt; resend limit reached");}
-  const awaiting = state.awaiting ?? [];
-  const entry = receipt === null ? item : { ...item, ...receipt };
-  if (awaiting.length >= MAX_AWAITING) {return await lostAlarm(ctx, state, entry, "awaiting limit reached");}
-  const next = { ...state, awaiting: [...awaiting, entry] };
+  // An unreadable success may have landed. Allow only one uncertain replacement,
+  // never a series of duplicates (even if that replacement itself queues).
+  if (receipt === null && item.ambiguous) {return await lostAlarm(ctx, state, item, "unreadable resend receipt; resend limit reached");}
+  const entry = receipt === null ? { ...item, ambiguous: true, attempts: 0, id: null, nextAttemptAt: 0 } : { ...item, ...receipt };
+  const next = { ...state, awaiting: [...(state.awaiting ?? []), entry] };
   await tick.record(next);
   await log(host, def.id, { deliverBy: entry.deliverBy, delivery: entry.key, event: receipt === null ? "unreadableReceipt" : "queued", id: entry.id });
   return next;
@@ -532,22 +532,39 @@ const without = (state: State, item: Awaiting): State => ({ ...state, awaiting: 
 
 const resend = async (ctx: Context, state: State, item: Awaiting, delivery: Delivery, dropped: boolean) => {
   const { host, def, tick } = ctx;
-  const note = dropped ? "the first copy was dropped" : "the first copy may also have arrived";
+  const firstDropped = item.firstDropped ?? dropped;
+  const note = firstDropped ? "the first copy was dropped" : "the first copy may also have arrived";
   const mail = { ...item.mail, body: `${item.mail.body}\nFirst fired ${item.firedAt}; ${note}.` };
-  // Spend the retry before starting it. A crash after send but before its receipt
-  // must surface as an unconfirmed alarm, not cause another replacement.
-  await tick.save({ ...state, awaiting: state.awaiting?.map((each) => each === item ? { ...item, resent: true } : each) ?? [] });
+  // Reserve before the external effect. An interruption costs one backoff
+  // interval, not the alarm. Keep the original body to avoid stacking footers.
+  const attempt = { ...item, attempts: item.attempts + 1, firstDropped, id: null, nextAttemptAt: host.now() + backoffMs(item.attempts) };
+  const rest = without(state, item);
+  const reserved = { ...rest, awaiting: [...(rest.awaiting ?? []), attempt] };
+  await tick.save(reserved);
   tick.stopIfAborted();
   const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail), {
     env: cleanEnv(process.env), signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000,
   });
-  const rest = without(state, item);
   if (result.code !== 0 || result.timedOut) {
     tick.stopIfAborted();
-    return await lostAlarm(ctx, rest, item, "replacement failed; resend limit reached");
+    if (item.ambiguous) {return await lostAlarm(ctx, rest, item, "uncertain replacement failed");}
+    await log(host, def.id, { delivery: item.key, event: "replacementFailed", nextAttemptAt: attempt.nextAttemptAt });
+    return reserved;
   }
-  const next = await recordSend(ctx, rest, { ...item, mail, resent: true }, result.stdout);
+  const next = await recordSend(ctx, rest, attempt, result.stdout);
   await log(host, def.id, { delivery: item.key, event: "sentAgain", previousId: item.id });
+  return next;
+};
+
+const deferRetry = async (ctx: Context, state: State, item: Awaiting, outcome: ReturnType<typeof deliveryReceipt>, replaced: boolean) => {
+  // A confirmed failure can disappear from local history before the next attempt.
+  let next = state;
+  if (item.id !== null && (outcome === "failed" || outcome === "uncertain")) {
+    const deferred = { ...item, firstDropped: item.firstDropped ?? outcome === "failed", id: null };
+    next = { ...state, awaiting: state.awaiting?.map((each) => each === item ? deferred : each) ?? [] };
+    await ctx.tick.save(next);
+  }
+  if (replaced) {await log(ctx.host, ctx.def.id, { delivery: item.key, event: "resendDeferred", id: item.id });}
   return next;
 };
 
@@ -555,8 +572,14 @@ const reconcile = async (ctx: Context, start: State) => {
   const { host, def, tick } = ctx;
   let state = start;
   let replaced = false;
-  // Snapshot only: a replacement queued this tick is first checked next tick.
-  for (const item of start.awaiting ?? []) {
+  // Rotate before work so a restart or a slow route can't starve the tail.
+  const awaiting = start.awaiting ?? [];
+  const batch = awaiting.slice(0, MAX_LOOKUPS);
+  if (awaiting.length > MAX_LOOKUPS) {
+    state = { ...state, awaiting: [...awaiting.slice(MAX_LOOKUPS), ...batch] };
+    await tick.save(state);
+  }
+  for (const item of batch) {
     tick.stopIfAborted();
     const delivery = deliveries(def, item.mail).find((each) => each.key === item.key);
     if (delivery === undefined) {
@@ -564,19 +587,24 @@ const reconcile = async (ctx: Context, start: State) => {
       continue;
     }
     const outcome = await lookup(ctx, item, delivery);
-    if (outcome === "delivered") {
+    const action = retryPlan(item, outcome, host.now(), replaced);
+    if (action === "landed") {
       state = without(state, item);
       await tick.record(state);
       await log(host, def.id, { delivery: item.key, event: "landedLate", id: item.id });
       continue;
     }
     if (outcome === "unavailable") {await log(host, def.id, { event: "lookupUnavailable", id: item.id });}
-    if (outcome !== "failed" && outcome !== "uncertain" && host.now() < Date.parse(item.deliverBy) + GRACE_MS) {continue;}
-    if (item.resent) {
-      state = await lostAlarm(ctx, without(state, item), item, "resend limit reached");
-    } else if (replaced) {
-      // Don't let a backlog of slow sends starve a minute probe.
-      await log(host, def.id, { delivery: item.key, event: "resendDeferred", id: item.id });
+    if (action === "wait") {continue;}
+    if (action === "unconfirmed") {
+      state = await lostAlarm(ctx, without(state, item), item, "uncertain resend limit reached");
+    } else if (action === "giveUp") {
+      const rest = without(state, item);
+      // Other routes of this fire can age out on later ticks. Don't reset a newer fire.
+      const reset = def.kind === "repeat" && (state.lastFireAt === null || Date.parse(state.lastFireAt) <= Date.parse(item.firedAt));
+      state = await lostAlarm(ctx, reset ? { ...rest, lastOutcome: null } : rest, item, "gave up after 24 hours");
+    } else if (action === "defer") {
+      state = await deferRetry(ctx, state, item, outcome, replaced);
     } else {
       state = await resend(ctx, state, item, delivery, outcome === "failed");
       replaced = true;
@@ -596,7 +624,7 @@ const deliverPending = async (host: Host, def: Definition, start: State, tick: T
     if (result.code === 0 && !result.timedOut) {
       const { mail, firedAt = new Date(host.now()).toISOString() } = state.pending;
       state = await recordSend({ def, host, tick }, delivered(state, delivery.key), {
-        deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, resent: false,
+        ambiguous: false, attempts: 0, deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, nextAttemptAt: 0,
       }, result.stdout);
       continue;
     }
@@ -701,6 +729,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
       continue;
     }
     if (next.kind === "expire") {
+      if (!hasRoom(def, state, next.mail)) {return "awaiting";}
       state = queue(state, next.mail, host.now());
       await tick.save(state);
       continue;
@@ -710,6 +739,12 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     // A check killed by our own shutdown or a lost lock is not an outcome.
     tick.stopIfAborted();
     const decided = decide(def, state, result, host.hostname, host.now());
+    if (decided.mail !== null && !hasRoom(def, decided.state, decided.mail)) {
+      const error = "awaiting limit reached; fire deferred until a matching check has room";
+      await tick.save({ ...decided.state, lastSendError: error });
+      await log(host, def.id, { error, event: "fireDeferred" });
+      return "checked";
+    }
     state = decided.mail === null ? decided.state : queue(decided.state, decided.mail, host.now());
     await tick.save(state);
     if (decided.mail === null) {
@@ -853,12 +888,18 @@ export const showListing = ({ watches, others }: Listing) => [
   ...(others.length === 0 ? [] : ["Other desks' watches (id, owner, label and next run only):", ...others.map(showBrief)]),
 ].join("\n");
 
+const awaitingLine = (item: Awaiting) => {
+  if (item.id !== null) {return `${item.id} due by ${item.deliverBy}`;}
+  if (item.ambiguous) {return "unreadable receipt, one uncertain replacement at most";}
+  return item.nextAttemptAt === 0 ? "retry deferred to next tick" : `retry no earlier than ${new Date(item.nextAttemptAt).toISOString()}`;
+};
+
 export const showStatus = (shown: Awaited<ReturnType<typeof status>>) => [
   showEntry(shown),
   `Condition: ${shown.definition.condition ?? "none (plain cadence)"}`,
   `Ticks: ${shown.state.ticks} · last check: ${shown.state.lastCheck === null ? "none yet" : `${shown.state.lastCheck.at} exit ${shown.state.lastCheck.exitCode ?? "signal"}${shown.state.lastCheck.timedOut ? " (timed out)" : ""} ${shown.state.lastCheck.matched ? "matched" : "no match"}`}`,
   `Last fire: ${shown.state.lastFireAt ?? "never"}${shown.state.pending === null ? "" : ` · a mail is pending (${shown.state.pending.delivered.length} handed off)`}${shown.state.lastSendError === null ? "" : ` · last send error: ${shown.state.lastSendError}`}`,
-  ...(shown.state.awaiting ?? []).map((item) => `Awaiting delivery: ${item.key} fired ${item.firedAt} · ${item.id === null ? "unreadable receipt, retry next tick" : `${item.id} due by ${item.deliverBy}`}`),
+  ...(shown.state.awaiting ?? []).map((item) => `Awaiting delivery: ${item.key} fired ${item.firedAt} · ${awaitingLine(item)}`),
   `Timer: ${shown.timer.ActiveState ?? "unknown"} · next ${present(shown.timer.NextElapseUSecRealtime) ? shown.timer.NextElapseUSecRealtime : "none"} · last ${present(shown.timer.LastTriggerUSec) ? shown.timer.LastTriggerUSec : "never"}`,
   "Log:",
   ...shown.log,
