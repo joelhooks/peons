@@ -9,7 +9,7 @@
 import nodePath from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
-import { Effect, Option, Result, Schema } from "effect";
+import { Array as Arr, Effect, Option, Result, Schema } from "effect";
 
 import { Brief, Check, Checkout, PeonRequest, ResearchTool } from "../../src/contract.ts";
 import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, researchToolsFor, selectModel, sha256, thinkNames } from "../../src/compile.ts";
@@ -27,6 +27,7 @@ import type { DefinedComposition, Reconciled } from "../../src/workflow-v2.ts";
 import { requiresOf } from "../../src/think-template.ts";
 import type { LoadedTemplate } from "../../src/think-template.ts";
 import type { Catalog } from "./catalog.ts";
+import { BodyRefused, isBodyError } from "./submission.ts";
 import type { RunHostPort } from "./host.ts";
 import { observersFor, reportingHost } from "./fleet-issue.ts";
 import type { Reporter } from "./fleet-issue.ts";
@@ -95,7 +96,7 @@ const output = (result: PeonRunResult, extra: Record<string, unknown> = {}, read
 
 const refusedRecord = (request: Addressed, template: string, route: FrozenStep["route"], refused: Prompt): PeonRunResult => ({
   accepted: refused.accepted,
-  debug: `${refused.why}. ${refused.debug}`,
+  debug: `${refused.why}${refused.why.endsWith(".") ? "" : "."} ${refused.debug}`,
   desk: request.desk,
   fix: refused.fix,
   route,
@@ -115,10 +116,14 @@ export const submitOnce = (host: RunHostPort, compiled: Compiled, request: Addre
       Effect.catchTag("UnknownRun", () => Effect.succeed(Option.none<RunReport>())),
     );
     if (Option.isSome(existing)) {return fromRunReport(existing.value, request);}
-    const submitted: RunReport | SubmitRefused = yield* host.submit(compiled.runId, compiled.plan, compiled.docs).pipe(
-      Effect.catchTag("PlanRefused", (refused) => Effect.succeed<SubmitRefused>({ errors: refused.errors, kind: "submit-refused", route, template: refusedTemplate })),
+    return yield* host.submit(compiled.runId, compiled.plan, compiled.docs).pipe(
+      Effect.map((report) => fromRunReport(report, request)),
+      Effect.catchTag("PlanRefused", (refused) => {
+        if (refused instanceof BodyRefused) {return Effect.succeed(refusedRecord(request, refusedTemplate, route, refused.refusal));}
+        const submitted: SubmitRefused = { errors: refused.errors, kind: "submit-refused", route, template: refusedTemplate };
+        return Effect.succeed(fromRunReport(submitted, request));
+      }),
     );
-    return fromRunReport(submitted, request);
   });
 
 const hostFailure = (tool: string) => (failure: { readonly message: string }) =>
@@ -145,6 +150,41 @@ const RunParams = Schema.Struct({
   scope: Schema.optionalKey(Schema.Array(Schema.String)),
   tools: Schema.optionalKey(Schema.Array(ResearchTool)),
   workType: Schema.optionalKey(NonBlank),
+});
+
+// Pi 1.5.2 and 1.11.0 core/tools/{read,bash}: inspect only the final line.
+// A quoted notice or a notice between joined files is indistinguishable from prose.
+const rangeNotice = /^\[Showing lines (?<start>\d+)-(?<end>\d+) of (?<total>\d+)(?: \(50\.0KB limit\))?\. (?:Use offset=(?<offset>\d+) to continue\.|(?:Full output|Could not save the full output): .+)\]$/u;
+const pageNotice = /^\[(?<remaining>\d+) more lines in file\. Use offset=(?<offset>\d+) to continue\.\]$/u;
+const longLineNotice = /^\[Line (?<line>\d+) is \d+\.\d[KM]B, exceeds 50\.0KB limit\. Use bash: sed -n '\k<line>p' .+ \| head -c 51200\]$/u;
+const tailNotice = /^\[Showing last (?:\d+B|\d+\.\d[KM]B) of line (?<line>\d+) \(line is (?:\d+B|\d+\.\d[KM]B)\)\. (?:Full output|Could not save the full output): .+\]$/u;
+
+const checkText = (tool: string, field: string, text: string) => {
+  const trimmed = text.trimEnd();
+  const line = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
+  const range = rangeNotice.exec(line)?.groups;
+  const page = pageNotice.exec(line)?.groups;
+  const long = longLineNotice.exec(line)?.groups;
+  const tail = tailNotice.exec(line)?.groups;
+  if (!range && !page && !long && !tail) {return Effect.void;}
+  const offset = range?.offset ?? page?.offset ?? "1";
+  let seen = `only the tail of line ${tail?.line}`;
+  if (range) {seen = `only lines ${range.start} to ${range.end} of ${range.total}`;}
+  if (page) {seen = `only through line ${Number(offset) - 1} of ${Number(offset) - 1 + Number(page.remaining)}`;}
+  if (long) {seen = `a size warning instead of line ${long.line}`;}
+  return Effect.fail(prompt({
+    accepted: "complete evidence or an intentional excerpt",
+    debug: "Pi read and bash append a notice when they cut output",
+    did: `called ${tool}`,
+    fix: `page the source with offset=${offset} and limit, or split it into docs; compare the combined byte count with wc -c. For an intentional excerpt, remove the notice line and retry`,
+    tag: "CutEvidence",
+    why: `${field} ends with a Pi truncation notice; the peon would see ${seen}`,
+  }));
+};
+
+const checkEvidence = (tool: string, given: Pick<typeof RunParams.Type, "brief" | "docs">, prefix = "") => Effect.gen(function* checkEvidenceGen() {
+  if (given.brief !== undefined) {yield* checkText(tool, `${prefix}brief`, given.brief);}
+  for (const [slug, text] of Object.entries(given.docs ?? {})) {yield* checkText(tool, `${prefix}docs.${slug}`, text);}
 });
 
 const isBriefDocSlug = Schema.is(Brief.fields.docs.key);
@@ -227,7 +267,8 @@ const swarmPreview = (results: readonly (PeonRunResult | null)[], runIds: readon
     return kind === "done" || kind === "running" ? group.slice(0, 4) : group;
   }).slice(0, SWARM_PREVIEW_LINES) : rows;
   const lines = visible.map(({ index, result }) => {
-    const line = `${index}. ${result === null ? `missing · ${runIds[index] ?? ""}` : (resultText(result, readHint).split("\n")[0] ?? "")}`;
+    const reason = result !== null && "type" in result && result.type === "peon.refused" && isBodyError(result.tag) ? `: ${result.debug}` : "";
+    const line = `${index}. ${result === null ? `missing · ${runIds[index] ?? ""}` : (resultText(result, readHint).split("\n")[0] ?? "")}${reason}`;
     return wide ? previewLine(line) : line;
   });
   if (visible.length < rows.length) {
@@ -547,6 +588,7 @@ export const makeTools = (deps: ToolDeps) => {
     Effect.gen(function* peonRunGen() {
       const given = yield* params("peon_run", RunParams, RUN_SHAPE)(raw);
       yield* checkDocSlugs("peon_run", "docs", given.docs);
+      yield* checkEvidence("peon_run", given);
       const desk = yield* deps.desk;
       const prepared = yield* runOf("peon_run", given, desk, (content) => `auto-${sha256(canonical(content)).slice(0, 24)}`);
       if ("refused" in prepared) {return prepared.refused;}
@@ -559,6 +601,9 @@ export const makeTools = (deps: ToolDeps) => {
     const asked = yield* params("peon_swarm", SwarmParams, SWARM_SHAPE)(raw);
     const count = (asked.jobs?.length ?? 0) + (asked.briefs?.length ?? 0);
     if (count < 1 || count > DEEPSEEK_SWARM_MAX) {return yield* swarmSizeRefused(count);}
+    yield* checkEvidence("peon_swarm", asked);
+    for (const [index, job] of (asked.jobs ?? []).entries()) {yield* checkEvidence("peon_swarm", job, `jobs[${index}].`);}
+    for (const [index, brief] of (asked.briefs ?? []).entries()) {yield* checkText("peon_swarm", `briefs[${index}]`, brief);}
     const jobs = expandSwarm(asked);
     const wide = count > SWARM_MAX;
     const desk = yield* deps.desk;
@@ -611,7 +656,24 @@ export const makeTools = (deps: ToolDeps) => {
       if (stored !== null && !sameJobs(jobs)) {return yield* refuseReuse();}
       if (stored === null) {yield* recordSwarm(swarmId, jobs);}
       const host = yield* hostFor("peon_swarm");
-      const results = yield* Effect.forEach(ready, (one) => submitOnce(host, one.compiled, one.request, one.refusedName, one.route), { concurrency: 4 });
+      // Drain the four in-flight jobs before reporting a host failure. A lost response
+      // is not a confirmed submit; inspect-before-submit reconciles it on retry.
+      let submitted = 0;
+      const counted: RunHostPort = { ...host, submit: (...args) => host.submit(...args).pipe(Effect.tap(() => Effect.sync(() => {submitted += 1;}))) };
+      const results: PeonRunResult[] = [];
+      for (const batch of Arr.chunksOf(ready, 4)) {
+        const outcomes = yield* Effect.forEach(batch, (one) => submitOnce(counted, one.compiled, one.request, one.refusedName, one.route).pipe(Effect.result), { concurrency: 4 });
+        for (const outcome of outcomes) {
+          if (Result.isFailure(outcome)) {
+            const index = results.length;
+            const failed = yield* hostFailure("peon_swarm")(outcome.failure);
+            const context = `swarm ${swarmId} stopped on job ${index} (${planned[index]}); confirmed ${submitted} of ${ready.length} submitted this call`;
+            const text = failed.text.replace("HostFailure: ", `HostFailure: ${context}. `).replace("\nDebug:", ". The same call resumes without starting anything twice.\nDebug:");
+            return { data: { index, runId: planned[index], submitted, swarmId, tag: "HostFailure" }, isError: true, text };
+          }
+          results.push(outcome.success);
+        }
+      }
       const runIds = jobs.map(({ runId }) => runId);
       const { counts, lines } = swarmPreview(results, runIds, false);
       const summary = wide ? `${results.length} peons · ${swarmSummary(counts)}` : `${results.length} peons`;
@@ -877,6 +939,7 @@ export const makeTools = (deps: ToolDeps) => {
     Effect.gen(function* workflowRunGen() {
       const given = yield* params("workflow_run", Schema.Struct({ runId: Schema.optionalKey(NonBlank), workflow: NonBlank, ...InputParams }), WORKFLOW_RUN_SHAPE)(raw);
       const desk = yield* deps.desk;
+      yield* checkEvidence("workflow_run", given);
       const input = yield* inputOf("workflow_run", given);
       const path = nodePath.isAbsolute(given.workflow) ? given.workflow : nodePath.join(deps.cwd, given.workflow);
       const bytes = yield* deps.files.read(path);

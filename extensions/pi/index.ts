@@ -28,7 +28,7 @@ import type { UntilContext } from "./watch-until.ts";
 
 const Input = {
   brief: Type.Optional(Type.String({ description: "The request in plain words. Never include secrets." })),
-  docs: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Named docs for the brief, by slug. A think template takes exactly its declared inputs; peon_catalog lists them" })),
+  docs: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Named docs for the brief, by slug. A final Pi truncation notice in a doc or brief is refused; page the file or remove the notice for a deliberate excerpt. A think template takes exactly its declared inputs; peon_catalog lists them" })),
   event: Type.Optional(Type.Object({ data: Type.Unknown(), name: Type.String() }, { description: "An event instead of a brief" })),
 };
 
@@ -286,7 +286,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${TOOL_ACCESS}`,
+    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. Customer data stays on sol or luna, never deepseek. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. A server body refusal affects only that job; caller or host failures stop submission. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${TOOL_ACCESS}`,
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",

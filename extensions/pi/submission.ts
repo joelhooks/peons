@@ -1,0 +1,36 @@
+import { Schema } from "effect";
+
+import { Prompt, prompt } from "../../src/compile.ts";
+import { PlanRefused } from "./host.ts";
+
+// Carry the admission decision through RunHostPort's existing per-plan error channel.
+// Unlike a declared PlanRefused (422), it needs a body-specific fix.
+export class BodyRefused extends PlanRefused.extend<BodyRefused>("BodyRefused")({ refusal: Prompt }) {}
+
+const BodyError = Schema.Literals(["FleetBodyTooLarge", "FleetCredentialScanLimit", "FleetSubmissionRefused"]);
+export const isBodyError = Schema.is(BodyError);
+const decodeBodyError = Schema.decodeUnknownOption(Schema.Struct({ error: BodyError, message: Schema.optionalKey(Schema.Unknown) }));
+const tooLarge = /^Directory requests may carry at most \d+ bytes\. Send a smaller JSON body and retry\.$/u;
+const invalid = "This submission could not be checked for credentials. Send a valid JSON object and retry.";
+
+// worker-handler.ts: refuseDirectoryBody. Classify by wire code, never by prose.
+// Only render the worker's known messages: arbitrary response text could echo evidence.
+export const bodyRefusal = (status: number, body: unknown) => {
+  const decoded = decodeBodyError(body);
+  if (decoded._tag === "None") {return null;}
+  const { error, message } = decoded.value;
+  const refuse = (why: string, fix: string) => new BodyRefused({ errors: [why], refusal: prompt({
+    accepted: "a JSON submission small enough to check, with secret-store names instead of credentials",
+    debug: `Mischief submitPlan (HTTP ${status})`, did: "called submitPlan", fix, tag: error, why,
+  }) });
+  if (status === 413 && error === "FleetBodyTooLarge") {
+    return refuse(typeof message === "string" && tooLarge.test(message) ? message : "the submission exceeds the directory request size limit", "send a smaller JSON body and retry");
+  }
+  if (status === 403 && error === "FleetCredentialScanLimit") {
+    return refuse("This submission could not be checked for credentials. Send a smaller JSON object and retry.", "split the evidence into smaller requests and retry");
+  }
+  if (status === 403 && error === "FleetSubmissionRefused") {
+    return message === invalid ? refuse(invalid, "send a valid JSON object and retry") : refuse("this brief carries a credential; pass its secret-store name instead", "replace the credential with its secret-store name and retry");
+  }
+  return null;
+};

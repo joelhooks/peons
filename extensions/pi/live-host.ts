@@ -15,6 +15,7 @@ import { Prompt, prompt } from "../../src/compile.ts";
 import { looksLikeCredential } from "../../host-watch/core.ts";
 import { RunReport } from "../../src/run-report.ts";
 import { AnswerRefused, HostFailure, PlanRefused, ReplyRefused, UnknownRun } from "./host.ts";
+import { BodyRefused, bodyRefusal } from "./submission.ts";
 import type { RunHostPort } from "./host.ts";
 import { ArmAck, MutationAck, WatchList, WatchRefused, WatchStatus } from "./watch-contract.ts";
 import type { WatchHostPort } from "./watch-contract.ts";
@@ -94,14 +95,14 @@ const opaqueCredential = /[A-Za-z0-9+/_-]{24,}|\beyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-
 // These exact wire constants are known labels, not reflected opaque values.
 const safeLongLabels = new Set(["FleetDirectoryUnconfirmed", "FleetKeyRefreshCoolingDown"]);
 const sensitiveRefusalText = (text: string, token: string) => text.includes(token) || opaqueCredential.test(text) || looksLikeCredential(text);
-const refusalHint = (reported: ReadonlySet<string | undefined>, status: number) => {
+const refusalHint = (reported: ReadonlySet<string | undefined>) => {
   if (reported.has("UnknownRun")) {return "that run ID isn't yours, or doesn't exist";}
   if (reported.has("NotRegistered") || reported.has("UnknownCaller")) {return "make sure your Rat King name is registered (ratking status), then ask peons/desk";}
-  if (reported.has("NotGranted") || status === 403) {return "ask peons/desk to check this caller's capability grant";}
+  if (reported.has("NotGranted")) {return "ask peons/desk to check this caller's capability grant";}
   return "ask peons/desk to check why Mischief could not authenticate this request";
 };
 
-const authRefused = (did: string, status: number, body: unknown, token: string) => {
+const authRefused = (name: string, status: number, body: unknown, token: string) => {
   const decoded = decodeHttpRefusal(body);
   const fields = decoded._tag === "Some" ? decoded.value : {};
   const error = asText(fields.error);
@@ -109,7 +110,7 @@ const authRefused = (did: string, status: number, body: unknown, token: string) 
   // Mischief's capability errors use _tag; its HTTP admission layer also uses code/error.
   const tag = asText(fields._tag) ?? (reason === undefined ? undefined : error);
   const code = typeof fields.code === "number" && Number.isFinite(fields.code) ? String(fields.code) : asText(fields.code);
-  const message = reason ?? error;
+  const message = name === "submitPlan" ? undefined : reason ?? error;
   const labels = [...new Set([tag, code])].filter((label): label is string => label !== undefined && (
     ((label === fields._tag || label === fields.code) && safeLongLabels.has(label))
     || (/^[A-Za-z0-9_.-]{1,40}$/u.test(label) && !sensitiveRefusalText(label, token))
@@ -119,8 +120,8 @@ const authRefused = (did: string, status: number, body: unknown, token: string) 
   }
   const detail = labels.join(": ");
   const preview = detail.length > 300 ? `${detail.slice(0, 299)}…` : detail;
-  const fix = refusalHint(new Set([tag, code, error]), status);
-  return failure(did, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, fix);
+  const fix = refusalHint(new Set([tag, code, error]));
+  return failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, fix);
 };
 
 const signedCapability = (options: LiveOptions) => {
@@ -144,9 +145,15 @@ const signedCapability = (options: LiveOptions) => {
             signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
           }),
       });
-      if (response.status === 401 || response.status === 403) {
+      if (response.status >= 500) {
+        return yield* failure(did, `the worker failed (HTTP ${response.status})`, "check Mischief worker health and retry the same call");
+      }
+      if (response.status === 401 || response.status === 403 || response.status === 413) {
         const refusalBody = yield* Effect.tryPromise(async (): Promise<unknown> => await response.json()).pipe(Effect.orElseSucceed(() => null));
-        return yield* authRefused(did, response.status, refusalBody, token);
+        const refused = name === "submitPlan" ? bodyRefusal(response.status, refusalBody) : null;
+        if (refused !== null) {return { body: refused, ok: false, status: response.status };}
+        if (response.status === 413) {return yield* httpRefused(name, response.status);}
+        return yield* authRefused(name, response.status, refusalBody, token);
       }
       const body: unknown = yield* Effect.tryPromise({
         catch: () => failure(did, `the worker returned non-JSON (HTTP ${response.status})`, "check that MISCHIEF_HOST points at a Mischief worker"),
@@ -165,6 +172,7 @@ export const liveRunHost = (options: LiveOptions): RunHostPort => {
     Effect.gen(function* callRunGen() {
       const { body, ok, status } = yield* send(name, input);
       if (!ok) {
+        if (body instanceof BodyRefused) {return yield* body;}
         const declared = decodeDeclared(body);
         if (declared._tag === "Some") {
           const {value} = declared;
