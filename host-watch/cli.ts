@@ -436,12 +436,15 @@ const installUnits = async (host: Host, def: Definition, cli: string) => {
 
 // ---------- mail ----------
 
+const replyNotice = (signer: string, owner: string) => signer === owner ? "" :
+  `Automatic alarm from your own watch. No reply needed: a reply would go to ${signer}, not to you or the watch.\n\n`;
+
 /** One `ratking send`. Every value goes as --flag=value so a leading "-" (a markdown list) is never read as a flag. */
-export const sendArgv = (ratking: string, delivery: Delivery, mail: Mail) => [
+export const sendArgv = (ratking: string, delivery: Delivery, mail: Mail, owner: string) => [
   ratking, "send", `--as=${delivery.signer}`, `--to=${delivery.to}`,
   ...delivery.cc.map((name) => `--cc=${name}`), ...(delivery.cc.length > 0 ? ["--cc-on-purpose"] : []),
   ...(delivery.quiet ? ["--quiet"] : []),
-  `--summary=${mail.summary}`, `--body=${mail.body}`, "--json",
+  `--summary=${mail.summary}`, `--body=${replyNotice(delivery.signer, owner)}${mail.body}`, "--json",
 ];
 
 /**
@@ -510,10 +513,26 @@ const lostAlarm = async ({ host, def, tick }: Context, state: State, item: Await
   return next;
 };
 
-/** Persist the route skip and its receipt in one rename before logging or sending anything else. */
-const recordSend = async (ctx: Context, state: State, item: Awaiting, stdout: string): Promise<State> => {
+const sendFailed = (result: ExecResult) => result.code !== 0 || result.timedOut;
+
+const recordFailure = async (ctx: Context, state: State, item: Awaiting, result: ExecResult) => {
   const { host, def, tick } = ctx;
-  const receipt = sendReceipt(stdout);
+  tick.stopIfAborted();
+  if (item.ambiguous) {return await lostAlarm(ctx, state, item, "uncertain replacement failed");}
+  const reason = result.timedOut ? "timed out" : `exit ${result.code ?? "by signal"}`;
+  const error = `${reason}: ${(result.stderr || result.stdout).trim().split("\n").slice(-2).join(" ").slice(0, 300)}`.trim();
+  const entry = { ...item, firstDropped: item.firstDropped ?? (!result.timedOut && result.code !== null), lastError: error };
+  const next = { ...state, awaiting: [...(state.awaiting ?? []), entry] };
+  await tick.save(next);
+  await log(host, def.id, { delivery: item.key, error, event: item.attempts === 0 ? "sendFailed" : "replacementFailed", nextAttemptAt: item.nextAttemptAt });
+  return next;
+};
+
+/** Persist the route skip and its receipt or retry in one rename before doing anything else. */
+const recordSend = async (ctx: Context, state: State, item: Awaiting, result: ExecResult): Promise<State> => {
+  if (sendFailed(result)) {return await recordFailure(ctx, state, item, result);}
+  const { host, def, tick } = ctx;
+  const receipt = sendReceipt(result.stdout);
   if (receipt === "admitted") {
     await tick.record(state);
     return state;
@@ -542,17 +561,11 @@ const resend = async (ctx: Context, state: State, item: Awaiting, delivery: Deli
   const reserved = { ...rest, awaiting: [...(rest.awaiting ?? []), attempt] };
   await tick.save(reserved);
   tick.stopIfAborted();
-  const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail), {
+  const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail, def.owner), {
     env: cleanEnv(process.env), signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000,
   });
-  if (result.code !== 0 || result.timedOut) {
-    tick.stopIfAborted();
-    if (item.ambiguous) {return await lostAlarm(ctx, rest, item, "uncertain replacement failed");}
-    await log(host, def.id, { delivery: item.key, event: "replacementFailed", nextAttemptAt: attempt.nextAttemptAt });
-    return reserved;
-  }
-  const next = await recordSend(ctx, rest, attempt, result.stdout);
-  await log(host, def.id, { delivery: item.key, event: "sentAgain", previousId: item.id });
+  const next = await recordSend(ctx, rest, attempt, result);
+  if (!sendFailed(result)) {await log(host, def.id, { delivery: item.key, event: "sentAgain", previousId: item.id });}
   return next;
 };
 
@@ -579,6 +592,10 @@ const reconcile = async (ctx: Context, start: State) => {
     state = { ...state, awaiting: [...awaiting.slice(MAX_LOOKUPS), ...batch] };
     await tick.save(state);
   }
+  // A failed handoff needs no lookup. Include a first retry even behind a full
+  // batch, without jumping ahead of other replacements already due this tick.
+  const first = awaiting.find((item) => item.lastError !== undefined && item.attempts === 0 && item.id === null && !item.ambiguous);
+  if (first !== undefined && !batch.includes(first)) {batch.push(first);}
   for (const item of batch) {
     tick.stopIfAborted();
     const delivery = deliveries(def, item.mail).find((each) => each.key === item.key);
@@ -613,32 +630,24 @@ const reconcile = async (ctx: Context, start: State) => {
   return state;
 };
 
-/** Deliver what is left of the pending mail, saving after each handoff. Returns false on the first failure. */
-const deliverPending = async (host: Host, def: Definition, start: State, tick: Tick): Promise<{ readonly ok: boolean; readonly state: State }> => {
+/** A failed route joins awaiting just like a queued send. Keep handing off the others. */
+const deliverPending = async (host: Host, def: Definition, start: State, tick: Tick) => {
   let state = start;
+  let ok = true;
   const env = cleanEnv(process.env);
-  for (const delivery of state.pending === null ? [] : remaining(def, state.pending)) {
+  for (const delivery of start.pending === null ? [] : remaining(def, start.pending)) {
     if (state.pending === null) {break;}
     tick.stopIfAborted();
-    const result = await host.exec(sendArgv(host.bins.ratking, delivery, state.pending.mail), { env, signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000 });
-    if (result.code === 0 && !result.timedOut) {
-      const { mail, firedAt = new Date(host.now()).toISOString() } = state.pending;
-      state = await recordSend({ def, host, tick }, delivered(state, delivery.key), {
-        ambiguous: false, attempts: 0, deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, nextAttemptAt: 0,
-      }, result.stdout);
-      continue;
-    }
-    // A send we killed is not a failed send.
-    tick.stopIfAborted();
-    const error = `${delivery.to}: ${result.timedOut ? "timed out" : `exit ${result.code ?? "by signal"}`} ${(result.stderr || result.stdout).trim().split("\n").slice(-2).join(" ").slice(0, 300)}`;
-    const failed: State = { ...state, lastSendError: error };
-    await tick.save(failed);
-    await log(host, def.id, { delivery: delivery.key, error, event: "sendFailed" });
-    return { ok: false, state: failed };
+    const { mail, firedAt = new Date(host.now()).toISOString() } = state.pending;
+    const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail, def.owner), { env, signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000 });
+    state = await recordSend({ def, host, tick }, delivered(state, delivery.key), {
+      ambiguous: false, attempts: 0, deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, nextAttemptAt: 0,
+    }, result);
+    if (sendFailed(result)) {ok = false;}
   }
   state = settle(def, state, host.now());
   await tick.save(state);
-  return { ok: true, state };
+  return { ok, state };
 };
 
 // ---------- arm ----------
@@ -891,7 +900,8 @@ export const showListing = ({ watches, others }: Listing) => [
 const awaitingLine = (item: Awaiting) => {
   if (item.id !== null) {return `${item.id} due by ${item.deliverBy}`;}
   if (item.ambiguous) {return "unreadable receipt, one uncertain replacement at most";}
-  return item.nextAttemptAt === 0 ? "retry deferred to next tick" : `retry no earlier than ${new Date(item.nextAttemptAt).toISOString()}`;
+  const retry = item.nextAttemptAt === 0 ? "retry deferred to next tick" : `retry no earlier than ${new Date(item.nextAttemptAt).toISOString()}`;
+  return item.lastError === undefined ? retry : `alarm stuck since ${item.firedAt} · last error: ${item.lastError} · ${retry}`;
 };
 
 export const showStatus = (shown: Awaited<ReturnType<typeof status>>) => [
