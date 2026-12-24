@@ -63,8 +63,24 @@ export interface Delivery {
   readonly quiet: boolean;
 }
 
-/** A mail being delivered: saved before the first send and after each one. */
-export interface Pending { readonly mail: Mail; readonly delivered: readonly string[] }
+// Bound retained bodies and lookup time during an outage. One replacement at most:
+// a missing receipt can duplicate an alarm, but must never start a resend loop.
+export const MAX_AWAITING = 8;
+export const LOOKUP_SECONDS = 3;
+export const GRACE_MS = 120_000;
+
+export interface Awaiting {
+  readonly key: string;
+  // No usable receipt: allow one uncertain retry next tick.
+  readonly id: string | null;
+  readonly deliverBy: string;
+  readonly firedAt: string;
+  readonly mail: Mail;
+  readonly resent: boolean;
+}
+
+/** delivered is the legacy skip list: includes sends now owned by the outbox. */
+export interface Pending { readonly firedAt?: string; readonly mail: Mail; readonly delivered: readonly string[] }
 
 export interface State {
   readonly status: Status;
@@ -74,8 +90,11 @@ export interface State {
   readonly lastOutcome: "match" | "nomatch" | null;
   readonly lastCheck: { readonly at: string; readonly exitCode: number | null; readonly timedOut: boolean; readonly matched: boolean } | null;
   readonly lastFireAt: string | null;
-  /** The mail still being delivered, with the deliveries that already landed. */
+  /** Mail still being handed off, including routes already owned by Rat King. */
   readonly pending: Pending | null;
+  readonly awaiting?: readonly Awaiting[];
+  /** A later successful send cannot clear a lost alarm. */
+  readonly deliveryLoss?: string;
   readonly lastSendError: string | null;
   readonly endedAt: string | null;
 }
@@ -395,10 +414,39 @@ export const armRequestFrom = (raw: unknown): ArmRequest => {
 };
 
 const isMail = (value: unknown): value is Mail => isFields(value) && oneOf(["fire", "expired"])(value.kind) && isString(value.summary) && isString(value.body);
-const isPending = (value: unknown): value is Pending => isFields(value) && isMail(value.mail) && isStrings(value.delivered);
+const isPending = (value: unknown): value is Pending => isFields(value) && isMail(value.mail) && isStrings(value.delivered) && optional(value, "firedAt", isDate);
 const isPositive = (value: unknown) => isNumber(value) && value > 0;
 const isNames = (value: unknown): value is readonly string[] => isStrings(value) && value.every((name) => NAME.test(name));
 const isDate = (value: unknown) => isString(value) && Number.isFinite(Date.parse(value));
+const isAwaiting = (raw: unknown) => Array.isArray(raw) && raw.length <= MAX_AWAITING && raw.every((item: unknown) =>
+  isFields(item) && isString(item.key) && isMail(item.mail) && isDate(item.firedAt) && isDate(item.deliverBy)
+  && (item.id === null || isReceiptId(item.id)) && isBoolean(item.resent));
+
+const isReceiptId = (value: unknown): value is string => isString(value) && /^[a-zA-Z0-9_-]{1,256}$/u.test(value) && !value.startsWith("-");
+
+const documentOf = (text: string): Fields | null => {
+  try {
+    const raw: unknown = JSON.parse(text);
+    return isFields(raw) ? raw : null;
+  } catch {return null;}
+};
+
+export const sendReceipt = (text: string) => {
+  const doc = documentOf(text);
+  if (doc?.command !== "send" || doc.ok !== true) {return null;}
+  const { queued } = doc;
+  if (queued === undefined) {return "admitted";}
+  if (!isFields(queued) || !isReceiptId(queued.id) || !isString(queued.deliverBy) || !isDate(queued.deliverBy)) {return null;}
+  return { deliverBy: queued.deliverBy, id: queued.id };
+};
+
+export const deliveryReceipt = (text: string, id: string) => {
+  const doc = documentOf(text);
+  if (doc?.id !== id || doc.ok === false) {return "unavailable";}
+  if (doc.state === "failed") {return doc.code === "Uncertain" ? "uncertain" : "failed";}
+  return oneOf(["queued", "delivered", "unknown"])(doc.state) ? doc.state : "unavailable";
+};
+
 const isLastCheck = (value: unknown) => isFields(value) && isDate(value.at) && (value.exitCode === null || isNumber(value.exitCode)) && isBoolean(value.timedOut) && isBoolean(value.matched);
 
 /** Stored files are ours, but a hand edit or a newer runner must not be trusted blindly. */
@@ -419,6 +467,7 @@ export const isDefinition = (raw: unknown): raw is Definition => isFields(raw) &
 export const isState = (raw: unknown): raw is State =>
   isFields(raw) && oneOf(["active", "done", "expired", "cancelled"])(raw.status) && isNumber(raw.ticks) && isNumber(raw.fires)
   && (raw.lastOutcome === null || oneOf(["match", "nomatch"])(raw.lastOutcome)) && (raw.pending === null || isPending(raw.pending))
+  && optional(raw, "awaiting", isAwaiting) && optional(raw, "deliveryLoss", isString)
   && (raw.lastFireAt === null || isString(raw.lastFireAt)) && (raw.lastSendError === null || isString(raw.lastSendError))
   && (raw.endedAt === null || isString(raw.endedAt)) && (raw.lastCheck === null || isLastCheck(raw.lastCheck));
 
@@ -496,23 +545,31 @@ export const remaining = (def: Definition, pending: Pending) => deliveries(def, 
 // ---------- one tick ----------
 
 /** A mail starts delivering: saved as pending before the first send. */
-export const queue = (state: State, mail: Mail): State => ({ ...state, pending: { delivered: [], mail } });
+export const queue = (state: State, mail: Mail, now?: number): State => ({
+  ...state, pending: { delivered: [], mail, ...(now === undefined ? {} : { firedAt: new Date(now).toISOString() }) },
+});
 
-/** Record one delivery that landed, so a crash or a later failure never re-sends it. */
+/** Skip this route on restart. Save atomically with its outbox receipt, if any. */
 export const delivered = (state: State, key: string): State =>
   state.pending === null ? state : { ...state, pending: { ...state.pending, delivered: [...state.pending.delivered, key] } };
 
-/** When every delivery of the pending mail has landed, apply what the mail means. */
+// A terminal mail stays pending (all routes skipped) until every outbox id settles.
+// Repeats advance their fire cursor on handoff, independent of late delivery.
+const draining = (def: Definition, state: State) => (state.awaiting?.length ?? 0) > 0
+  && (def.kind === "once" || state.pending?.mail.kind === "expired");
+
+/** Apply the logical fire once, never again on a late receipt. */
 export const settle = (def: Definition, state: State, now: number): State => {
-  if (state.pending === null || remaining(def, state.pending).length > 0) {return state;}
+  if (state.pending === null || remaining(def, state.pending).length > 0 || draining(def, state)) {return state;}
   const at = new Date(now).toISOString();
-  if (state.pending.mail.kind === "expired") {return { ...state, endedAt: at, lastSendError: null, pending: null, status: "expired" };}
-  const next: State = { ...state, fires: state.fires + 1, lastFireAt: at, lastOutcome: "match", lastSendError: null, pending: null };
+  if (state.pending.mail.kind === "expired") {return { ...state, endedAt: at, lastSendError: state.deliveryLoss ?? null, pending: null, status: "expired" };}
+  const next: State = { ...state, fires: state.fires + 1, lastFireAt: state.pending.firedAt ?? at, lastOutcome: "match", lastSendError: state.deliveryLoss ?? null, pending: null };
   return def.kind === "once" ? { ...next, endedAt: at, status: "done" } : next;
 };
 
-/** What a tick does next. Pending mail always goes first: a tick never checks while mail is undelivered. */
+/** Pending handoffs go first. Only terminal watches wait for outbox delivery. */
 export type Plan =
+  | { readonly kind: "wait" }
   | { readonly kind: "stop" }
   | { readonly kind: "deliver" }
   | { readonly kind: "expire"; readonly mail: Mail }
@@ -521,7 +578,10 @@ export type Plan =
 export const plan = (def: Definition, state: State, now: number, host: string): Plan => {
   if (state.status !== "active") {return { kind: "stop" };}
   // A fire mail still pending at expiry is delivered first, then the expiry mail follows.
-  if (state.pending !== null) {return { kind: "deliver" };}
+  if (state.pending !== null) {
+    if (draining(def, state) && remaining(def, state.pending).length === 0) {return { kind: "wait" };}
+    return { kind: "deliver" };
+  }
   if (def.expiresAt !== undefined && now >= Date.parse(def.expiresAt)) {return { kind: "expire", mail: expiryMail(def, state, host, new Date(now).toISOString()) };}
   return { kind: "check" };
 };
@@ -545,8 +605,10 @@ export const decide = (def: Definition, state: State, result: CheckResult | null
 
 /** Seconds each `ratking send` may take, and the unit's start budget built from it. */
 export const SEND_TIMEOUT_SECONDS = 60;
-/** A tick may deliver a leftover mail and then a new one, plus an expiry; give every send its full budget. */
-export const startBudgetSeconds = (def: Definition) => def.checkTimeoutSeconds + 15 + 3 * (def.to.length + def.cc.length + 1) * SEND_TIMEOUT_SECONDS + 60;
+export const KILL_GRACE_SECONDS = 5;
+/** Allow leftover, new and expiry mail, all lookups and one replacement per tick. */
+export const startBudgetSeconds = (def: Definition) => def.checkTimeoutSeconds + 15 + 3 * (def.to.length + def.cc.length + 1) * SEND_TIMEOUT_SECONDS + 60
+  + MAX_AWAITING * (LOOKUP_SECONDS + KILL_GRACE_SECONDS) + SEND_TIMEOUT_SECONDS + KILL_GRACE_SECONDS;
 
 export interface UnitPaths {
   readonly node: string;

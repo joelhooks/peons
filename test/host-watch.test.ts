@@ -10,10 +10,10 @@ import nodePath from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, status } from "../host-watch/cli.ts";
+import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, showStatus, status } from "../host-watch/cli.ts";
 import type { Caller, Exec, ExecResult, Host, Lock } from "../host-watch/cli.ts";
 import {
-  NotAllowedError, RefusedError, armRequestFrom, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
+  MAX_AWAITING, NotAllowedError, RefusedError, armRequestFrom, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
   looksLikeCredential, queue, roundInterval, serviceUnit, settle, timerUnit,
 } from "../host-watch/core.ts";
 import type { ArmRequest, Definition, Mail } from "../host-watch/core.ts";
@@ -28,6 +28,12 @@ const base: ArmRequest = { intervalSeconds: 120, message: "Run your sweep.", own
 const def = (extra: Partial<ArmRequest> = {}) => define({ ...base, ...extra }, T0, "hw-test01");
 const ok = (stdout = ""): ExecResult => ({ code: 0, stderr: "", stdout, timedOut: false });
 const fail = (code: number, stdout = ""): ExecResult => ({ code, stderr: "", stdout, timedOut: false });
+
+const admitted = ok(JSON.stringify({ command: "send", id: "landed", ok: true }));
+const outboxSend = (id = "first") => ok(JSON.stringify({
+  command: "send", ok: true, queued: { deliverBy: new Date(T0 + 60_000).toISOString(), id, outbox: 1, to: base.owner },
+}));
+const lookupResult = (state: string, id = "first", code?: string) => ok(JSON.stringify({ code, id, state }));
 
 const dirs: string[] = [];
 afterEach(async () => {await Promise.all(dirs.splice(0).map(async (dir) => {await rm(dir, { force: true, recursive: true });}));});
@@ -71,7 +77,7 @@ const fake = async (lock: Lock = memoryLock()): Promise<Fake> => {
     calls.push(argv);
     const [command] = argv;
     if (command === "ratking") {
-      const next = sends.shift() ?? ok();
+      const next = sends.shift() ?? admitted;
       if (next instanceof Error) {throw next;}
       return next;
     }
@@ -91,7 +97,7 @@ const modeOf = async (path: string) => {
   const info = await stat(path);
   return info.mode % 0o1000;
 };
-const sendsIn = (f: Fake) => f.calls.filter(([command]) => command === "ratking");
+const sendsIn = (f: Fake) => f.calls.filter(([command, verb]) => command === "ratking" && verb === "send");
 const checksIn = (f: Fake) => f.calls.filter(([command]) => command === "bash");
 const flag = (argv: readonly string[], name: string) => argv.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
 const flags = (argv: readonly string[], name: string) => argv.filter((arg) => arg.startsWith(`${name}=`)).map((arg) => arg.slice(name.length + 1));
@@ -266,7 +272,7 @@ describe("deliveries", () => {
     const [delivery] = deliveries(def({ to: ["switchboard"] }), mail);
     if (delivery === undefined) {throw new Error("no delivery");}
     const argv = sendArgv("ratking", delivery, { body: "- Check dashboard\n- Restart worker\n---", kind: "fire", summary: "-leading dash" });
-    expect(argv).toEqual(["ratking", "send", "--as=switchboard/ea", "--to=switchboard", "--summary=-leading dash", "--body=- Check dashboard\n- Restart worker\n---"]);
+    expect(argv).toEqual(["ratking", "send", "--as=switchboard/ea", "--to=switchboard", "--summary=-leading dash", "--body=- Check dashboard\n- Restart worker\n---", "--json"]);
     expect(argv).not.toContain("--allow-secret");
   });
 });
@@ -295,13 +301,158 @@ describe("schedule and units", () => {
     expect(unit).not.toContain("Environment=PATH");
     expect(unit).toContain("Description=host-watch hw-test01: 50%% done next");
     const budget = Number(/TimeoutStartSec=(?<seconds>\d+)/u.exec(unit)?.groups?.seconds);
-    expect(budget).toBeGreaterThanOrEqual(60 + 3 * 3 * 60);
+    expect(budget).toBeGreaterThanOrEqual(60 + 3 * 3 * 60 + MAX_AWAITING * (3 + 5) + 65);
   });
   it("refuses unit values that would need quoting instead of quoting them", () => {
     expect(() => envFile({ HOSTWATCH_ROOT: "/home/u/$foo" })).toThrow(/quoting/u);
     expect(() => envFile({ TMPDIR: "/tmp/a\nb" })).toThrow(/quoting/u);
     expect(() => serviceUnit(def(), { cli: "/x y/cli.ts", envFile: "/e", node: "/usr/bin/node" })).toThrow(/quoting/u);
     expect(envFile({ PATH: "/home/u/.local/share/mise/shims:/usr/bin", TMPDIR: "/home/u/.cache/host-watch/tmp" })).toBe("PATH=/home/u/.local/share/mise/shims:/usr/bin\nTMPDIR=/home/u/.cache/host-watch/tmp\n");
+  });
+});
+
+const setup = async (options: Partial<ArmRequest> = {}) => {
+  const f = await fake();
+  const id = "hw-outbox";
+  await arm(f.host, { ...base, condition: "c", id, ...options }, OP);
+  return {
+    f, id, read: async () => await loadState(f.host, id),
+    runTick: async (...results: (ExecResult | Error)[]) => {
+      f.sends.push(...results);
+      return await run(f.host, id);
+    },
+    timer: async () => await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-outbox.timer")),
+  };
+};
+
+describe("outbox receipts", () => {
+  it("keeps probing and fires on a new failure while an earlier alarm awaits delivery", async () => {
+    const { f, id, read, runTick } = await setup({ fire: "failure" });
+    f.checks.push(fail(1), fail(1), ok(), fail(1), fail(1));
+    await runTick(outboxSend());
+    expect(showStatus(await status(f.host, id, OP))).toContain("Awaiting delivery:");
+    await runTick(lookupResult("queued"));
+    await runTick(lookupResult("unknown"));
+    await runTick(lookupResult("queued"), outboxSend("second"));
+    const state = await read();
+    expect(state?.awaiting?.map((item) => item.id)).toEqual(["first", "second"]);
+    await runTick(lookupResult("delivered"), lookupResult("delivered", "second"));
+    expect(await read()).toMatchObject({ awaiting: [], fires: 2, ticks: 5 });
+    expect(sendsIn(f)).toHaveLength(2);
+  });
+
+  it.each(["Rejected", "NotAttempted", "Uncertain"])("replaces only the dropped route after %s", async (code) => {
+    const { f, id, read, runTick } = await setup({ to: ["fleet/desk", "switchboard"] });
+    await runTick(admitted, outboxSend());
+    f.clock.now += 30_000;
+    await runTick(lookupResult("failed", "first", code), admitted);
+    await runTick();
+    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>fleet/desk", "switchboard/ea>switchboard", "switchboard/ea>switchboard"]);
+    const body = flag(sendsIn(f).at(-1) ?? [], "--body");
+    expect(body).toContain(`First fired ${new Date(T0).toISOString()}`);
+    expect(body).toContain(code === "Uncertain" ? "may also have arrived" : "was dropped");
+    const shown = await status(f.host, id, OP);
+    expect(shown.log.join(" ")).toContain("sentAgain");
+    expect(await read()).toMatchObject({ awaiting: [], fires: 1 });
+  });
+
+  it.each([lookupResult("queued"), lookupResult("unknown"), fail(2, "unknown command"), lookupResult("delivered", "wrong")])("waits through grace for %j", async (result) => {
+    const { f, read, runTick } = await setup();
+    await runTick(outboxSend());
+    f.clock.now += 179_999;
+    await runTick(result);
+    expect(sendsIn(f)).toHaveLength(1);
+    f.clock.now += 2;
+    await runTick(result, admitted);
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(await read()).toMatchObject({ awaiting: [], ticks: 3 });
+  });
+
+  it("holds expiry open even if only the earlier fire is queued", async () => {
+    const { f, read, runTick, timer } = await setup({ timeoutSeconds: 60 });
+    await runTick(outboxSend());
+    f.clock.now += 61_000;
+    expect(await runTick(lookupResult("queued"), admitted)).toBe("awaiting");
+    expect(await timer()).toBe(true);
+    expect(await runTick(lookupResult("delivered"))).toBe("expired");
+    expect(await timer()).toBe(false);
+    expect(await read()).toMatchObject({ status: "expired", ticks: 1 });
+    expect(sendsIn(f)).toHaveLength(2);
+  });
+
+  it("cancel abandons tracking without another lookup or resend", async () => {
+    const { f, id, runTick, timer } = await setup({ kind: "once" });
+    await runTick(outboxSend());
+    await cancel(f.host, id, OP);
+    expect(await runTick()).toBe("stopped");
+    expect(await timer()).toBe(false);
+    expect(f.calls.filter(([command]) => command === "ratking")).toHaveLength(1);
+  });
+
+  it("does not repeat a saved handoff when a later send crashes before saving", async () => {
+    const { f, read, runTick } = await setup({ to: ["fleet/desk", "switchboard"] });
+    await expect(runTick(outboxSend(), new Error("crash"))).rejects.toThrow("crash");
+    expect(await read()).toMatchObject({ awaiting: [{ id: "first", key: "switchboard/ea>fleet/desk" }] });
+    await runTick(lookupResult("queued"), admitted);
+    await runTick(lookupResult("delivered"));
+    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>fleet/desk", "switchboard/ea>switchboard", "switchboard/ea>switchboard"]);
+  });
+
+  it("spends the replacement before a crash between send and save", async () => {
+    const { f, read, runTick } = await setup();
+    await runTick(outboxSend());
+    await expect(runTick(lookupResult("failed"), new Error("crash"))).rejects.toThrow("crash");
+    await runTick(lookupResult("failed"));
+    expect(sendsIn(f)).toHaveLength(2);
+    const state = await read();
+    expect(state?.lastSendError).toContain("resend limit");
+  });
+
+  it("retries unreadable success only once and surfaces the loss", async () => {
+    const { f, read, runTick } = await setup();
+    await runTick(ok("oops"));
+    await runTick(ok("oops"));
+    await runTick();
+    expect(sendsIn(f)).toHaveLength(2);
+    const state = await read();
+    expect(state?.lastSendError).toContain("unreadable");
+  });
+
+  it("bounds queued replacements and logs exhaustion even after a new fire", async () => {
+    const { f, id, read, runTick } = await setup({ dedupe: false });
+    await runTick(outboxSend());
+    await runTick(lookupResult("failed"), outboxSend("retry"), admitted);
+    await runTick(lookupResult("failed", "retry"), admitted);
+    expect(sendsIn(f)).toHaveLength(4);
+    const state = await read();
+    expect(state?.lastSendError).toContain("resend limit");
+    const shown = await status(f.host, id, OP);
+    expect(shown.log.join(" ")).toContain("deliveryLimit");
+  });
+
+  it("defers a second replacement but keeps checking", async () => {
+    const { f, id, read, runTick } = await setup({ to: ["switchboard", "fleet/desk"] });
+    await runTick(outboxSend(), outboxSend("second"));
+    await runTick(lookupResult("failed"), admitted, lookupResult("failed", "second"));
+    expect(await read()).toMatchObject({ awaiting: [{ id: "second" }], ticks: 2 });
+    const shown = await status(f.host, id, OP);
+    expect(shown.log.join(" ")).toContain("resendDeferred");
+    await runTick(lookupResult("failed", "second"), admitted);
+    expect(await read()).toMatchObject({ awaiting: [], ticks: 3 });
+    expect(sendsIn(f).map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>fleet/desk", "switchboard/ea>switchboard", "switchboard/ea>fleet/desk"]);
+  });
+
+  it("bounds awaiting bodies and reports overflow", async () => {
+    const { f, id, read, runTick } = await setup({ dedupe: false });
+    const full = Array.from({ length: MAX_AWAITING }, (_, index) => ({
+      deliverBy: new Date(T0 + 60_000).toISOString(), firedAt: new Date(T0).toISOString(), id: String(index),
+      key: "peons/desk>switchboard/ea", mail: { body: "alarm", kind: "fire", summary: "test" }, resent: false,
+    }));
+    await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...initialState, awaiting: full }));
+    await runTick(...full.map((item) => lookupResult("queued", item.id)), outboxSend("extra"));
+    const state = await read();
+    expect(state?.awaiting).toHaveLength(MAX_AWAITING);
+    expect(state?.lastSendError).toContain("awaiting limit");
   });
 });
 
@@ -337,7 +488,7 @@ describe("runner", () => {
   it("retries only the recipients a partial failure missed, and counts one fire", async () => {
     const f = await fake();
     await arm(f.host, { ...base, condition: "c", id: "hw-partial", to: ["switchboard", "fleet/desk", "switchboard/ea"] }, OP);
-    f.sends.push(ok(), fail(1));
+    f.sends.push(admitted, fail(1));
     expect(await run(f.host, "hw-partial")).toBe("sendFailed");
     await expect(loadState(f.host, "hw-partial")).resolves.toMatchObject({ pending: { delivered: ["switchboard/ea>switchboard"] } });
     expect(await run(f.host, "hw-partial")).toBe("fired");
@@ -350,7 +501,7 @@ describe("runner", () => {
   it("keeps a delivery that landed before a crash, so the next tick does not re-send it", async () => {
     const f = await fake();
     await arm(f.host, { ...base, condition: "c", id: "hw-crash01", to: ["switchboard", "fleet/desk"] }, OP);
-    f.sends.push(ok(), new Error("killed by TimeoutStartSec"));
+    f.sends.push(admitted, new Error("killed by TimeoutStartSec"));
     await expect(run(f.host, "hw-crash01")).rejects.toThrow(/killed/u);
     await expect(loadState(f.host, "hw-crash01")).resolves.toMatchObject({ pending: { delivered: ["switchboard/ea>switchboard"] } });
     expect(await run(f.host, "hw-crash01")).toBe("fired");
@@ -701,6 +852,7 @@ describe("stored files and units", () => {
       expect(isDefinition({ ...good, ...bad }), JSON.stringify(bad)).toBe(false);
     }
     expect(isState({ ...initialState, lastCheck: {} })).toBe(false);
+    expect(isState({ ...initialState, awaiting: [{ id: "missing-mail" }] })).toBe(false);
     expect(isState({ ...initialState, lastCheck: { at: "2026-12-06T15:00:00Z", exitCode: 0, matched: true, timedOut: false } })).toBe(true);
   });
 
@@ -743,11 +895,11 @@ describe("stored files and units", () => {
   });
 });
 
-const cliSetup = async () => {
+const cliSetup = async (reply = `echo '${admitted.stdout}'`) => {
   const dir = await tempDir();
   const ratking = nodePath.join(dir, "fake-ratking");
   const sent = nodePath.join(dir, "sent.log");
-  await writeFile(ratking, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\0' "$arg"; done >> "${sent}"\nprintf '\\001' >> "${sent}"\n`);
+  await writeFile(ratking, `#!/bin/sh\nfor arg in "$@"; do printf '%s\\0' "$arg"; done >> "${sent}"\nprintf '\\001' >> "${sent}"\n${reply}\n`);
   await chmod(ratking, 0o755);
   return {
     env: { HOSTWATCH_INSTALL_BASE: nodePath.join(dir, "share"), HOSTWATCH_NODE: process.execPath, HOSTWATCH_RATKING: ratking, HOSTWATCH_ROOT: nodePath.join(dir, "state"), HOSTWATCH_SYSTEMCTL: "/bin/true", HOSTWATCH_UNIT_DIR: nodePath.join(dir, "units") },
@@ -771,6 +923,30 @@ const mails = async (sent: string) => {
 describe("cli end to end", () => {
   const cli = nodePath.resolve("host-watch/cli.ts");
   const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive([process.execPath, cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+
+  it("keeps a once timer until the fake binary confirms late delivery", async () => {
+    const { env, sent } = await cliSetup(`case "$1" in
+      send) echo '${outboxSend().stdout}' ;;
+      delivery) echo '${lookupResult("delivered").stdout}' ;;
+    esac`);
+    const request = JSON.stringify({ ...base, id: "hw-late", kind: "once" });
+    const armed = await runCli(["arm", "--request", request], operator(env));
+    expect(armed.code).toBe(0);
+    const first = await runCli(["run", "hw-late"], env);
+    expect(first.stdout).toContain("awaiting");
+    const timer = nodePath.join(env.HOSTWATCH_UNIT_DIR, "hostwatch-hw-late.timer");
+    expect(await exists(timer)).toBe(true);
+    const second = await runCli(["run", "hw-late"], env);
+    expect(second.stdout).toContain("fired");
+    expect(await exists(timer)).toBe(false);
+    const calls = await mails(sent);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("--json");
+    expect(calls[1]?.split("\0")).toEqual(["delivery", "first", "--as", "peons/desk", "--json", ""]);
+    const shown = await runCli(["status", "hw-late"], operator(env));
+    expect(shown.stdout).toContain("queued");
+    expect(shown.stdout).toContain("landedLate");
+  });
 
   it("arms from an operator shell, runs a tick, and passes a markdown body through ratking intact", async () => {
     const { env, sent } = await cliSetup();

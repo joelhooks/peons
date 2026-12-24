@@ -21,10 +21,11 @@ import nodePath from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
+  GRACE_MS, KILL_GRACE_SECONDS, LOOKUP_SECONDS, MAX_AWAITING, deliveries, deliveryReceipt, sendReceipt,
   NotAllowedError, PRIVILEGED, RefusedError, armRequestFrom, checkArgv, decide, define, delivered, envFile, initialState, isDefinition, isState,
   mayActAs, migrateState, plan, queue, randomId, remaining, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
 } from "./core.ts";
-import type { ArmRequest, CheckResult, Definition, Delivery, Mail, State } from "./core.ts";
+import type { ArmRequest, Awaiting, CheckResult, Definition, Delivery, Mail, State } from "./core.ts";
 
 export interface ExecResult { readonly code: number | null; readonly timedOut: boolean; readonly stdout: string; readonly stderr: string }
 export interface ExecOptions {
@@ -165,7 +166,7 @@ export const execLive: Exec = async (argv, options = {}) => await new Promise((r
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
     timedOut = true;
     killGroup("SIGTERM");
-    fallback = setTimeout(() => {killGroup("SIGKILL");}, 5000).unref();
+    fallback = setTimeout(() => {killGroup("SIGKILL");}, KILL_GRACE_SECONDS * 1000).unref();
   }, options.timeoutMs);
   const done = (result: ExecResult) => {
     clearTimeout(timer);
@@ -440,7 +441,7 @@ export const sendArgv = (ratking: string, delivery: Delivery, mail: Mail) => [
   ratking, "send", `--as=${delivery.signer}`, `--to=${delivery.to}`,
   ...delivery.cc.map((name) => `--cc=${name}`), ...(delivery.cc.length > 0 ? ["--cc-on-purpose"] : []),
   ...(delivery.quiet ? ["--quiet"] : []),
-  `--summary=${mail.summary}`, `--body=${mail.body}`,
+  `--summary=${mail.summary}`, `--body=${mail.body}`, "--json",
 ];
 
 /**
@@ -469,10 +470,12 @@ const tickOf = (host: Host, id: string, held: Held): Tick => {
     record: async (state) => {
       if (held.lost.aborted) {throw stopped(id, held.lost);}
       await saveState(host, id, state);
+      if (held.lost.aborted) {throw stopped(id, held.lost);}
     },
     save: async (state) => {
       stopIfAborted();
       await saveState(host, id, state);
+      stopIfAborted();
     },
     signal,
     stopIfAborted,
@@ -485,7 +488,104 @@ const stopIfLost = (id: string, held: Held, caller?: AbortSignal) => {
   if (signal.aborted) {throw stopped(id, signal);}
 };
 
-/** Deliver what is left of the pending mail, saving after each landed send. Returns false on the first failure. */
+const lookupArgv = (ratking: string, id: string, signer: string) => [ratking, "delivery", id, "--as", signer, "--json"];
+
+interface Context { readonly host: Host; readonly def: Definition; readonly tick: Tick }
+
+const lookup = async ({ host, tick }: Context, item: Awaiting, delivery: Delivery) => {
+  if (item.id === null) {return "uncertain";}
+  const result = await host.exec(lookupArgv(host.bins.ratking, item.id, delivery.signer), {
+    env: cleanEnv(process.env), signal: tick.signal, timeoutMs: LOOKUP_SECONDS * 1000,
+  }).catch(() => null);
+  tick.stopIfAborted();
+  if (result?.code !== 0 || result.timedOut) {return "unavailable";}
+  return deliveryReceipt(result.stdout, item.id);
+};
+
+const lostAlarm = async ({ host, def, tick }: Context, state: State, item: Awaiting, why: string) => {
+  const error = `${item.key} fired ${item.firedAt}: ${why}; delivery unconfirmed`;
+  const next = { ...state, deliveryLoss: error, lastSendError: error };
+  await tick.record(next);
+  await log(host, def.id, { delivery: item.key, error, event: "deliveryLimit", id: item.id });
+  return next;
+};
+
+/** Persist the route skip and its receipt in one rename before logging or sending anything else. */
+const recordSend = async (ctx: Context, state: State, item: Awaiting, stdout: string): Promise<State> => {
+  const { host, def, tick } = ctx;
+  const receipt = sendReceipt(stdout);
+  if (receipt === "admitted") {
+    await tick.record(state);
+    return state;
+  }
+  if (receipt === null && item.resent) {return await lostAlarm(ctx, state, item, "unreadable resend receipt; resend limit reached");}
+  const awaiting = state.awaiting ?? [];
+  const entry = receipt === null ? item : { ...item, ...receipt };
+  if (awaiting.length >= MAX_AWAITING) {return await lostAlarm(ctx, state, entry, "awaiting limit reached");}
+  const next = { ...state, awaiting: [...awaiting, entry] };
+  await tick.record(next);
+  await log(host, def.id, { deliverBy: entry.deliverBy, delivery: entry.key, event: receipt === null ? "unreadableReceipt" : "queued", id: entry.id });
+  return next;
+};
+
+const without = (state: State, item: Awaiting): State => ({ ...state, awaiting: state.awaiting?.filter((each) => each !== item) ?? [] });
+
+const resend = async (ctx: Context, state: State, item: Awaiting, delivery: Delivery, dropped: boolean) => {
+  const { host, def, tick } = ctx;
+  const note = dropped ? "the first copy was dropped" : "the first copy may also have arrived";
+  const mail = { ...item.mail, body: `${item.mail.body}\nFirst fired ${item.firedAt}; ${note}.` };
+  // Spend the retry before starting it. A crash after send but before its receipt
+  // must surface as an unconfirmed alarm, not cause another replacement.
+  await tick.save({ ...state, awaiting: state.awaiting?.map((each) => each === item ? { ...item, resent: true } : each) ?? [] });
+  tick.stopIfAborted();
+  const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail), {
+    env: cleanEnv(process.env), signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000,
+  });
+  const rest = without(state, item);
+  if (result.code !== 0 || result.timedOut) {
+    tick.stopIfAborted();
+    return await lostAlarm(ctx, rest, item, "replacement failed; resend limit reached");
+  }
+  const next = await recordSend(ctx, rest, { ...item, mail, resent: true }, result.stdout);
+  await log(host, def.id, { delivery: item.key, event: "sentAgain", previousId: item.id });
+  return next;
+};
+
+const reconcile = async (ctx: Context, start: State) => {
+  const { host, def, tick } = ctx;
+  let state = start;
+  let replaced = false;
+  // Snapshot only: a replacement queued this tick is first checked next tick.
+  for (const item of start.awaiting ?? []) {
+    tick.stopIfAborted();
+    const delivery = deliveries(def, item.mail).find((each) => each.key === item.key);
+    if (delivery === undefined) {
+      state = await lostAlarm(ctx, without(state, item), item, "route no longer exists");
+      continue;
+    }
+    const outcome = await lookup(ctx, item, delivery);
+    if (outcome === "delivered") {
+      state = without(state, item);
+      await tick.record(state);
+      await log(host, def.id, { delivery: item.key, event: "landedLate", id: item.id });
+      continue;
+    }
+    if (outcome === "unavailable") {await log(host, def.id, { event: "lookupUnavailable", id: item.id });}
+    if (outcome !== "failed" && outcome !== "uncertain" && host.now() < Date.parse(item.deliverBy) + GRACE_MS) {continue;}
+    if (item.resent) {
+      state = await lostAlarm(ctx, without(state, item), item, "resend limit reached");
+    } else if (replaced) {
+      // Don't let a backlog of slow sends starve a minute probe.
+      await log(host, def.id, { delivery: item.key, event: "resendDeferred", id: item.id });
+    } else {
+      state = await resend(ctx, state, item, delivery, outcome === "failed");
+      replaced = true;
+    }
+  }
+  return state;
+};
+
+/** Deliver what is left of the pending mail, saving after each handoff. Returns false on the first failure. */
 const deliverPending = async (host: Host, def: Definition, start: State, tick: Tick): Promise<{ readonly ok: boolean; readonly state: State }> => {
   let state = start;
   const env = cleanEnv(process.env);
@@ -494,8 +594,10 @@ const deliverPending = async (host: Host, def: Definition, start: State, tick: T
     tick.stopIfAborted();
     const result = await host.exec(sendArgv(host.bins.ratking, delivery, state.pending.mail), { env, signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000 });
     if (result.code === 0 && !result.timedOut) {
-      state = delivered(state, delivery.key);
-      await tick.record(state);
+      const { mail, firedAt = new Date(host.now()).toISOString() } = state.pending;
+      state = await recordSend({ def, host, tick }, delivered(state, delivery.key), {
+        deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, resent: false,
+      }, result.stdout);
       continue;
     }
     // A send we killed is not a failed send.
@@ -575,27 +677,31 @@ const runCheck = async (host: Host, def: Definition, signal: AbortSignal): Promi
   return { exitCode: result.code, output: [result.stdout, result.stderr].filter((part) => part.trim() !== "").join("\n"), timedOut: result.timedOut };
 };
 
-export type TickOutcome = "missing" | "busy" | "stopped" | "expired" | "checked" | "fired" | "sendFailed";
+export type TickOutcome = "awaiting" | "missing" | "busy" | "stopped" | "expired" | "checked" | "fired" | "sendFailed";
 
 const finished = (state: State): TickOutcome => (state.status === "expired" ? "expired" : "fired");
 
 /** The tick's loop, under the lock. Pending mail always goes first; a tick that delivered mail does not also check. */
 const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOutcome> => {
   let state = (await loadState(host, def.id)) ?? initialState;
+  if (state.status === "active") {state = await reconcile({ def, host, tick }, state);}
   let deliveredThisTick = false;
   for (let step = 0; step < 6; step += 1) {
+    tick.stopIfAborted();
     const next = plan(def, state, host.now(), host.hostname);
+    if (next.kind === "wait") {return "awaiting";}
     if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id, { fromOwnTick: true }); return deliveredThisTick ? finished(state) : "stopped";}
     if (next.kind === "deliver") {
       const done = await deliverPending(host, def, state, tick);
       ({ state } = done);
       if (!done.ok) {return "sendFailed";}
+      if (state.pending !== null) {return "awaiting";}
       deliveredThisTick = true;
       await log(host, def.id, { event: state.status === "expired" ? "expired" : "fired" });
       continue;
     }
     if (next.kind === "expire") {
-      state = queue(state, next.mail);
+      state = queue(state, next.mail, host.now());
       await tick.save(state);
       continue;
     }
@@ -604,7 +710,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     // A check killed by our own shutdown or a lost lock is not an outcome.
     tick.stopIfAborted();
     const decided = decide(def, state, result, host.hostname, host.now());
-    state = decided.mail === null ? decided.state : queue(decided.state, decided.mail);
+    state = decided.mail === null ? decided.state : queue(decided.state, decided.mail, host.now());
     await tick.save(state);
     if (decided.mail === null) {
       await log(host, def.id, { event: "checked", mailed: false, ...(result === null ? {} : { exitCode: result.exitCode, timedOut: result.timedOut }) });
@@ -659,7 +765,7 @@ export const cancel = async (host: Host, id: string, caller: Caller, signal?: Ab
   const held = await lockForChange(host, def, "cancel", signal);
   try {
     const state = (await loadState(host, id)) ?? initialState;
-    const next: State = state.status === "active" ? { ...state, endedAt: new Date(host.now()).toISOString(), status: "cancelled" } : state;
+    const next: State = state.status === "active" ? { ...state, awaiting: [], endedAt: new Date(host.now()).toISOString(), status: "cancelled" } : state;
     stopIfLost(id, held, signal);
     await saveState(host, id, next);
     await removeUnits(host, id);
@@ -751,7 +857,8 @@ export const showStatus = (shown: Awaited<ReturnType<typeof status>>) => [
   showEntry(shown),
   `Condition: ${shown.definition.condition ?? "none (plain cadence)"}`,
   `Ticks: ${shown.state.ticks} · last check: ${shown.state.lastCheck === null ? "none yet" : `${shown.state.lastCheck.at} exit ${shown.state.lastCheck.exitCode ?? "signal"}${shown.state.lastCheck.timedOut ? " (timed out)" : ""} ${shown.state.lastCheck.matched ? "matched" : "no match"}`}`,
-  `Last fire: ${shown.state.lastFireAt ?? "never"}${shown.state.pending === null ? "" : ` · a mail is pending (${shown.state.pending.delivered.length} delivered)`}${shown.state.lastSendError === null ? "" : ` · last send error: ${shown.state.lastSendError}`}`,
+  `Last fire: ${shown.state.lastFireAt ?? "never"}${shown.state.pending === null ? "" : ` · a mail is pending (${shown.state.pending.delivered.length} handed off)`}${shown.state.lastSendError === null ? "" : ` · last send error: ${shown.state.lastSendError}`}`,
+  ...(shown.state.awaiting ?? []).map((item) => `Awaiting delivery: ${item.key} fired ${item.firedAt} · ${item.id === null ? "unreadable receipt, retry next tick" : `${item.id} due by ${item.deliverBy}`}`),
   `Timer: ${shown.timer.ActiveState ?? "unknown"} · next ${present(shown.timer.NextElapseUSecRealtime) ? shown.timer.NextElapseUSecRealtime : "none"} · last ${present(shown.timer.LastTriggerUSec) ? shown.timer.LastTriggerUSec : "never"}`,
   "Log:",
   ...shown.log,
