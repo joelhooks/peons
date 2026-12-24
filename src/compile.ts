@@ -108,7 +108,7 @@ const modelRefused = (tool: string, why: string, accepted: string, fix: string) 
 });
 
 interface ModelSelection {
-  readonly checkout?: boolean;
+  readonly checkout?: Pick<typeof Checkout.Type, "repo">;
   readonly gatewayOnly?: boolean;
   readonly model?: string;
   readonly tool: string;
@@ -123,7 +123,7 @@ const deepSeekRoute = (resolved: Resolved, { checkout, tool, workType }: ModelSe
   if (!SKIM_WORK_TYPES.has(requested)) {
     return modelRefused(tool, `DeepSeek cannot run work type ${JSON.stringify(requested)}; it is not for bug-finding, review, judging or councils`, "a skim, research, scan or gather profile", `call ${tool} with workType: "skim" for gathering, or select a non-DeepSeek route for this work`);
   }
-  if (checkout === true) {
+  if (checkout !== undefined) {
     return modelRefused(tool, "DeepSeek on opencode-go has no workspace path and cannot read a checkout", "evidence in docs instead of checkout", `call ${tool} without checkout or base and pass the source evidence in docs`);
   }
   return routeWithProfile(resolved, { model: DEEPSEEK_ALIAS, thinking: "low" });
@@ -131,11 +131,34 @@ const deepSeekRoute = (resolved: Resolved, { checkout, tool, workType }: ModelSe
 
 interface TemplateModel {
   readonly spec: Pick<LoadedTemplate["spec"], "kind" | "template" | "version"> & {
-    readonly profile: { readonly model: string };
+    readonly profile: { readonly model: string; readonly thinking?: string };
   };
 }
 
-const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { model, tool }: ModelSelection): Prompt | undefined => {
+// The desk applies this policy to mounted checkouts, not diffs passed as docs.
+const opusOnly = new Set<string>([
+  // Joel, 2026-12-02: "i do NOT want drovr on sol"
+  "badass-courses/drovr",
+]);
+
+// Mischief apps/workspace-bridge/src/protocol.ts peonModelOf, not the broader gateway list.
+const isWorkspaceOpus = (model: string) => model === "opus" || model === "claude-opus-5-5";
+const workspaceAccepts = (repo: string, model: string) =>
+  isWorkspaceOpus(model) || (!opusOnly.has(repo.toLowerCase()) && (model === "sol" || model === "gpt-6.1-sol"));
+
+const workspaceModels = (repo: string) => opusOnly.has(repo.toLowerCase()) ? `only opus for checkout ${repo}` : "sol or opus for a checkout";
+
+const checkoutProfile = (resolved: Resolved, profile: typeof Profile.Type, mapped: string, repo: string, options: ModelSelection) => {
+  const accepted = workspaceAccepts(repo, mapped);
+  if (!accepted && options.model !== undefined) {
+    return modelRefused(options.tool, `the workspace does not accept ${mapped} for checkout ${repo}`, workspaceModels(repo), `call ${options.tool} with model: "opus", or drop model`);
+  }
+  const model = accepted ? mapped : "opus";
+  const thinking = isWorkspaceOpus(model) && profile.thinking === "max" ? "xhigh" : profile.thinking;
+  return routeWithProfile(resolved, { ...profile, model, thinking });
+};
+
+const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { checkout, model, tool }: ModelSelection): Prompt | undefined => {
   const { spec } = loaded;
   const named = nameOf(spec.template, spec.version);
   if (isDeepSeek(gatewayAlias(spec.profile.model))) {
@@ -143,6 +166,9 @@ const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { 
   }
   if ((model !== undefined && isDeepSeek(gatewayAlias(model))) || resolved?.concept === "skim") {
     return modelRefused(tool, `DeepSeek/skim is for read-only gathering, not template ${named} (kind ${spec.kind}); templates pin their model`, "a pinned template without a model override, or a read-only profile", `call ${tool} with the template and no model override for a verdict, or use a read-only profile with docs to gather evidence`);
+  }
+  if (checkout !== undefined && (!workspaceAccepts(checkout.repo, spec.profile.model) || (isWorkspaceOpus(spec.profile.model) && spec.profile.thinking === "max"))) {
+    return modelRefused(tool, `template ${named} pins ${spec.profile.model} at ${spec.profile.thinking ?? "default"} thinking, which is not allowed for checkout ${checkout.repo}`, `${workspaceModels(checkout.repo)} (Opus thinking up to xhigh)`, `call ${tool} with an opus template at xhigh or lower, or use a workType profile with model: "opus"`);
   }
   if (model !== undefined && model !== spec.profile.model) {
     return modelRefused(tool, `template ${named} pins model ${spec.profile.model}, and the job asked for ${model}`, "the template's pinned model", `drop model and call ${tool} again, or use a workType profile instead of the template`);
@@ -158,6 +184,7 @@ export const selectModel = (resolved: Resolved | null, loaded: TemplateModel | n
   const selected = model ?? profile.model;
   const mapped = gatewayAlias(selected);
   if (isDeepSeek(mapped)) {return deepSeekRoute(resolved, options);}
+  if (options.checkout !== undefined) {return checkoutProfile(resolved, profile, mapped, options.checkout.repo, options);}
   if (gatewayOnly !== true) {return routeWithProfile(resolved, { ...profile, model: selected });}
   return GATEWAY_MODELS.some((name) => name === mapped)
     ? routeWithProfile(resolved, { ...profile, model: mapped })

@@ -33,7 +33,7 @@ const Input = {
 };
 
 const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus"), Type.Literal("deepseek")], {
-  description: 'Override a workType profile. Use "deepseek" only for read-only gathering, with evidence in docs.',
+  description: 'Override a workType profile. Checkouts accept sol or opus (drovr: opus only); unsupported defaults use opus. Template pins never change. Use "deepseek" only for read-only gathering, with evidence in docs.',
 }));
 
 const ResearchTools = Type.Optional(Type.Array(Type.String({ enum: [...RESEARCH_TOOLS] }), {
