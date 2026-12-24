@@ -24,6 +24,8 @@ it.each([
   expect(out.isError).toBe(true);
   expect(out.text.split("\n")).toHaveLength(4);
   expect(out.text).toContain(field);
+  expect(out.text).toContain('tools.bash({ command: "cat <file>" })');
+  expect(out.text).toContain("truncated");
   expect(out.text).toMatch(/only lines 1 to 1598 of 2437.*\nAccepted: .*\nFix: .*offset=1599.*limit.*wc -c.*remove.*notice/iu);
   expect(JSON.stringify(out)).not.toContain("private evidence");
   expect(fake.calls.inspect).toEqual([]);
@@ -42,7 +44,16 @@ it.each([
   const out = await run(toolsWith(fake.host).peon_run({ brief: line, workType }));
   expect(out.text).toMatch(/^CutEvidence:/u);
   expect(out.text).not.toContain("private");
+  if (line.startsWith("[Line") || line.startsWith("[Showing last")) {
+    expect(out.text.split("\n")[2]).toMatch(/fetch line [34] with bash/u);
+    expect(out.text).not.toContain("offset=1");
+  }
   expect(fake.calls.submit).toEqual([]);
+});
+
+it.each(["[1234567890 more lines in file. Use offset=2 to continue.]", notice.replace("2437", "1234567890"), "[Showing last 50.0KB of line 1234567890 (line is 90.1KB). Full output: path]", "[Line 3 is 1234567890.1MB, exceeds 50.0KB limit. Use bash: sed -n '3p' path | head -c 51200]"])("ignores an oversized numeric field in %s", async (line) => {
+  const out = await run(toolsWith(fakeHost().host).peon_run({ brief: line, workType }));
+  expect(out.isError, out.text).toBe(false);
 });
 
 it("accepts a quoted notice and an intentional excerpt without its notice", async () => {

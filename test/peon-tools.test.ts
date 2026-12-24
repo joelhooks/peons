@@ -37,6 +37,9 @@ const plansHash = async (peonTools?: "off", explicit?: readonly string[]) => {
   ] }));
   expect(swarm.isError, swarm.text).toBe(false);
   expect(submissions).toHaveLength(5);
+  // #297 changes only the research checkout from Luna to Opus.
+  const workspace = submissions.find(({ plan }) => plan.defaults.agent.workspace !== undefined);
+  expect(workspace?.plan.defaults.agent.model).toBe("opus");
   return sha256(JSON.stringify(submissions.map((body) => JSON.stringify(body)).toSorted()));
 };
 
@@ -56,8 +59,8 @@ const expectGrants = (plan: MischiefSubmission | undefined, names: readonly stri
 };
 
 describe("peon research tools", () => {
-  it.each([undefined, "off"] as const)("keeps pre-feature submit bytes (9855fb8) with peonTools=%s", async (peonTools) => {
-    const before = "2cf0e2b4d162491115f3f3c1228dcae9dfb0214763fba76933bd6d0423db5932";
+  it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
+    const before = "541875cb96797e97e56aa3a451c673e26ccf1ea03d5d1e73e41c79dfbd955c93";
     expect(await plansHash(peonTools)).toBe(before);
     expect(await plansHash(peonTools, ["web_fetch"])).toBe(before);
     expect(await plansHash(peonTools, [])).toBe(before);

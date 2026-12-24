@@ -11,13 +11,13 @@ import { DESK, catalog, fakeHost, forAll, memoryFiles, run } from "./support.ts"
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const checkouts = {
   "bad-repo": { repo: "drovr", sha: SHA },
-  "bad-sha": { repo: "badass-courses/drovr", sha: "0123456" },
-  good: { repo: "badass-courses/drovr", sha: SHA },
+  "bad-sha": { repo: "example/project", sha: "0123456" },
+  good: { repo: "example/project", sha: SHA },
   none: undefined,
 } as const;
 const jobs = {
   scan: { workType: "scan" },
-  template: { docs: { evidence: "slice" }, peon: "fix-ask@2" },
+  template: { docs: { subject: "slice" }, peon: "fix-review@1" },
   work: { workType: "work" },
 } as const;
 
