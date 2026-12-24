@@ -184,22 +184,34 @@ describe("live run host", () => {
     expect(out.text).not.toContain(reflected.slice(0, 6));
   });
 
+  const markers = "This submission could not be checked for credentials because it has private-key BEGIN or END markers near text that could be a key, or has too many markers to check. If it holds a key, pass the key's secret-store name instead. If it only mentions markers, write them without their dashes and retry.";
+  const limit = "This submission could not be checked for credentials. Send a smaller JSON object and retry.";
+  const acceptedBody = "a JSON submission small enough to check, with secret-store names instead of credentials";
+  const split = "split the evidence into smaller requests and retry";
+  const credential = "this brief carries a credential; pass its secret-store name instead";
+  const tooLarge = "Directory requests may carry at most 12345 bytes. Send a smaller JSON body and retry.";
   it.each([
-    [403, "FleetCredentialScanLimit", "This submission could not be checked for credentials. Send a smaller JSON object and retry.", "smaller"],
-    [403, "FleetSubmissionRefused", "this brief carries a credential; pass its secret-store name instead", "secret-store"],
-    [413, "FleetBodyTooLarge", "Directory requests may carry at most 12345 bytes. Send a smaller JSON body and retry.", "smaller"],
-  ] as const)("isolates a %s %s and explains it on both tools", async (status, error, message, fix) => {
+    [403, "FleetCredentialScanLimit", "key markers", markers, markers,
+      "a JSON submission with secret-store names instead of keys and private-key markers written without dashes",
+      "if the submission holds a key, pass its secret-store name instead; if it only mentions markers, write them without their dashes and retry"],
+    [403, "FleetCredentialScanLimit", "old limit", limit, limit, acceptedBody, split],
+    [403, "FleetCredentialScanLimit", "missing message", undefined, limit, acceptedBody, split],
+    [403, "FleetCredentialScanLimit", "unknown message", `${markers} private evidence`, limit, acceptedBody, split],
+    [403, "FleetSubmissionRefused", "credential", credential, credential, acceptedBody, "replace the credential with its secret-store name and retry"],
+    [413, "FleetBodyTooLarge", "body size", tooLarge, tooLarge, acceptedBody, "send a smaller JSON body and retry"],
+  ] as const)("isolates a %s %s on both tools: %s", async (status, error, _name, message, why, accepted, fix) => {
     const { fake, swarm, tools } = await failingJob(async () => await jsonResponse({ error, message }, status));
     const single = await Effect.runPromise(tools.peon_run({ brief: "private brief", runId: "batch-2", workType: "scan" }));
     expect(single.isError).toBe(true);
-    expect(single.text).toContain(message);
-    expect(single.text.split("\n")[2]).toContain(fix);
+    expect(single.text).toContain(why);
     expect(single.text).not.toContain("grant");
+    expect(single.text.split("\n").slice(1, 3)).toEqual([`Accepted: ${accepted}`, `Fix: ${fix}`]);
     const out = await swarm();
     expect(out.isError, out.text).toBe(false);
     const { results } = Schema.decodeUnknownSync(Schema.Struct({ results: Schema.Array(Schema.Unknown) }))(out.data);
-    expect(results[2]).toMatchObject({ runId: "batch-2", tag: error, type: "peon.refused" });
-    expect(out.text).toContain(message);
+    expect(results[2]).toMatchObject({ accepted, fix, runId: "batch-2", tag: error, type: "peon.refused" });
+    expect(out.text).toContain(why);
+    expect(JSON.stringify([single, out])).not.toContain("private evidence");
     expect(out.text).not.toContain("private brief");
     expect(fake.calls.submit).toHaveLength(15);
   });
