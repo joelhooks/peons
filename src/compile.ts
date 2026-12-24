@@ -1,9 +1,10 @@
 // A peon request becomes one Mischief plan, with one compiler per shape. A {profile} route compiles
 // here: one think step on the route's model and thinking, with the request's input seeded as docs and
-// writes naming the artifact doc. A {peon} route or a template target compiles through
+// writes naming the artifact doc; a run granted research tools seeds no docs and carries its brief in
+// the prompt instead (inlineBrief). A {peon} route or a template target compiles through
 // think-template.ts (Brains's), whose output must decode as a Mischief plan exactly as emitted. Either
-// way the route is frozen at compile: the plan carries the profile, and the peon-frozen doc carries the
-// route record, so a resumed run never switches models and a record rebuilds from the run alone. Compile is pure and byte-deterministic: no clock, no random ids,
+// way the route is frozen at compile: the plan carries the profile, and the peon-frozen doc (or, with no
+// docs, the plan's goal) carries the route record, so a resumed run never switches models and a record rebuilds from the run alone. Compile is pure and byte-deterministic: no clock, no random ids,
 // and every record it builds is keyed in sorted order, so a resubmit under the same runId is the same
 // body.
 //
@@ -12,7 +13,7 @@
 // validatePlan stays the authority: this copy catches what a plan author can fix before submit.
 import { createHash } from "node:crypto";
 
-import { Result, Schema, SchemaIssue } from "effect";
+import { Option, Result, Schema, SchemaIssue } from "effect";
 
 import { Checkout, PeonRefused, PeonRequest, Profile, RESEARCH_TOOLS, Route as RecordRoute, TemplateRef, WORKSPACE_TOOLS } from "./contract.ts";
 import type { ResearchTool } from "./contract.ts";
@@ -466,6 +467,8 @@ export interface Compiled {
   readonly plan: MischiefSubmission;
   readonly docs: Readonly<Record<string, Schema.Json>>;
   readonly frozen: Frozen;
+  // One line for the caller about research tools this run doesn't get.
+  readonly note?: string;
 }
 
 // One Mischief run id scheme for every shape: think-template.ts's, scoped to (desk, runId).
@@ -526,6 +529,22 @@ const inputDocs = (input: PeonRequest["input"]): { docs: Record<string, Schema.J
 export const parseJson: (text: string) => Schema.Json = Schema.decodeSync(Schema.fromJsonString(Schema.Json));
 
 const frozenDoc = (frozen: Frozen): Schema.Json => parseJson(canonical(frozen));
+
+// A run with no docs keeps its frozen record in the plan's goal, under the human line. Mischief never
+// sends a plan's goal to a model; readRun returns it.
+const goalWith = (line: string | undefined, frozen: Frozen) => `${line ?? ""}\n${canonical(frozen)}`;
+
+const decodeGoalRecord = Schema.decodeUnknownOption(Schema.fromJsonString(Frozen));
+
+// The peon-frozen doc a goal holds, or undefined unless it decodes and names this very run: peon_run
+// ids hash (desk, runId), and v2 leaves freeze the Mischief id itself.
+export const frozenInGoal = (goal: string | undefined, id: string): Schema.Json | undefined => {
+  const at = goal?.indexOf("\n") ?? -1;
+  const decoded = goal === undefined || at === -1 ? Option.none() : decodeGoalRecord(goal.slice(at + 1));
+  if (Option.isNone(decoded)) {return undefined;}
+  const { desk, runId } = decoded.value;
+  return runId === id || mischiefRunId(desk, runId) === id ? frozenDoc(decoded.value) : undefined;
+};
 
 // A {profile} route: one think step on the route's model and thinking, with no template.
 export const compilePeonPlan = (request: PeonRequest, resolved: Resolved): Compiled | Prompt => {
@@ -635,12 +654,12 @@ export const compileThink = (request: PeonRequest, resolved: Resolved | null, lo
 const workspaceNote = ({ repo, sha }: typeof Checkout.Type) =>
   `\n\nWorkspace: a read-only checkout of ${repo} at ${sha} is mounted at /work, with no .git and no node_modules. Use read, grep, find, ls and bash there. /work is read-only; use /tmp (256 MB, discarded) for scratch.`;
 
-const thinkWithWorkspace = (states: MischiefSubmission["machine"]["states"], checkout: typeof Checkout.Type): MischiefSubmission["machine"]["states"] =>
+const mapPrompts = (states: MischiefSubmission["machine"]["states"], edit: (text: string) => string): MischiefSubmission["machine"]["states"] =>
   Object.fromEntries(Object.entries(states).map(([name, node]): [string, StateNode] => {
     if (isFinal(node)) {return [name, node];}
-    if (isCompound(node)) {return [name, { ...node, states: thinkWithWorkspace(node.states, checkout) }];}
+    if (isCompound(node)) {return [name, { ...node, states: mapPrompts(node.states, edit) }];}
     const { step } = node.meta;
-    return [name, step.kind === "think" ? { ...node, meta: { ...node.meta, step: { ...step, prompt: `${step.prompt}${workspaceNote(checkout)}` } } } : node];
+    return [name, step.kind === "think" ? { ...node, meta: { ...node.meta, step: { ...step, prompt: edit(step.prompt) } } } : node];
   }));
 
 // A checkout turns every think step into a peon in a read-only container at the pinned sha, with the fixed shell tools.
@@ -648,7 +667,7 @@ export const withCheckout = (plan: MischiefSubmission, checkout: typeof Checkout
   ...plan,
   defaults: { ...plan.defaults, agent: { ...plan.defaults.agent, tools: [...WORKSPACE_TOOLS], workspace: checkout } },
   envelope: { ...plan.envelope, tools: [...new Set([...(plan.envelope.tools ?? []), ...WORKSPACE_TOOLS])] },
-  machine: { ...plan.machine, states: thinkWithWorkspace(plan.machine.states, checkout) },
+  machine: { ...plan.machine, states: mapPrompts(plan.machine.states, (text) => `${text}${workspaceNote(checkout)}`) },
 });
 
 const compileBare = (request: PeonRequest, resolved: Resolved | null, loaded: LoadedTemplate | null): Compiled | Prompt => {
@@ -712,17 +731,58 @@ const withResearch = (compiled: Compiled, tools: readonly (typeof ResearchTool.T
   };
 };
 
+// Mischief drops research tools from any run submitted with docs, whoever wrote them, so private text
+// can't reach a search query (admitResearch in mischief packages/core/src/runs/session.ts). Only a run
+// that can be submitted with no docs may be promised them.
+type ResearchSource = { readonly brief: string } | { readonly why: string; readonly inlinable: boolean };
+
+const researchSource = ({ input }: PeonRequest, loaded: LoadedTemplate | null): ResearchSource => {
+  if (input.kind === "event") {return { inlinable: false, why: "an event is submitted as a doc" };}
+  if (Object.keys(input.docs).length > 0) {return { inlinable: false, why: "the caller attached docs" };}
+  if (loaded !== null) {return { inlinable: false, why: "a template seeds its own docs" };}
+  // Inlined, Mischief would fill the brief's own text as a template.
+  return docRefs(input.text).length > 0 ? { inlinable: true, why: "the brief holds {{docs.<name>}} text, so it has to be submitted as a doc" } : { brief: input.text };
+};
+
+const withheldNote = (why: string) => `Research tools: none. ${why[0]?.toUpperCase() ?? ""}${why.slice(1)}, and Mischief withholds web and GitHub tools from any run with docs.`;
+
+const researchRefused = (tools: readonly string[], why: string) =>
+  prompt({
+    accepted: "research tools with a plain brief: no docs, event or template",
+    debug: "read researchSource in src/compile.ts, and admitResearch in Mischief packages/core/src/runs/session.ts",
+    did: `asked for research tools (${tools.join(", ")})`,
+    fix: "run the research first without docs, then pass its findings as a doc to a second run without tools",
+    tag: "ResearchRefused",
+    why: `${why}, and Mischief withholds web and GitHub tools from any run with docs, so private text can't reach a search query`,
+  });
+
+// The brief goes where Mischief would have put the peon-input doc, so the model reads the same words.
+const inlineBrief = (compiled: Compiled, brief: string): Compiled => {
+  const { frozen, plan } = compiled;
+  const states = mapPrompts(plan.machine.states, (text) => text.replaceAll(`{{docs.${INPUT_DOC}}}`, () => brief));
+  return { ...compiled, docs: {}, plan: { ...plan, goal: goalWith(plan.goal, frozen), machine: { ...plan.machine, states } } };
+};
+
 // One compiler per shape: {profile} routes here, templates through think-template.ts; a checkout wraps either.
 export const compileRun = (request: PeonRequest, resolved: Resolved | null, loaded: LoadedTemplate | null, grants: ResearchGrants = {}): Compiled | Prompt => {
   // Without /work such a peon has nothing to grep, and an empty search would read as dead code.
   if (loaded?.spec.workspace === "checkout" && request.checkout === undefined) {
     return compileRefused(`${loaded.spec.template}@${loaded.spec.version} reads the checkout at /work, and the request has none`, "a request with checkout { repo, sha }", "add checkout { repo, sha } to the job and export PEONS_CHECKOUT=on on the desk");
   }
-  const compiled = compileBare(request, resolved, loaded);
+  let compiled = compileBare(request, resolved, loaded);
   if (compiled instanceof Prompt) {return compiled;}
   const tools = researchToolsFor(request.target.kind === "work-type" ? request.target.workType : undefined, grants);
   const { checkout } = request;
   if (checkout === undefined && tools.length === 0) {return compiled;}
+  if (checkout === undefined) {
+    const source = researchSource(request, loaded);
+    if ("why" in source) {
+      return grants.tools !== undefined && !source.inlinable ? researchRefused(tools, source.why) : { ...compiled, note: withheldNote(source.why) };
+    }
+    compiled = inlineBrief(compiled, source.brief);
+  } else if (tools.length > 0) {
+    compiled = { ...compiled, note: withheldNote("a checkout run is submitted with its brief as a doc") };
+  }
   let { plan } = compiled;
   if (tools.length > 0) {
     const withTools = withResearch(compiled, tools, checkout);

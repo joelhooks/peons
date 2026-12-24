@@ -65,10 +65,21 @@ In the Dec 10, 2026 bake-off (64 blind pairs judged by Sol), DeepSeek scored 3.7
 
 The route is provisional and needs Mischief's OpenCode Go provider enabled. It uses DeepSeek V4.1 Flash at `low`, the lowest supported reasoning level; the gateway drops `medium`. The provider cannot mount a workspace. Pass source evidence in `docs`, not `checkout`.
 
+#### Research tools and docs
+
+Mischief withholds research tools from any run submitted with docs, so private text in a doc can't reach a search query. That includes docs Peons writes itself. So:
+
+- A research run on a `{profile}` route with a plain brief submits no docs. Its brief goes straight into the prompt, and its frozen record goes in the plan's `goal`, which Mischief never sends to a model. When a report has no `peon-frozen` doc, the tools fetch the record with `readRun`. A caller that Mischief grants `inspectRun` but not `readRun` gets the same `FrozenRouteMissing` refusal as for a run with no record.
+- With caller docs, an event or a template, default tools are dropped and the result says so. Tools named in `tools` are refused before anything is submitted. Run the research first without docs, then pass its findings as a doc to a second run.
+- A brief that holds `{{docs.<name>}}` text is submitted as a doc, without research tools, because Mischief would fill it in as a template.
+- A checkout job still plans a separate evidence step before the shell-only one, but it seeds docs, so that step gets no web or GitHub tools. The result says so.
+
+#### Host, identity and desk name
+
 The run tools need a host, an identity and a desk name. A fleet desk needs no env beyond its `RATKING_NAME`:
 
 - `MISCHIEF_HOST`: the worker origin, like `http://host:port/`. When it's unset, the tools read `mischiefHost` from `~/.config/peons/config.json` (`PEONS_CONFIG` overrides the path). The address is private: it lives in that machine file, never in this repo.
-- `peonTools` in the same config defaults to `"off"`. Set it to `"on"` only when the selected Mischief worker has `MISCHIEF_PEON_TOOLS=on`. With it on, `peon_run` and `peon_swarm` grant read-only web and GitHub tools to research, gather, scan, investigation and skim jobs by default. `tools: []` opts out; a nonempty `tools` list replaces the defaults. With it off, no live tools are granted, even when requested. A job with both a checkout and research grants gathers public evidence in a separate step before the shell-only checkout step.
+- `researchTools` in the same config is `"on"` or `"off"`, and defaults to `"off"`. Set it to `"on"` only when the selected Mischief worker has `MISCHIEF_PEON_TOOLS=on`. With it on, `peon_run` and `peon_swarm` grant read-only web and GitHub tools to research, gather, scan and skim jobs by default. `tools: []` opts out; a nonempty `tools` list replaces the defaults. With it off, no live tools are granted, even when requested. Only a plain brief gets the tools; see [Research tools and docs](#research-tools-and-docs). The older `peonTools` key is ignored: Pis still running older code read it, and they submit docs that make Mischief withhold the tools.
 - `PEONS_IDENTITY_SECRET`: the agent-secrets name of the desk's Rat King identity. Every call is signed with that identity's DID. When it's unset, it follows Lockjaw's fleet naming, `rat_king_fleet_agent_<project>.<row>_identity`, from the desk name.
 - `PEONS_DESK`: the desk's Rat King name. When it's unset, the tools fall back to `RATKING_NAME`.
 

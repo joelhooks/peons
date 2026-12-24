@@ -13,7 +13,7 @@ import { Effect, Result, Schema } from "effect";
 
 import { Prompt, prompt } from "../../src/compile.ts";
 import { looksLikeCredential } from "../../host-watch/core.ts";
-import { RunReport } from "../../src/run-report.ts";
+import { RunRecord, RunReport } from "../../src/run-report.ts";
 import { AnswerRefused, HostFailure, PlanRefused, ReplyRefused, UnknownRun } from "./host.ts";
 import { BodyRefused, bodyRefusal } from "./submission.ts";
 import type { RunHostPort } from "./host.ts";
@@ -71,6 +71,7 @@ const Declared = Schema.Union([
 ]);
 const decodeDeclared = Schema.decodeUnknownOption(Declared);
 const decodeReport = Schema.decodeUnknownResult(RunReport);
+const decodeRecord = Schema.decodeUnknownResult(RunRecord);
 
 export interface LiveOptions {
   readonly endpoint: string;
@@ -120,8 +121,9 @@ const authRefused = (name: string, status: number, body: unknown, token: string)
   }
   const detail = labels.join(": ");
   const preview = detail.length > 300 ? `${detail.slice(0, 299)}…` : detail;
-  const fix = refusalHint(new Set([tag, code, error]));
-  return failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, fix);
+  const reported = new Set([tag, code, error]);
+  const { message: text } = failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, refusalHint(reported));
+  return new HostFailure({ message: text, ...(status === 403 && reported.has("NotGranted") ? { notGranted: true } : {}) });
 };
 
 const signedCapability = (options: LiveOptions) => {
@@ -168,8 +170,8 @@ const httpRefused = (name: string, status: number) =>
 
 export const liveRunHost = (options: LiveOptions): RunHostPort => {
   const send = signedCapability(options);
-  const call = (name: "submitPlan" | "inspectRun" | "deliverReply" | "answerRun" | "abortRun", input: unknown) =>
-    Effect.gen(function* callRunGen() {
+  const answered = (name: "submitPlan" | "inspectRun" | "readRun" | "deliverReply" | "answerRun" | "abortRun", input: unknown) =>
+    Effect.gen(function* answeredGen() {
       const { body, ok, status } = yield* send(name, input);
       if (!ok) {
         if (body instanceof BodyRefused) {return yield* body;}
@@ -183,6 +185,11 @@ export const liveRunHost = (options: LiveOptions): RunHostPort => {
         }
         return yield* httpRefused(name, status);
       }
+      return body;
+    });
+  const call = (name: Exclude<Parameters<typeof answered>[0], "readRun">, input: unknown) =>
+    Effect.gen(function* callRunGen() {
+      const body = yield* answered(name, input);
       const report = decodeReport(body);
       if (Result.isFailure(report)) {return yield* failure(`called Mischief ${name}`, "the worker answered outside the RunReport schema", "check the worker and peons pins");}
       return report.success;
@@ -194,6 +201,13 @@ export const liveRunHost = (options: LiveOptions): RunHostPort => {
     deliver: (line) =>
       call("deliverReply", line).pipe(Effect.catchTags({ AnswerRefused: unexpected("deliverReply"), PlanRefused: unexpected("deliverReply"), UnknownRun: (unknown) => Effect.fail(new ReplyRefused({ reason: `run ${unknown.runId} is unknown`, replyTo: line.replyTo })) })),
     inspect: (runId) => call("inspectRun", { runId }).pipe(Effect.catchTags({ AnswerRefused: unexpected("inspectRun"), PlanRefused: unexpected("inspectRun"), ReplyRefused: unexpected("inspectRun") })),
+    read: (runId) => answered("readRun", { runId }).pipe(
+      Effect.catchTags({ AnswerRefused: unexpected("readRun"), PlanRefused: unexpected("readRun"), ReplyRefused: unexpected("readRun") }),
+      Effect.flatMap((body) => {
+        const record = decodeRecord(body);
+        return Result.isSuccess(record) ? Effect.succeed(record.success) : Effect.fail(failure("called Mischief readRun", "the worker answered outside the RunRecord schema", "check the worker and peons pins"));
+      }),
+    ),
     submit: (runId, plan, docs) => call("submitPlan", { docs, plan, runId }).pipe(Effect.catchTags({ AnswerRefused: unexpected("submitPlan"), ReplyRefused: unexpected("submitPlan"), UnknownRun: unexpected("submitPlan") })),
   };
 };
@@ -233,7 +247,7 @@ export interface LiveEnv {
 // An explicit env value always wins.
 export interface FleetConfig {
   readonly mischiefHost?: string;
-  readonly peonTools?: "on" | "off";
+  readonly researchTools?: "on" | "off";
 }
 
 export const identitySecretOf = (desk: string | undefined): string | undefined =>

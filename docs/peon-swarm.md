@@ -1,6 +1,6 @@
 # Wide read-only swarms
 
-`peon_swarm` accepts up to **512 jobs when every job resolves to OpenCode Go DeepSeek**. Use `workType: "skim"`, or `model: "deepseek"` on a read-only `skim`, `research`, `scan`, or `gather` profile. Pass source evidence as `docs`; DeepSeek cannot mount a checkout. Use it to gather, locate, extract, or summarize, not for bug-finding, review, verdicts, councils, or customer copy.
+`peon_swarm` accepts up to **512 jobs when every job resolves to OpenCode Go DeepSeek**. Use `workType: "skim"`, or `model: "deepseek"` on a read-only `skim`, `research`, `scan`, or `gather` profile. Pass source evidence as `docs`; DeepSeek cannot mount a checkout. A job with `docs` gets no web or GitHub tools, so gather live evidence in a first swarm of plain briefs. Use it to gather, locate, extract, or summarize, not for bug-finding, review, verdicts, councils, or customer copy.
 
 Any other mix caps at **64 jobs** because Sol, Opus, and Luna share cliproxy with interactive agents. The cap applies to `briefs` and `jobs` combined, after job fields override shared defaults. The workflow v2 map limit is separate and still 64 leaves.
 

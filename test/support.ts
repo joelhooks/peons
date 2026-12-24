@@ -9,9 +9,10 @@ import { Effect, Schema } from "effect";
 import * as Arbitrary from "effect/Arbitrary";
 
 import { CatalogEntry } from "../src/contract.ts";
-import { canonical, prompt } from "../src/compile.ts";
+import { canonical, parseJson, prompt } from "../src/compile.ts";
 import type { MischiefSubmission } from "../src/compile.ts";
 import { RoutingTable } from "../src/routing.ts";
+import { RunRecord } from "../src/run-report.ts";
 import type { ReplyLine, RunReport } from "../src/run-report.ts";
 import { COMPILER, ThinkTemplate, canonical as templateCanonical } from "../src/think-template.ts";
 import type { LoadedTemplate } from "../src/think-template.ts";
@@ -83,14 +84,14 @@ export const bool = Arbitrary.schema(Schema.Boolean);
 export interface FakeHost {
   readonly host: RunHostPort;
   readonly runs: Map<string, { body: string; report: RunReport }>;
-  readonly calls: { abort: { runId: string; supersededBy: string | undefined; reason: string }[]; submit: string[]; charges: string[]; inspect: string[]; deliver: ReplyLine[]; answer: { runId: string; reply: string }[] };
+  readonly calls: { abort: { runId: string; supersededBy: string | undefined; reason: string }[]; submit: string[]; charges: string[]; inspect: string[]; read: string[]; deliver: ReplyLine[]; answer: { runId: string; reply: string }[] };
   readonly resume: (runId: string) => void;
   readonly patch: (runId: string, change: Partial<RunReport>) => void;
 }
 
 export const fakeHost = (): FakeHost => {
   const runs = new Map<string, { body: string; report: RunReport }>();
-  const calls: FakeHost["calls"] = { abort: [], answer: [], charges: [], deliver: [], inspect: [], submit: [] };
+  const calls: FakeHost["calls"] = { abort: [], answer: [], charges: [], deliver: [], inspect: [], read: [], submit: [] };
   // Match Mischief terminalStatuses: stuck and envelope-exceeded are resumable halts.
   const terminal = new Set(["done", "amendment-refused", "aborted", "failed"]);
   const host: RunHostPort = {
@@ -126,6 +127,12 @@ export const fakeHost = (): FakeHost => {
         calls.inspect.push(runId);
         const run = runs.get(runId);
         return run === undefined ? Effect.fail(new UnknownRun({ runId })) : Effect.succeed(run.report);
+      }),
+    read: (runId) =>
+      Effect.suspend(() => {
+        calls.read.push(runId);
+        const run = runs.get(runId);
+        return run === undefined ? Effect.fail(new UnknownRun({ runId })) : Schema.decodeUnknownEffect(RunRecord)({ plan: parseJson(run.body) }).pipe(Effect.orDie);
       }),
     submit: (runId: string, plan: MischiefSubmission, docs) =>
       Effect.suspend(() => {
