@@ -28,6 +28,7 @@ import { requiresOf } from "../../src/think-template.ts";
 import type { LoadedTemplate } from "../../src/think-template.ts";
 import type { Catalog } from "./catalog.ts";
 import { BodyRefused, isBodyError } from "./submission.ts";
+import { recordedHost } from "./host.ts";
 import type { RunHostPort } from "./host.ts";
 import { observersFor, reportingHost } from "./fleet-issue.ts";
 import type { Reporter } from "./fleet-issue.ts";
@@ -279,6 +280,15 @@ const swarmPreview = (results: readonly (PeonRunResult | null)[], runIds: readon
   return { counts, lines };
 };
 
+// One line per distinct note, however many jobs share it.
+const swarmNotes = (notes: readonly (string | undefined)[]) => {
+  const counts = new Map<string, number>();
+  for (const note of notes) {
+    if (note !== undefined) {counts.set(note, (counts.get(note) ?? 0) + 1);}
+  }
+  return [...counts].map(([note, count]) => `${count} of ${notes.length} jobs · ${note}`);
+};
+
 // Check the submitted machine, including all paths and branch steps. Only deterministic
 // routing and DeepSeek thinks qualify; judges, sketches and external calls cannot prove that.
 const isDeepSeekPlan = (plan: MischiefSubmission): boolean => {
@@ -516,7 +526,7 @@ export const makeTools = (deps: ToolDeps) => {
   };
   // Every host call a tool makes goes through the reporting wrapper, named for that tool.
   const { reporter } = deps;
-  const hostFor = (tool: string) => (reporter === undefined ? deps.host : deps.host.pipe(Effect.map((host) => reportingHost(host, observersFor(reporter, tool)))));
+  const hostFor = (tool: string) => deps.host.pipe(Effect.map((host) => (reporter === undefined ? recordedHost(host) : reportingHost(recordedHost(host), observersFor(reporter, tool)))));
 
   const peon_catalog = (raw: unknown) =>
     params("peon_catalog", Schema.Struct({}), "{}")(raw ?? {}).pipe(
@@ -596,7 +606,9 @@ export const makeTools = (deps: ToolDeps) => {
       if ("refused" in prepared) {return prepared.refused;}
       const host = yield* hostFor("peon_run");
       const result = yield* submitOnce(host, prepared.compiled, prepared.request, prepared.refusedName, prepared.route);
-      return output(result, { mischiefRunId: prepared.compiled.runId });
+      const { note, runId } = prepared.compiled;
+      const out = output(result, { mischiefRunId: runId, ...(note === undefined ? {} : { note }) });
+      return note === undefined || out.isError ? out : { ...out, text: `${out.text}\n${note}` };
     }).pipe(finish("peon_run"));
 
   const prepareSwarmInput = (raw: unknown) => Effect.gen(function* prepareSwarmInputGen() {
@@ -679,7 +691,8 @@ export const makeTools = (deps: ToolDeps) => {
       const runIds = jobs.map(({ runId }) => runId);
       const { counts, lines } = swarmPreview(results, runIds, false);
       const summary = wide ? `${results.length} peons · ${swarmSummary(counts)}` : `${results.length} peons`;
-      return { data: { ...(wide ? { counts } : {}), results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${summary}`, ...lines, `Watch it with peon_status({ swarmId: "${swarmId}" }).`].join("\n") };
+      const notes = swarmNotes(ready.map(({ compiled }) => compiled.note));
+      return { data: { ...(wide ? { counts } : {}), ...(notes.length === 0 ? {} : { notes }), results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${summary}`, ...lines, ...notes, `Watch it with peon_status({ swarmId: "${swarmId}" }).`].join("\n") };
     }).pipe(finish("peon_swarm"));
 
   const inspected = (tool: string, runId: string) =>

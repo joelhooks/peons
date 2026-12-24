@@ -44,7 +44,8 @@ const plansHash = async (peonTools?: "off", explicit?: readonly string[]) => {
 };
 
 const allTools = ["web_search", "web_fetch", "github_search", "github_read"];
-const defaultWorkTypes = new Set(["research", "gather", "scan", "investigation", "skim"]);
+// investigation defaults to tools too, but its template needs caller docs, and Mischief withholds tools from those.
+const grantedWorkTypes = new Set(["research", "gather", "scan", "skim"]);
 
 const thinkAgent = (plan: MischiefSubmission) => {
   const node = plan.machine.states[plan.machine.initial];
@@ -79,7 +80,7 @@ describe("peon research tools", () => {
     const { submissions, tools } = fixture(peonTools);
     const result = await run(tools.peon_run({ ...job, docs: docs[workType] ?? {}, workType, ...override }));
     expect(result.isError, result.text).toBe(false);
-    const expected = peonTools === "on" && defaultWorkTypes.has(workType) ? allTools : [];
+    const expected = peonTools === "on" && grantedWorkTypes.has(workType) ? allTools : [];
     expectGrants(submissions[0]?.plan, expected);
   });
 
@@ -122,10 +123,10 @@ describe("peon research tools", () => {
     const result = await run(tools.peon_swarm({ jobs: [
       { ...job, model: "sol", runId: "opt-in", workType: "bugfix" },
       { ...job, runId: "opt-out", tools: [] },
-      { brief: "Review the diff.", docs: { subject: "diff" }, peon: "change-review@1", runId: "judge-opt-in", tools: ["github_read"] },
+      { ...job, runId: "own-list", tools: ["github_read"] },
     ], tools: ["web_fetch"] }));
     expect(result.isError, result.text).toBe(false);
-    const expected = { "judge-opt-in": ["github_read"], "opt-in": ["web_fetch"], "opt-out": [] };
+    const expected = { "opt-in": ["web_fetch"], "opt-out": [], "own-list": ["github_read"] };
     for (const [runId, names] of Object.entries(expected)) {
       const submission = submissions.find((entry) => entry.runId === mischiefRunId(DESK, runId));
       expectGrants(submission?.plan, names);
@@ -163,7 +164,7 @@ describe("peon research tools", () => {
   });
 
   it.each([
-    { message: `Needs tool github_read. Grant it with tools: ["github_read"] (only when this host's peon tools are on) or pass the evidence as docs.`, refusal: { _tag: "NeedsTool", tool: "github_read" }, tag: "NeedsTool" },
+    { message: `Needs tool github_read. Grant it with tools: ["github_read"] (only when this host's peon tools are on, and with no docs attached) or pass the evidence as docs.`, refusal: { _tag: "NeedsTool", tool: "github_read" }, tag: "NeedsTool" },
     { message: 'refusal: {"_tag":"UnfamiliarRefusal","reason":"check the worker"}', refusal: { _tag: "UnfamiliarRefusal", reason: "check the worker" }, tag: "step-failed" },
     { message: 'refusal: {"_tag":"NeedsTool","tool":"future_tool"}', refusal: { _tag: "NeedsTool", tool: "future_tool" }, tag: "step-failed" },
   ])("shows $refusal in status and read without rejecting the report", async ({ message, refusal, tag }) => {

@@ -37,7 +37,7 @@ const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("
 }));
 
 const ResearchTools = Type.Optional(Type.Array(Type.String({ enum: [...RESEARCH_TOOLS] }), {
-  description: "Explicit read-only tool grants when peonTools is on, replacing route defaults. [] grants none.",
+  description: "Explicit read-only tool grants when peonTools is on, replacing route defaults. [] grants none. Refused with docs, an event or a template; run the research first, then pass its findings as a doc to a second run.",
 }));
 
 const RunJob = Type.Object({
@@ -51,7 +51,7 @@ const RunJob = Type.Object({
   tools: ResearchTools,
 });
 
-const TOOL_ACCESS = "When peon tools are on, research, gather, scan, investigation and skim can search and fetch the web and search and read GitHub (read-only). Other peons use your docs unless you grant tools; checkout jobs use shell tools in the workspace and gather web or GitHub evidence in a separate step. Missing required tools return NeedsTool.";
+const TOOL_ACCESS = "When peon tools are on, research, gather, scan and skim can search and fetch the web and search and read GitHub (read-only), and tools: [...] grants the same to another workType. Only a plain brief gets them: with docs, an event, a template or a checkout, the host withholds them, and the result says so. So research first without docs, then pass the findings as a doc to a second run. Checkout jobs use shell tools in the workspace. Missing required tools return NeedsTool.";
 
 const PEON_TOOLS = ["peon_catalog", "peon_run", "peon_swarm", "peon_status", "peon_read", "peon_answer", "peon_verify", "workflow_define", "workflow_run"];
 
@@ -307,7 +307,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { openWorldHint: true, readOnlyHint: true },
-    description: "Inspect a peon or workflow run: its record (running, done, blocked, failed, refused), Mischief state, transitions, token line and doc sizes. Never doc contents. Swarm status makes one inspect call per run (512 for a full wide swarm); poll a wide swarm every minute or so, not in a tight loop.",
+    description: "Inspect a peon or workflow run: its record (running, done, blocked, failed, refused), Mischief state, transitions, token line and doc sizes. Never doc contents. Swarm status makes one inspect call per run, and a second read for a run submitted without docs (up to 1,024 calls for a full wide swarm); poll a wide swarm every minute or so, not in a tight loop.",
     execute: execute("peon_status"),
     label: "Peon status",
     name: "peon_status",

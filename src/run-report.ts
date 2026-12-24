@@ -1,6 +1,7 @@
 // A Mischief run report becomes the contract's result for the desk that asked: a running handle or
 // exactly one record. A blocked record is an ask waiting for a reply (choices []), or a judge
-// escalation waiting for answerRun (choices are its options). The route, template and profile come from the run's own peon-frozen doc, so
+// escalation waiting for answerRun (choices are its options). The route, template and profile come from the run's own peon-frozen doc
+// (recordedHost in extensions/pi/host.ts supplies it for a run submitted with no docs), so
 // the mapping needs no local state and a crash between submit and record loses nothing. Records hold
 // names, digests, sizes and counts; doc contents never leave the run.
 //
@@ -65,6 +66,10 @@ export const RunReport = Schema.Struct({
   value: Schema.NullOr(Schema.String),
 });
 export type RunReport = typeof RunReport.Type;
+
+// readRun's answer, derived from RunRecordSchema in the same file: only the plan's goal is read here.
+export const RunRecord = Schema.Struct({ plan: Schema.Struct({ goal: Schema.optionalKey(Schema.String) }) });
+export type RunRecord = typeof RunRecord.Type;
 
 export const ReplyLine = Schema.Struct({ body: Schema.String, from: Schema.optionalKey(Schema.String), replyTo: Schema.String, runId: Schema.optionalKey(MischiefRunId) });
 export type ReplyLine = typeof ReplyLine.Type;
@@ -216,7 +221,7 @@ const failedRecord = ({ report, request, frozen, debugAt, stepFor, failed }: Run
     debug: failure === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} ${failure === first ? "failures[0]" : "failure"} at ${failure.key}: ${bounded(failure.reason)}${fallback}`,
     fix: tool === undefined
       ? `call peon_run with a new runId after reading ${statusCall(request.runId)}; the failed run keeps its docs`
-      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] (only when this host's peon tools are on) or pass the evidence as docs. Retry with a new runId.`,
+      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] (only when this host's peon tools are on, and with no docs attached) or pass the evidence as docs. Retry with a new runId.`,
     tag: tool === undefined ? genericTag : "NeedsTool",
   });
 };

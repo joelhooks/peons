@@ -19,7 +19,7 @@ import nodePath from "node:path";
 
 import { Effect, Schema } from "effect";
 
-import { FROZEN_DOC, Frozen } from "../../src/compile.ts";
+import { FROZEN_DOC, Frozen, frozenInGoal } from "../../src/compile.ts";
 import type { FrozenStep } from "../../src/compile.ts";
 import { frictionOf } from "../../src/friction.ts";
 import { frozenOf, stepOfKey } from "../../src/run-report.ts";
@@ -192,8 +192,8 @@ const nameOfStep = (step: FrozenStep) =>
   step.template === null ? (step.route?.concept.replaceAll("_", "-") ?? "profile") : `${step.template.template}@${step.template.version}`;
 
 const decodeFrozen = Schema.decodeUnknownOption(Frozen);
-const seededRunId = (docs: Readonly<Record<string, Schema.Json>>): string | undefined => {
-  const frozen = decodeFrozen(docs[FROZEN_DOC]);
+const seededRunId = (runId: string, goal: string | undefined, docs: Readonly<Record<string, Schema.Json>>): string | undefined => {
+  const frozen = decodeFrozen(docs[FROZEN_DOC] ?? frozenInGoal(goal, runId));
   return frozen._tag === "Some" ? frozen.value.runId : undefined;
 };
 
@@ -269,6 +269,7 @@ export const reportingHost = (host: RunHostPort, observers: Observers): RunHostP
     answer: (runId, reply) => host.answer(runId, reply).pipe(seen("answerRun", runId)),
     deliver: (line) => host.deliver(line).pipe(seen("deliverReply", line.runId ?? "unknown")),
     inspect: (runId) => host.inspect(runId).pipe(seen("inspectRun", runId)),
-    submit: (runId, plan, docs) => host.submit(runId, plan, docs).pipe(seen("submitPlan", seededRunId(docs) ?? runId)),
+    read: host.read,
+    submit: (runId, plan, docs) => host.submit(runId, plan, docs).pipe(seen("submitPlan", seededRunId(runId, plan.goal, docs) ?? runId)),
   };
 };
