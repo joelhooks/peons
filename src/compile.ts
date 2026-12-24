@@ -116,8 +116,13 @@ interface ModelSelection {
   readonly workType?: string;
 }
 
-const routeWithProfile = (resolved: Resolved, profile: typeof Profile.Type): Resolved =>
-  ({ ...resolved, route: { ...resolved.route, specialist: { profile } } });
+const routeWithProfile = (resolved: Resolved, profile: typeof Profile.Type): Resolved => {
+  let { thinking } = profile;
+  if (isWorkspaceOpus(gatewayAlias(profile.model))) {
+    thinking = thinking === "max" || thinking === "xhigh" ? "xhigh" : "high";
+  }
+  return { ...resolved, route: { ...resolved.route, specialist: { profile: { ...profile, thinking } } } };
+};
 
 const deepSeekRoute = (resolved: Resolved, { checkout, tool, workType }: ModelSelection): Resolved | Prompt => {
   const requested = workType ?? resolved.concept;
@@ -155,8 +160,7 @@ const checkoutProfile = (resolved: Resolved, profile: typeof Profile.Type, mappe
     return modelRefused(options.tool, `the workspace does not accept ${mapped} for checkout ${repo}`, workspaceModels(repo), `call ${options.tool} with model: "opus", or drop model`);
   }
   const model = accepted ? mapped : "opus";
-  const thinking = isWorkspaceOpus(model) && profile.thinking === "max" ? "xhigh" : profile.thinking;
-  return routeWithProfile(resolved, { ...profile, model, thinking });
+  return routeWithProfile(resolved, { ...profile, model });
 };
 
 const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { checkout, model, tool }: ModelSelection): Prompt | undefined => {

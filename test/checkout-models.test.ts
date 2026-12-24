@@ -5,6 +5,8 @@ import { makeTools } from "../extensions/pi/tools.ts";
 import { FROZEN_DOC, Frozen, Prompt, canonical, compileRun, decodeSubmission, selectModel, sha256 } from "../src/compile.ts";
 import { PeonRequest } from "../src/contract.ts";
 import { RouteRefused, resolveRoute } from "../src/routing.ts";
+import { defineWorkflow } from "../src/workflow.ts";
+import { defineComposition } from "../src/workflow-v2.ts";
 import { DESK, catalog, fakeHost, memoryFiles, reviewTemplate, run } from "./support.ts";
 
 const drovr = { repo: "Badass-Courses/DROVR", sha: "a".repeat(40) };
@@ -18,8 +20,8 @@ const setup = () => {
 };
 
 it.each([
-  [{ checkout: other, workType: "scan" }, "opus", "low"],
-  [{ checkout: drovr, workType: "work" }, "opus", "medium"],
+  [{ checkout: other, workType: "scan" }, "opus", "high"],
+  [{ checkout: drovr, workType: "work" }, "opus", "high"],
   [{ checkout: other, workType: "work" }, "sol", "medium"],
   [{ checkout: other, model: "sol", workType: "scan" }, "sol", "low"],
   [{ docs: { diff: "badass-courses/drovr" }, workType: "scan" }, "luna", "low"],
@@ -33,7 +35,7 @@ it.each([
   const frozen = Schema.decodeUnknownSync(Frozen)(submitted.report.docs[FROZEN_DOC]);
   expect(frozen.steps.work).toMatchObject({ profile: { model, thinking }, route: { specialist: { profile: { model, thinking } } } });
   const plan = decodeSubmission(JSON.parse(submitted.body));
-  expect(plan).toMatchObject({ success: { defaults: { agent: { model, thinking } }, envelope: { models: [model] } } });
+  expect(plan).toMatchObject({ success: { defaults: { agent: { model, thinking } }, envelope: { maxThinking: thinking, models: [model] } } });
 });
 
 it.each([
@@ -84,23 +86,45 @@ it("accepts an Opus pin on drovr but refuses max rather than changing a template
   expect(selectModel(null, max, options)).toMatchObject({ tag: "ModelRefused" });
 });
 
+it("freezes the Opus override and envelope for both workflow formats", () => {
+  const step = { id: "read", input: { text: brief }, kind: "peon", model: "opus", workType: "work" };
+  const spec = { desk: DESK, id: "opus-plan", steps: [step], version: 1 };
+  const profile = { model: "opus", thinking: "high" };
+  const plan = { defaults: { agent: profile }, envelope: { maxThinking: "high" } };
+  expect(defineWorkflow({ ...spec, schema: "peons.workflow.v1" }, catalog)).toMatchObject({ plan, steps: { read: { profile } } });
+  expect(defineComposition({ ...spec, schema: "peons.workflow.v2", steps: [{ ...step, input: { docs: { evidence: { from: "input.evidence" } }, text: brief } }] }, catalog)).toMatchObject({ steps: [{ task: { seed: { frozen: { steps: { work: { profile } } }, plan } } }] });
+});
+
 // The pre-change defaults never entered identity, even when the compiled plan ran Sol.
 const job = { brief, checkout: drovr, workType: "work" };
 const content = { base: null, checkout: drovr, input: { docs: {}, kind: "brief", text: brief }, scope: [], target: { kind: "work-type", workType: "work" } };
 const digest = sha256(canonical(content));
-const seedOldRun = async (runId: string) => {
+const seedOldRun = async (runId: string, model = "sol") => {
   const fixture = setup();
   const request = Schema.decodeUnknownSync(PeonRequest)({ ...content, desk: DESK, runId, schema: "peons.request.v1" });
   const route = resolveRoute(catalog.routing, "work");
   if (route instanceof RouteRefused) {throw route;}
-  const resolved = selectModel(route, null, { gatewayOnly: true, tool: "peon_run" });
-  if (resolved instanceof Prompt) {throw resolved;}
+  const resolved = { ...route, route: { ...route.route, specialist: { profile: { model, thinking: "medium" as const } } } };
   const old = compileRun(request, resolved, null);
   if (old instanceof Prompt) {throw old;}
   const report = await run(fixture.fake.host.submit(old.runId, old.plan, old.docs).pipe(Effect.orDie));
   fixture.fake.patch(old.runId, { docs: { ...report.docs, artifact: "old result" }, status: "done" });
   return fixture;
 };
+
+it.each([
+  ["off", "high"], ["minimal", "high"], ["low", "high"], ["medium", "high"],
+  ["high", "high"], ["xhigh", "xhigh"], ["max", "xhigh"],
+] as const)("settles Opus routes at %s → %s without moving Sol", (thinking, expected) => {
+  const route = resolveRoute(catalog.routing, "work");
+  if (route instanceof RouteRefused) {throw route;}
+  for (const model of ["opus", "claude-opus-5-5", "claude-bridge/claude-opus-5-5", "sol"]) {
+    const routed = { ...route, route: { ...route.route, specialist: { profile: { model, thinking } } } };
+    const options = { tool: "workflow_define" };
+    expect(selectModel(routed, null, options)).toMatchObject({ route: { specialist: { profile: { model, thinking: model === "sol" ? thinking : expected } } } });
+    expect(selectModel(routed, reviewTemplate, options)).toBe(routed);
+  }
+});
 
 it("returns the old Sol record under the same auto id and allows status and read", async () => {
   const runId = `auto-${digest.slice(0, 24)}`;
@@ -113,12 +137,21 @@ it("returns the old Sol record under the same auto id and allows status and read
   expect(fake.calls.submit).toHaveLength(1);
 });
 
+it("keeps the original Opus medium receipt on auto-id retry", async () => {
+  const runId = `auto-${digest.slice(0, 24)}`;
+  const { fake, tools } = await seedOldRun(runId, "opus");
+  const again = await run(tools.peon_run(job));
+  expect(again.data).toMatchObject({ result: { profile: { model: "opus", thinking: "medium" }, runId, type: "peon.done" } });
+  expect(again.text).toContain("opus medium");
+  expect(fake.calls.submit).toHaveLength(1);
+});
+
 it("matches the pre-change swarm id and stored job digest without resubmitting", async () => {
   const swarmId = `swarm-${sha256(canonical([job])).slice(0, 16)}`;
   const runId = `${swarmId}-0`;
-  const { fake, store, tools } = await seedOldRun(runId);
+  const { fake, store, tools } = await seedOldRun(runId, "opus");
   store.set(`/work/.peons/swarms/${swarmId}.json`, JSON.stringify({ jobs: [{ digest, runId }], schema: "peons.swarm.v2", swarmId }));
   const again = await run(tools.peon_swarm({ jobs: [job] }));
-  expect(again.data).toMatchObject({ results: [{ profile: { model: "sol" }, runId, type: "peon.done" }], swarmId });
+  expect(again.data).toMatchObject({ results: [{ profile: { model: "opus", thinking: "medium" }, runId, type: "peon.done" }], swarmId });
   expect(fake.calls.submit).toHaveLength(1);
 });
