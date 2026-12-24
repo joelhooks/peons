@@ -164,7 +164,7 @@ describe("peon research tools", () => {
   });
 
   it.each([
-    { message: `Needs tool github_read. Grant it with tools: ["github_read"] (only when this host's peon tools are on, and with no docs attached) or pass the evidence as docs.`, refusal: { _tag: "NeedsTool", tool: "github_read" }, tag: "NeedsTool" },
+    { message: `Needs tool github_read. Grant it with tools: ["github_read"] (only when researchTools is on in the peons config, and with no docs attached) or pass the evidence as docs.`, refusal: { _tag: "NeedsTool", tool: "github_read" }, tag: "NeedsTool" },
     { message: 'refusal: {"_tag":"UnfamiliarRefusal","reason":"check the worker"}', refusal: { _tag: "UnfamiliarRefusal", reason: "check the worker" }, tag: "step-failed" },
     { message: 'refusal: {"_tag":"NeedsTool","tool":"future_tool"}', refusal: { _tag: "NeedsTool", tool: "future_tool" }, tag: "step-failed" },
   ])("shows $refusal in status and read without rejecting the report", async ({ message, refusal, tag }) => {

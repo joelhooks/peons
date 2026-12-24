@@ -121,8 +121,9 @@ const authRefused = (name: string, status: number, body: unknown, token: string)
   }
   const detail = labels.join(": ");
   const preview = detail.length > 300 ? `${detail.slice(0, 299)}…` : detail;
-  const fix = refusalHint(new Set([tag, code, error]));
-  return failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, fix);
+  const reported = new Set([tag, code, error]);
+  const { message: text } = failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, refusalHint(reported));
+  return new HostFailure({ message: text, ...(status === 403 && reported.has("NotGranted") ? { notGranted: true } : {}) });
 };
 
 const signedCapability = (options: LiveOptions) => {
@@ -246,7 +247,7 @@ export interface LiveEnv {
 // An explicit env value always wins.
 export interface FleetConfig {
   readonly mischiefHost?: string;
-  readonly peonTools?: "on" | "off";
+  readonly researchTools?: "on" | "off";
 }
 
 export const identitySecretOf = (desk: string | undefined): string | undefined =>

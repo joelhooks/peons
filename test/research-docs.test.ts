@@ -378,9 +378,25 @@ describe("the live host's readRun", () => {
     expect(seen).toEqual([{ body: JSON.stringify({ runId: ID }), url: "http://m.example/readRun" }]);
   });
 
+  // Mischief's two refusals for a caller granted inspectRun but not readRun (worker-handler.ts admit and fleetCapabilityRefusal).
+  it("gives a caller without a readRun grant the missing-record answer, not a host failure", async () => {
+    const report = { docs: {}, planId: ID, planVersion: 1, runId: ID, status: "done", transitions: 1, value: "done" };
+    const { host, seen } = await liveHost(async (url) => url.endsWith("/readRun") ? await jsonResponse({ error: "NotGranted", message: "Fleet defaults do not grant this capability." }, 403) : await jsonResponse(report));
+    const { tools } = setup({ change: () => host });
+    const { read, status, verify } = readers(tools);
+    const [shown, text, checked] = await Promise.all([run(status), run(read), run(verify)]);
+    expect(shown.data).toMatchObject({ result: { tag: "FrozenRouteMissing", type: "peon.refused" }, run: { status: "done" } });
+    expect(text.data).toEqual({ tag: "UnknownRun" });
+    expect(checked.data).toEqual({ tag: "VerifyRefused" });
+    const again = await run(tools.peon_run(job));
+    expect(again.data).toMatchObject({ result: { tag: "FrozenRouteMissing" } });
+    expect(seen.map(({ url }) => url)).not.toContain("http://m.example/submitPlan");
+  });
+
   it.each([
     { body: { runId: ID }, status: 200, why: "outside the RunRecord schema" },
-    { body: { _tag: "NotGranted", message: "No readRun grant." }, status: 403, why: "No readRun grant." },
+    { body: { _tag: "FleetDirectoryUnconfirmed", message: "Try again soon." }, status: 403, why: "Try again soon." },
+    { body: { error: "NotGranted", message: "Bad token." }, status: 401, why: "Bad token." },
     { body: { _tag: "UnknownRun", runId: ID }, status: 422, why: "readRun does not know it" },
   ])("surfaces $why as a host failure in peon_status", async ({ body, status, why }) => {
     const report = { docs: {}, planId: ID, planVersion: 1, runId: ID, status: "running", transitions: 0, value: "work" };

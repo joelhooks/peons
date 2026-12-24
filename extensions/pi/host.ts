@@ -17,7 +17,11 @@ export class ReplyRefused extends Schema.TaggedError<ReplyRefused, { readonly br
 export class AnswerRefused extends Schema.TaggedError<AnswerRefused, { readonly brand: unique symbol }>()("AnswerRefused", { reason: Schema.String, runId: Schema.String }) {}
 
 // A transport or protocol failure, already phrased as a 4-line prompt.
-export class HostFailure extends Schema.TaggedError<HostFailure, { readonly brand: unique symbol }>()("HostFailure", { message: Schema.String }) {}
+export class HostFailure extends Schema.TaggedError<HostFailure, { readonly brand: unique symbol }>()("HostFailure", {
+  message: Schema.String,
+  // The worker knows this caller but does not grant it this capability.
+  notGranted: Schema.optionalKey(Schema.Boolean),
+}) {}
 
 export interface RunHostPort {
   readonly abort: (runId: string, supersededBy: string | undefined, reason: string) => Effect.Effect<RunReport, UnknownRun | HostFailure>;
@@ -58,6 +62,8 @@ export const recordedHost = (host: RunHostPort): RunHostPort => {
         }),
         // Not UnknownRun: submitOnce would take that for a run it may submit.
         Effect.catchTag("UnknownRun", () => Effect.fail(readLost(runId))),
+        // Mischief grants readRun apart from inspectRun. A caller with only inspectRun keeps its plain report.
+        Effect.catchTag("HostFailure", (failure) => (failure.notGranted === true ? Effect.succeed(report) : Effect.fail(failure))),
       );
     })),
     read: host.read,

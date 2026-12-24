@@ -52,7 +52,7 @@ describe("live run host", () => {
         return leasedSigner(name, () => Effect.succeed(text));
       },
     });
-    let config = { mischiefHost: new URL("https://first.example/").href, peonTools: "off" } as const satisfies Parameters<typeof connect>[0]["config"];
+    let config = { mischiefHost: new URL("https://first.example/").href, researchTools: "off" } as const satisfies Parameters<typeof connect>[0]["config"];
     const env = { MISCHIEF_AUDIENCE: "first-audience", PEONS_DESK: "agent-graph/desk" };
     const current = () => {
       const connection = connect({ config, env, tool: "peon_status" });

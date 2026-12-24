@@ -221,7 +221,7 @@ const failedRecord = ({ report, request, frozen, debugAt, stepFor, failed }: Run
     debug: failure === undefined ? `${debugAt} failed with no failure entry` : `${debugAt} ${failure === first ? "failures[0]" : "failure"} at ${failure.key}: ${bounded(failure.reason)}${fallback}`,
     fix: tool === undefined
       ? `call peon_run with a new runId after reading ${statusCall(request.runId)}; the failed run keeps its docs`
-      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] (only when this host's peon tools are on, and with no docs attached) or pass the evidence as docs. Retry with a new runId.`,
+      : `Needs tool ${tool}. Grant it with tools: [${JSON.stringify(tool)}] (only when researchTools is on in the peons config, and with no docs attached) or pass the evidence as docs. Retry with a new runId.`,
     tag: tool === undefined ? genericTag : "NeedsTool",
   });
 };
