@@ -1,4 +1,4 @@
-// The daily upstream sweep. Run by the upstream-watch systemd user timer on Sloat; no Pi session needed.
+// The daily upstream sweep. Run by the upstream-watch systemd user timer; no Pi session needed.
 //
 //   node upstream-watch/sweep.ts [--lookback-days 7] [--held <owner/repo,...>] [--no-mail] [--no-publish] [--only <owner/repo,...>]
 //
@@ -14,7 +14,7 @@
 // Exit codes: the table, which ones restart (only 1 and 2) and which wins when several apply all
 // live in exits.ts. The code is computed once, at the end, from every outcome of the run.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir } from "node:os";
 import nodePath from "node:path";
 import { parseArgs } from "node:util";
 
@@ -24,14 +24,14 @@ import { connect } from "./github.ts";
 import { codeOf, pickExit } from "./exits.ts";
 import type { ExitName } from "./exits.ts";
 import { LOCK_BUSY, acquireLock, releaseLock } from "./lock.ts";
-import { deliver, mailBody, planSend, ratkingRunner } from "./mail.ts";
+import { deliverQueued, ratkingRunner } from "./mail.ts";
 import { pacific } from "./page.ts";
 import type { RepoEntry, Unreadable } from "./page.ts";
 import { connectPeons } from "./peons.ts";
 import { PAGE_PATH, PAGE_URL, WIKI, normalizeDigest, publish, renderFrom, writeAtomic } from "./publish.ts";
 import type { Peons } from "./peons.ts";
 import { addSection, hasPending, migrate, queueQuiet, readCursorOf, sectionIdFor, settle, trouble } from "./settle.ts";
-import type { PendingItem, State } from "./settle.ts";
+import type { State } from "./settle.ts";
 import { addItems, loadTakes, saveTakes } from "./takes.ts";
 import type { Takes } from "./takes.ts";
 import { parseVerdict, reviewRange } from "./verdict.ts";
@@ -41,7 +41,6 @@ const HERE = import.meta.dirname;
 const STATE = process.env.UPSTREAM_WATCH_STATE ?? nodePath.join(homedir(), ".local", "state", "upstream-watch");
 process.env.PEONS_DESK ??= "peons/desk";
 const DESK = process.env.PEONS_DESK;
-const SELF_AS = process.env.UPSTREAM_WATCH_SELF_AS ?? "";
 const MODEL = process.env.UPSTREAM_WATCH_MODEL === "opus" ? "opus" : "sol";
 const PEON_CONCURRENCY = 8;
 const PEON_TIMEOUT_MS = 30 * 60_000;
@@ -190,12 +189,6 @@ const unjudgedEntry = (m: Movement): Pick<RepoEntry, "affects" | "changed" | "he
   take: "Not judged.",
   takeScore: 0,
 });
-
-// ---------- mail ----------
-const names = (entries: readonly RepoEntry[]) => {
-  const short = entries.map((e) => e.repo.split("/")[1] ?? e.repo);
-  return `${short.slice(0, 3).join(", ")}${short.length > 3 ? ` and ${short.length - 3} more` : ""}`;
-};
 
 // ---------- the sweep ----------
 const sweep = async (): Promise<number> => {
@@ -388,13 +381,10 @@ const sweep = async (): Promise<number> => {
       item.published = true;
     }
     save();
-    const delivered = await deliverQueued(state, takes, owners, save);
+    const delivered = await deliverQueued({ log, pageUrl: PAGE_URL, run: ratkingRunner, save, signer: DESK, state, switchboard: owners.switchboard, takes });
     mailLog = delivered.mailLog;
-    if (delivered.configError) {
-      outcomes.add("config");
-    }
-    if (delivered.transient) {
-      outcomes.add("mail-queued");
+    for (const outcome of delivered.outcomes) {
+      outcomes.add(outcome);
     }
     // 6. settle
     const before = { ...state.repos };
@@ -422,67 +412,6 @@ const sweep = async (): Promise<number> => {
     log(`outcomes: ${[...outcomes].join(", ")} -> exit ${code}`);
   }
   return code;
-};
-
-// 5. deliver queued notes; each item ticks only on its own successful send
-const deliverQueued = async (state: State, takes: Takes, owners: Owners, save: () => void) => {
-  let configError = false;
-  let transient = false;
-  const mailLog: { to: string; repos: string[]; result: string }[] = [];
-  const todo = state.pending.filter((p): p is PendingItem & { entry: RepoEntry } => p.entry !== null && p.mail === "todo");
-  const byDesk = new Map<string, typeof todo>();
-  for (const p of todo) {
-    const desk = p.entry.routedTo ?? "";
-    byDesk.set(desk, [...(byDesk.get(desk) ?? []), p]);
-  }
-  for (const [desk, items] of byDesk) {
-    const entries = items.map((p) => p.entry);
-    // A repo that moved twice before delivery has two queued entries; list its TAKE items once.
-    const listed = new Set<string>();
-    const withItems = items.map((p) => ({
-      entry: p.entry,
-      items: takes.items.filter((i) => {
-        const fits = p.entry.fyi !== true && i.repo === p.repo && i.sweepId === p.sweepId && !listed.has(i.id);
-        if (fits) {
-          listed.add(i.id);
-        }
-        return fits;
-      }),
-    }));
-    const wake = entries.some((e) => e.note === "wake");
-    const quietSummary = entries.every((e) => e.fyi === true) ? `For your information: ${names(entries)} moved` : `Upstream: ${names(entries)} moved; notes on what to take`;
-    const summary = wake ? `Upstream change in ${names(entries.filter((e) => e.note === "wake"))} may break what you run` : quietSummary;
-    const sent = await deliver(ratkingRunner, planSend({ body: mailBody(withItems, `${PAGE_URL}#sweep-${items.at(-1)?.sweepId ?? ""}`, hostname()), desk: DESK, selfAs: SELF_AS, summary, to: desk, wake }));
-    if (sent.ok) {
-      for (const p of items) {
-        p.mail = "done";
-      }
-    } else {
-      configError ||= sent.kind === "config";
-      transient ||= sent.kind === "transient";
-    }
-    mailLog.push({ repos: entries.map((e) => e.repo), result: sent.detail, to: desk });
-    log(`mail ${desk}: ${sent.detail}`);
-    save();
-  }
-  const forSwitchboard = state.pending.filter((p): p is PendingItem & { entry: RepoEntry } => p.entry !== null && p.switchboard === "todo");
-  if (forSwitchboard.length > 0) {
-    const entries = forSwitchboard.map((p) => p.entry);
-    const lines = entries.map((e) => `- ${e.repo}: ${e.isNewRepo ? "new repository" : "a change that may break something we run"}. ${e.headline} ${e.compareUrl ?? e.url}`);
-    const body = [`The upstream sweep found ${entries.length} item(s) that may interest Joel: new repos in watched orgs, or validated breaks in repos we run. Your call whether to pass them on.`, "", ...lines, "", `Digest: ${PAGE_URL}`].join("\n");
-    const sent = await deliver(ratkingRunner, planSend({ body, desk: DESK, selfAs: SELF_AS, summary: `Upstream: ${entries.length} item${entries.length === 1 ? "" : "s"} Joel may want to hear about`, to: owners.switchboard, wake: false }));
-    if (sent.ok) {
-      for (const p of forSwitchboard) {
-        p.switchboard = "done";
-      }
-    } else {
-      configError ||= sent.kind === "config";
-      transient ||= sent.kind === "transient";
-    }
-    mailLog.push({ repos: entries.map((e) => e.repo), result: sent.detail, to: owners.switchboard });
-    log(`mail ${owners.switchboard}: ${sent.detail}`);
-  }
-  return { configError, mailLog, transient };
 };
 
 // ---------- entry ----------

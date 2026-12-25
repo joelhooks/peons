@@ -9,7 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { evidenceDoc, readMovement } from "../upstream-watch/evidence.ts";
 import { EXITS, pickExit, restartPrevent } from "../upstream-watch/exits.ts";
@@ -17,7 +17,7 @@ import type { Cursor, RepoInfo } from "../upstream-watch/evidence.ts";
 import { GithubError } from "../upstream-watch/github.ts";
 import type { Github } from "../upstream-watch/github.ts";
 import { acquireLock, legacySweepRunning, lockPaths, releaseLock } from "../upstream-watch/lock.ts";
-import { deliver, mailBody, planSend, sendArgv } from "../upstream-watch/mail.ts";
+import { deliver, deliverQueued, mailBody, planSend, sendArgv } from "../upstream-watch/mail.ts";
 import type { Runner } from "../upstream-watch/mail.ts";
 import owners from "../upstream-watch/owners.json" with { type: "json" };
 import { renderPage } from "../upstream-watch/page.ts";
@@ -141,9 +141,10 @@ describe("mergeable upstream paths", () => {
   });
 });
 
+const delivery = () => ({ log: vi.fn<(line: string) => void>(), pageUrl: "digest", save: vi.fn(), signer: "peons/desk", switchboard: "switchboard", takes: emptyTakes() });
 const queued = (): State => ({ ...emptyState(), pending: [item({ entry: sampleEntry, mail: "todo" })], repos: { "acme/tool": cursor } });
 const neverRun: Runner = async () => await Promise.reject(new Error("must not run ratking"));
-const noKey: Runner = async () => await Promise.resolve({ code: 1, out: "NoIdentity: This machine holds no key for peons/upstream-watch\nAccepted: …" });
+const noKey: Runner = async () => await Promise.resolve({ code: 1, out: "NoIdentity: This machine holds no key for peons/desk\nAccepted: …" });
 
 describe("upstream-watch cursor rules", () => {
   it("an HTTP error rejects the read, so the caller keeps the bookmark", async () => {
@@ -398,39 +399,61 @@ describe("upstream-watch mail", () => {
     const argv = sendArgv({ as: "peons/desk", body: "- first finding\n- second", quiet: true, summary: "-x moved", to: "fleet-compute/fleet-desk" });
     expect(argv).toEqual(["send", "--as=peons/desk", "--to=fleet-compute/fleet-desk", "--summary=-x moved", "--body=- first finding\n- second", "--quiet"]);
   });
-  it("signs the desk's own notes as SELF_AS and never lets them wake", () => {
-    const planned = planSend({ body: "b", desk: "peons/desk", selfAs: "peons/upstream-watch", summary: "s", to: "peons/desk", wake: true });
-    expect(planned.ok && planned.send).toMatchObject({ as: "peons/upstream-watch", quiet: true });
-    expect(planned.ok ? sendArgv(planned.send) : []).toContain("--quiet");
+  it("lists old and new self-notes once while another desk's transient failure stays queued", async () => {
+    const state = queued();
+    const next = { ...cursor, headSha: C };
+    const other = { ...sampleEntry, repo: "acme/other", routedTo: "other/desk" };
+    const retry = item({ entry: other, mail: "todo", repo: other.repo, sweepId: "s2" });
+    state.pending.push(item({ entry: sampleEntry, mail: "todo", next, sweepId: "s2" }), retry);
+    const run = vi.fn<Runner>().mockResolvedValue({ code: 1, out: "MailboxUnavailable: 503" });
+    const options = delivery();
+    const { outcomes } = await deliverQueued({ ...options, run, state });
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining(["--as=peons/desk", "--to=other/desk", "--quiet"]));
+    expect(options.log.mock.calls.filter(([line]) => line.startsWith("listed "))).toEqual([["listed 2 notes for peons/desk instead of mailing them"]]);
+    expect(outcomes).toEqual(new Set(["mail-queued"]));
+    expect(pickExit(outcomes)).toBe(4);
+    const after = settle(state);
+    expect(after.pending).toEqual([retry]);
+    expect(retry.mail).toBe("todo");
+    expect(after.repos[sampleEntry.repo]).toBe(next);
+  });
+
+  it("still sends a break on the signing desk's repo to Switchboard", async () => {
+    const state = emptyState();
+    state.pending.push(item({ entry: { ...sampleEntry, breaksUs: true }, mail: "todo", switchboard: "todo" }));
+    const run = vi.fn<Runner>().mockResolvedValue({ code: 0, out: "" });
+    const { outcomes } = await deliverQueued({ ...delivery(), run, state });
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.arrayContaining(["--as=peons/desk", "--to=switchboard", "--quiet", expect.stringContaining("acme/tool: a change that may break")]));
+    expect(pickExit(outcomes)).toBe(0);
+    expect(settle(state).pending).toHaveLength(0);
+  });
+
+  it("refuses an accidental self-send before running Rat King", async () => {
+    const sent = await deliver(neverRun, planSend({ body: "b", desk: "peons/desk", summary: "s", to: "peons/desk", wake: true }));
+    expect(sent).toMatchObject({ kind: "config", ok: false });
   });
   it("lets another desk's note wake only when asked", () => {
-    const planned = planSend({ body: "b", desk: "peons/desk", selfAs: "peons/upstream-watch", summary: "s", to: "phone-apps/phone-apps-desk", wake: true });
+    const planned = planSend({ body: "b", desk: "peons/desk", summary: "s", to: "phone-apps/phone-apps-desk", wake: true });
     expect(planned.ok && planned.send).toMatchObject({ as: "peons/desk", quiet: false });
   });
 
-  it.each([
-    ["unset", "", neverRun],
-    ["keyless", "peons/upstream-watch", noKey],
-  ])("an %s signer is a config error and leaves the bookmark pending", async (_name, selfAs, run) => {
+  it("a keyless signer is a config error and leaves the bookmark pending", async () => {
     const state = queued();
-    const sent = await deliver(run, planSend({ body: "b", desk: "peons/desk", selfAs, summary: "s", to: "peons/desk", wake: false }));
-    expect(sent).toMatchObject({ kind: "config", ok: false });
+    const { outcomes } = await deliverQueued({ ...delivery(), run: noKey, signer: "another/desk", state });
+    expect(pickExit(outcomes)).toBe(78);
     const after = settle(state);
     expect(after.repos["acme/tool"]).toBe(cursor);
     expect(after.pending).toHaveLength(1);
   });
-  it.each(["peons/desk", "Not A Desk", "--flag", "a/b/c"])("refuses %j as the self signer, as a config error", (selfAs) => {
-    expect(planSend({ body: "b", desk: "peons/desk", selfAs, summary: "s", to: "peons/desk", wake: false }).ok).toBe(false);
-  });
 
   it.each(["Usage: ratking send", "InvalidNames: x", "Unauthorized", "Expired lease", "Self: can't mail yourself"])("calls %j a config refusal", async (line) => {
     const run: Runner = async () => await Promise.resolve({ code: 1, out: line });
-    const sent = await deliver(run, planSend({ body: "b", desk: "peons/desk", selfAs: "", summary: "s", to: "phone-apps/phone-apps-desk", wake: false }));
+    const sent = await deliver(run, planSend({ body: "b", desk: "peons/desk", summary: "s", to: "phone-apps/phone-apps-desk", wake: false }));
     expect(sent).toMatchObject({ kind: "config", ok: false });
   });
 
   it("calls a refusal it doesn't recognise transient", async () => {
-    const sent = await deliver(async () => await Promise.resolve({ code: 1, out: "MailboxUnavailable: 503" }), planSend({ body: "b", desk: "peons/desk", selfAs: "x/y", summary: "s", to: "a/b", wake: false }));
+    const sent = await deliver(async () => await Promise.resolve({ code: 1, out: "MailboxUnavailable: 503" }), planSend({ body: "b", desk: "peons/desk", summary: "s", to: "a/b", wake: false }));
     expect(sent).toMatchObject({ kind: "transient", ok: false });
   });
 });

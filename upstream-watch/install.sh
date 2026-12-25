@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install or re-point the upstream-watch timer on Sloat.
+# Install or re-point the upstream-watch timer on this host.
 #   upstream-watch/install.sh [<peons checkout>]   default: the checkout this script lives in
 # Links ~/.local/share/upstream-watch/peons at the checkout, links the units into the user manager,
 # and enables the timer. Safe to re-run; run it again after landing to point at ~/Code/joelhooks/peons.

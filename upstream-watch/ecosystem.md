@@ -5,7 +5,7 @@ This is context for the peon that judges each upstream repo. Every line says whe
 ## Our stack
 
 - We build TypeScript on Node 24 and pnpm, with Effect v4 for the hard parts, XState v6 for lifecycles, and Alchemy for infra (rat-stack, `dark-wizard/STACK.md`). SST, OpenAuth and Pulumi-based tools are adjacent, not things we deploy.
-- Agents: Pi (our Flowing Pi fork), Claude Code, Codex and opencode, installed with mise on Sloat and other fleet hosts. Models reach them through cliproxy.
+- Agents: Pi (our Flowing Pi fork), Claude Code, Codex and opencode, installed with mise on the host that runs the timer and other fleet hosts. They reach models through the fleet's CLI proxy.
 - Peons run on Mischief, our durable plan host; desks talk over Rat King mail.
 
 ## Things we run that came from, or track, anomalyco
