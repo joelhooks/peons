@@ -189,7 +189,9 @@ describe("live run host", () => {
   const acceptedBody = "a JSON submission small enough to check, with secret-store names instead of credentials";
   const split = "split the evidence into smaller requests and retry";
   const credential = "this brief carries a credential; pass its secret-store name instead";
-  const tooLarge = "Directory requests may carry at most 12345 bytes. Send a smaller JSON body and retry.";
+  const oldTooLarge = "Directory requests may carry at most 12345 bytes. Send a smaller JSON body and retry.";
+  const tooLarge = "Requests may carry at most 1048576 bytes. This one is larger, so nothing was stored or run. Send only the parts of each doc the steps need, or split the work into several runs, then retry.";
+  const lessText = "send only the parts of each doc the steps need, or split the work into several runs, then retry";
   it.each([
     [403, "FleetCredentialScanLimit", "key markers", markers, markers,
       "a JSON submission with secret-store names instead of keys and private-key markers written without dashes",
@@ -198,7 +200,9 @@ describe("live run host", () => {
     [403, "FleetCredentialScanLimit", "missing message", undefined, limit, acceptedBody, split],
     [403, "FleetCredentialScanLimit", "unknown message", `${markers} private evidence`, limit, acceptedBody, split],
     [403, "FleetSubmissionRefused", "credential", credential, credential, acceptedBody, "replace the credential with its secret-store name and retry"],
-    [413, "FleetBodyTooLarge", "body size", tooLarge, tooLarge, acceptedBody, "send a smaller JSON body and retry"],
+    [413, "FleetBodyTooLarge", "body size", tooLarge, tooLarge, acceptedBody, lessText],
+    [413, "FleetBodyTooLarge", "old body size", oldTooLarge, oldTooLarge, acceptedBody, lessText],
+    [413, "FleetBodyTooLarge", "unknown body size", `${tooLarge} private evidence`, "the submission exceeds the request size limit", acceptedBody, lessText],
   ] as const)("isolates a %s %s on both tools: %s", async (status, error, _name, message, why, accepted, fix) => {
     const { fake, swarm, tools } = await failingJob(async () => await jsonResponse({ error, message }, status));
     const single = await Effect.runPromise(tools.peon_run({ brief: "private brief", runId: "batch-2", workType: "scan" }));
