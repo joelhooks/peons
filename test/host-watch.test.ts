@@ -1178,6 +1178,21 @@ describe("cli end to end", () => {
     expect(await mails(sent)).toEqual([]);
   });
 
+  it.each([
+    { args: [], detail: "arm needs", label: "empty stdin" },
+    { args: ["--request", ""], detail: "arm needs", label: "empty request" },
+    { args: ["--request", '{"private-data":'], detail: "Unexpected end of JSON input", label: "unfinished object" },
+    { args: ["--request", "private-data"], detail: "Unexpected token", label: "non-JSON request" },
+  ])("explains $label without reflecting the input", async ({ args, detail }) => {
+    const { env } = await cliSetup();
+    const out = await runCli(["arm", ...args], { ...env, PEONS_DESK: base.owner });
+    expect(out.code).toBe(65);
+    expect(out.stderr).toContain(detail);
+    expect(out.stderr).toMatch(/--request.*JSON/u);
+    expect(out.stderr).toContain("host-watch help");
+    expect(out.stderr).not.toContain("private-data");
+  });
+
   it("refuses interactive arm without waiting for JSON", async () => {
     const { env } = await cliSetup();
     const result = await execLive(["script", "-qec", '"$HOSTWATCH_NODE" "$CLI" arm', "/dev/null"], { env: cliEnv({ ...env, CLI: cli, PEONS_DESK: base.owner }), timeoutMs: 10_000 });

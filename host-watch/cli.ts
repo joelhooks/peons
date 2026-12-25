@@ -989,14 +989,28 @@ const flagValue = (args: readonly string[], name: string) => {
   return at === -1 ? undefined : args[at + 1];
 };
 
+const badRequest = (detail = "") => new RefusedError(`arm needs --request '<json>' or a piped JSON request${detail}`, "run host-watch help for an example");
+
+const parseArmInput = (raw: string): unknown => {
+  if (raw.trim() === "") {throw badRequest();}
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    // V8's unexpected-token errors quote the input. Keep only the diagnosis in that case.
+    const message = error instanceof SyntaxError ? error.message : "";
+    if (message.startsWith("Unexpected token")) {throw badRequest(": Unexpected token in JSON");}
+    if (message === "Unexpected end of JSON input" || /^[^"\n]+ at position \d+(?: \(line \d+ column \d+\))?$/u.test(message)) {
+      throw badRequest(`: ${message}`);
+    }
+    throw badRequest(": Invalid JSON");
+  }
+};
+
 const armCommand = async (host: Host, args: readonly string[], env: NodeJS.ProcessEnv, print: Print) => {
   const caller = callerOf(env);
   const request = flagValue(args, "--request");
-  if (request === undefined && process.stdin.isTTY) {
-    throw new RefusedError("arm needs --request '<json>' or a piped JSON request", "run host-watch help for an example");
-  }
-  const raw = request ?? await readStdin();
-  const parsed: unknown = JSON.parse(raw);
+  if (request === undefined && (args.includes("--request") || process.stdin.isTTY)) {throw badRequest();}
+  const parsed = parseArmInput(request ?? await readStdin());
   const armed = await arm(host, armRequestFrom(parsed), caller);
   print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed.definition)}`);
 };

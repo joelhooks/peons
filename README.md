@@ -155,6 +155,8 @@ JSON
 
 A T3 thread can wake on non-quiet mail when its relay is listening and wakes are enabled. A standalone Claude or Codex session may have a send-only name. In that case add `"to":["your-project/listening-desk"]` with a real recipient who can act. If Rat King can't confirm your own identity, ask a listening desk to arm the watch instead.
 
+For operators only: a shell with neither name must set `HOST_WATCH_OPERATOR=1` to act as an operator, who may act for anyone.
+
 Use the same `PEONS_DESK` for `host-watch list`, `status <id>`, `cancel <id>` and `refresh <id>`. `refresh` rewrites an active watch's units onto the current runner and keeps its state. `run` is what the timer calls and takes no caller. The caller checks prevent accidental use of another desk's name, not deliberate impersonation by the same Unix user.
 
 ### Reading a peon's output
