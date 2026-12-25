@@ -889,8 +889,13 @@ export const status = async (host: Host, id: string, caller: Caller) => {
 // ---------- text ----------
 
 const schedule = (def: Definition) => def.onCalendar === undefined ? `every ${def.intervalSeconds ?? "?"}s` : `at ${def.onCalendar}`;
+const quietLabel = (def: Definition) => def.quiet ? " · quiet: doesn't wake the recipient" : "";
+export const showArmDelivery = (def: Definition) => {
+  const warn = def.quiet && (def.fire === "failure" || def.to.includes(def.owner));
+  return quietLabel(def) + (warn ? "\nWarning: mail waits until the recipient's next turn; drop quiet if the desk has to act." : "");
+};
 export const showEntry = ({ definition: def, state }: Entry) =>
-  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
+  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${quietLabel(def)}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
 export const showBrief = (each: Brief) => `${each.id} · owner ${each.owner} · ${each.label}${each.next === null ? "" : ` · next ${each.next}`}`;
 export const showListing = ({ watches, others }: Listing) => [
   ...watches.map(showEntry),
@@ -979,7 +984,7 @@ const armCommand = async (host: Host, args: readonly string[], env: NodeJS.Proce
   const raw = flagValue(args, "--request") ?? await readStdin();
   const parsed: unknown = JSON.parse(raw);
   const armed = await arm(host, armRequestFrom(parsed), caller);
-  print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}`);
+  print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed.definition)}`);
 };
 
 const runCommand = async (host: Host, id: string, print: Print) => {

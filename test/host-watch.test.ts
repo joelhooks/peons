@@ -1180,6 +1180,20 @@ describe("cli end to end", () => {
     expect(shown.stdout).toContain("landedLate");
   });
 
+  it("shows quiet delivery on CLI arm, list and status, not in another desk's listing", async () => {
+    const { env } = await cliSetup();
+    const id = "hw-quietcli";
+    const armed = await runCli(["arm", "--request", JSON.stringify({ ...base, id, quiet: true })], operator(env));
+    const listing = await runCli(["list"], operator(env));
+    const shown = await runCli(["status", id], operator(env));
+    for (const output of [armed, listing, shown]) {expect(output.stdout).toContain("quiet: doesn't wake the recipient");}
+    expect(armed.stdout).toContain("next turn");
+    expect(armed.stdout).toContain("drop quiet");
+    const other = await runCli(["list"], { ...env, RATKING_NAME: "other/desk" });
+    expect(other.stdout).toContain(id);
+    expect(other.stdout).not.toContain("quiet:");
+  });
+
   it("arms from an operator shell, runs a tick, and passes a markdown body through ratking intact", async () => {
     const { env, sent } = await cliSetup();
     const request = JSON.stringify({ ...base, condition: "echo checked", fire: "always", id: "hw-cli01", message: "- Check dashboard\n- Restart worker", to: ["switchboard"] });
@@ -1474,6 +1488,38 @@ describe("host_watch tool", () => {
     const refused = await Effect.runPromise(pending.run({ action: "arm", fromUntil: "3487ad39" }));
     expect(refused.text).toContain("pending wake");
     expect(pending.executeTool.mock.calls.map(([, args]) => args)).not.toContainEqual({ action: "cancel", id: "3487ad39" });
+  });
+
+  it.each([
+    { fire: "success", quiet: true, to: ["switchboard/ea"], warn: true },
+    { fire: "failure", quiet: true, to: ["other/desk"], warn: true },
+    { fire: "success", quiet: true, to: ["other/desk"], warn: false },
+    { fire: "failure", quiet: false, to: ["switchboard/ea"], warn: false },
+  ])("explains quiet delivery and warns only on quiet self-mail or failure alarms: %j", async ({ fire, quiet, to, warn }) => {
+    const t = await realTool("switchboard/ea");
+    const id = "hw-delivery";
+    const armed = await Effect.runPromise(t.run({ action: "arm", condition: "true", fire, id, intervalSeconds: 120, message: "Check the service.", quiet, summary: "Check service", to }));
+    expect(armed.isError, armed.text).toBe(false);
+    const listing = await Effect.runPromise(t.run({ action: "list" }));
+    const shown = await Effect.runPromise(t.run({ action: "status", id }));
+    for (const result of [armed, listing, shown]) {expect(result.text.includes("quiet: doesn't wake the recipient")).toBe(quiet);}
+    expect(armed.text.includes("next turn")).toBe(warn);
+    expect(armed.text.includes("drop quiet")).toBe(warn);
+    expect(listing.text).not.toContain("next turn");
+    expect(shown.text).not.toContain("next turn");
+  });
+
+  it("shows quiet self-mail on a migrated notify receipt", async () => {
+    const t = await realTool("switchboard/ea", sweepReceipt({ wake: "notify" }));
+    const out = await Effect.runPromise(t.run({ action: "arm", fromUntil: "3487ad39" }));
+    expect(out.text).toContain("quiet: doesn't wake the recipient");
+    expect(out.text).toContain("next turn");
+    expect(out.data).toMatchObject({ definition: { quiet: true } });
+  });
+
+  it("describes the wake consequence in the registered quiet parameter", async () => {
+    const source = await readFile(new URL("../extensions/pi/index.ts", import.meta.url), "utf-8");
+    expect(source).toMatch(/quiet: Type\.Optional\(Type\.Boolean\(\{ description: "[^"\n]*next turn[^"\n]*drop quiet/u);
   });
 
   it("arms as the session, refuses another owner, cc from a plain desk, and someone else's status", async () => {
