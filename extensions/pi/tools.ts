@@ -608,16 +608,16 @@ export const makeTools = (deps: ToolDeps) => {
         const send = (run: Compiled) => submitChecked(host, { ...run, plan: withFrictionNote(run.plan) }, request, refusedName, route);
         const { existing, result } = yield* send(compiled);
         const note = "Web and GitHub tools are only for listed desks. This run works without them.";
-        const research = checkout === undefined && (compiled.plan.envelope.tools?.length ?? 0) > 0;
+        const { researchGrant } = compiled;
         // Identical default and explicit grants hash alike. Research inlines the brief, whereas
         // the fallback stores peon-input. Don't report that existing run as an explicit grant.
-        if (research && existing !== undefined && Object.hasOwn(existing.docs, INPUT_DOC)) {
-          if (given.tools === undefined) {return { note, result };}
+        if (researchGrant !== undefined && existing !== undefined && Object.hasOwn(existing.docs, INPUT_DOC)) {
+          if (researchGrant === "default") {return { note, result };}
           const conflict = prompt({ accepted: "an existing run with the requested tools", debug: "inspectRun returned a doc-based run", did: `called ${tool}`, fix: "ask your desk to run it, pass evidence as docs, or use tools: []", tag: "ToolsRefused", why: "this ID already runs without web and GitHub tools" });
           return { note: undefined, result: refusedRecord(request, refusedName, route, conflict) };
         }
         // Only a rejected default grant can fall back. A checkout still requires a listed desk.
-        if (given.tools !== undefined || !research ||
+        if (researchGrant !== "default" ||
           !("type" in result && result.type === "peon.refused" && result.tag === "SandboxTemplatesDeskOnly")) {
           return { note: compiled.note, result };
         }

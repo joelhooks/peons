@@ -484,6 +484,9 @@ export interface Compiled {
   readonly plan: MischiefSubmission;
   readonly docs: Readonly<Record<string, Schema.Json>>;
   readonly frozen: Frozen;
+  // Local provenance for a plain brief that actually received research tools.
+  // Never infer this from the plan: a template can bring its own tools.
+  readonly researchGrant?: "default" | "explicit";
   // One line for the caller about research tools this run doesn't get.
   readonly note?: string;
 }
@@ -796,7 +799,7 @@ export const compileRun = (request: PeonRequest, resolved: Resolved | null, load
     if ("why" in source) {
       return grants.tools !== undefined && !source.inlinable ? researchRefused(tools, source.why) : { ...compiled, note: withheldNote(source.why) };
     }
-    compiled = inlineBrief(compiled, source.brief);
+    compiled = { ...inlineBrief(compiled, source.brief), researchGrant: grants.tools === undefined ? "default" : "explicit" };
   } else if (tools.length > 0) {
     compiled = { ...compiled, note: withheldNote("a checkout run is submitted with its brief as a doc") };
   }

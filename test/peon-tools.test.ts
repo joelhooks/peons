@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as compiler from "../src/compile.ts";
 
 import { loadCatalog } from "../extensions/pi/catalog.ts";
 import { bodyRefusal } from "../extensions/pi/submission.ts";
@@ -65,6 +66,20 @@ const expectGrants = (plan: MischiefSubmission | undefined, names: readonly stri
   expect(thinkAgent(plan)?.tools).toEqual(names.length === 0 ? undefined : names);
 };
 
+// Today's templates and plain profiles don't declare their own tools. Model that
+// compiler output here without changing the real catalog or granting research.
+const ownTools = () => {
+  const { compileRun } = compiler;
+  return vi.spyOn(compiler, "compileRun").mockImplementation((...args) => {
+    const compiled = compileRun(...args);
+    const [{ target }] = args;
+    if (compiled instanceof compiler.Prompt || (target.kind === "work-type" && target.workType === "research")) {return compiled;}
+    const { plan } = compiled;
+    const tools = ["github_read"];
+    return { ...compiled, plan: { ...plan, defaults: { agent: { ...plan.defaults.agent, tools } }, envelope: { ...plan.envelope, tools } } };
+  });
+};
+
 describe("peon research tools", () => {
   it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
     const before = "315a59fa20d6a9c464b27405aefda2644383e5b318df52bb0653e0eb7822cda4";
@@ -109,6 +124,45 @@ describe("peon research tools", () => {
       expect(submissions[1]?.plan.defaults.agent).toMatchObject({ model: "luna", thinking: "low" });
     }
     expect(fake.calls.submit).toHaveLength(1);
+  });
+
+  const ownJobs = [
+    { brief: "Review.", docs: { subject: "diff" }, peon: "change-review@1" },
+    { brief: "Find callers.", model: "sol", workType: "bugfix" },
+  ];
+  it.each(ownJobs)("never strips or misreports tools owned by $brief", async (input) => {
+    using spy = ownTools();
+    const denied = fixture("on", true);
+    const refused = await run(denied.tools.peon_run(input));
+    expect(refused.text).toContain("SandboxTemplatesDeskOnly");
+    expect(refused.data).not.toHaveProperty("note");
+    expect(denied.submissions).toHaveLength(1);
+    const allowed = fixture("on");
+    const first = await run(allowed.tools.peon_run(input));
+    const replay = await run(allowed.tools.peon_run(input));
+    for (const out of [first, replay]) {
+      expect(out.isError, out.text).toBe(false);
+      expect(out.data).not.toHaveProperty("note");
+    }
+    expect(allowed.submissions).toHaveLength(1);
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it("only retries and annotates the default research job next to an independently equipped job", async () => {
+    using spy = ownTools();
+    const input = { jobs: [ownJobs[1], job] };
+    const denied = fixture("on", true);
+    const out = await run(denied.tools.peon_swarm(input));
+    expect(out.text).toContain("SandboxTemplatesDeskOnly");
+    expect(out.text).toContain("1 of 2 jobs");
+    expect(denied.submissions).toHaveLength(3);
+    const allowed = fixture("on");
+    await run(allowed.tools.peon_swarm(input));
+    const replay = await run(allowed.tools.peon_swarm(input));
+    expect(replay.isError, replay.text).toBe(false);
+    expect(replay.data).not.toHaveProperty("notes");
+    expect(allowed.submissions).toHaveLength(2);
+    expect(spy).toHaveBeenCalled();
   });
 
   it("refuses explicit grants and isolates them from default and opted-out swarm jobs", async () => {
