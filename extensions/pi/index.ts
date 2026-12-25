@@ -224,7 +224,7 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
       message: Type.Optional(Type.String({ maxLength: 20_000 })),
       onCalendar: Type.Optional(Type.String({ description: "systemd OnCalendar spec, instead of intervalSeconds, for clock gates." })),
       owner: Type.Optional(Type.String({ description: "Rat King name the mail signs as. Default: this session. Only peons/desk and switchboard may set another." })),
-      quiet: Type.Optional(Type.Boolean({ description: "Deliver without waking." })),
+      quiet: Type.Optional(Type.Boolean({ description: "Mail waits until the recipient's next turn without waking them; drop quiet if the desk has to act, especially for failure alarms or self-mail." })),
       summary: Type.Optional(Type.String({ maxLength: 280 })),
       timeoutSeconds: Type.Optional(Type.Integer({ description: "Expiry; the owner gets one 'watch expired' mail.", minimum: 1 })),
       to: Type.Optional(Type.Array(Type.String(), { description: "Default: [owner].", maxItems: 4 })),
