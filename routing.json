@@ -142,24 +142,24 @@
     "scan": {
       "specialist": {
         "profile": {
-          "model": "claude-bridge/claude-haiku-5-5",
+          "model": "openai-codex/gpt-6-luna",
           "thinking": "low"
         }
       },
       "status": "provisional",
-      "why": "Joel's Haiku tier for quick scans and read-only sweeps.",
-      "source": "Joel 2026-10-10, fleet prompt Models section"
+      "why": "Luna supports read-only scans on Mischief, including jobs with customer data.",
+      "source": "Peons #738, #739"
     },
     "gather": {
       "specialist": {
         "profile": {
-          "model": "claude-bridge/claude-haiku-5-5",
+          "model": "openai-codex/gpt-6-luna",
           "thinking": "low"
         }
       },
       "status": "provisional",
-      "why": "Joel's Haiku tier for data gathering.",
-      "source": "Joel 2026-10-10, fleet prompt Models section"
+      "why": "Luna supports data gathering on Mischief, including jobs with customer data.",
+      "source": "Peons #738, #739"
     },
     "ui": {
       "specialist": {

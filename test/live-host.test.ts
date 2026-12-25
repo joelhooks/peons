@@ -143,6 +143,7 @@ describe("live run host", () => {
     { body: { _tag: "NotGranted", code: [17], message: "No inspectRun grant." }, detail: ": NotGranted: No inspectRun grant.", hint: grantHint, status: 401 },
     { body: null, detail: "", hint: "ask peons/desk to check why Mischief could not authenticate this request", status: 401 },
     { body: { code: "NotRegistered", error: "No matching directory entry." }, detail: ": NotRegistered: No matching directory entry.", hint: registrationHint, status: 401 },
+    { body: { error: "FleetCredentialScanLimit", message: "Limit" }, detail: ": FleetCredentialScanLimit: Limit", hint: authHint, status: 403 },
     { body: { _tag: "Directory.Miss", code: "Caller.NotFound" }, detail: ": Directory.Miss: Caller.NotFound", hint: authHint, status: 403 },
     { body: { _tag: "NotGranted", message: "fleet.directory.lookup" }, detail: ": NotGranted: fleet.directory.lookup", hint: grantHint, status: 403 },
     { body: { _tag: "FleetDirectoryUnconfirmed", message: "FleetKeyRefreshCoolingDown" }, detail: ": FleetDirectoryUnconfirmed: [refusal details withheld: possible credential]", hint: authHint, status: 403 },
@@ -220,6 +221,19 @@ describe("live run host", () => {
     expect(fake.calls.submit).toHaveLength(15);
   });
 
+  it("isolates a desk-only 403 without retrying a plan with no research grants or reflecting prose", async () => {
+    let attempts = 0;
+    const { swarm } = await failingJob(async () => {
+      attempts += 1;
+      return await jsonResponse({ error: "SandboxTemplatesDeskOnly", message: "private evidence" }, 403);
+    });
+    const out = await swarm();
+    expect(out.isError).toBe(false);
+    expect(out.text).toContain("SandboxTemplatesDeskOnly");
+    expect(JSON.stringify(out)).not.toContain("private evidence");
+    expect(attempts).toBe(1);
+  });
+
   it("never reflects an unexpected scanner message into a refusal", async () => {
     const { tools } = await failingJob(async () => await jsonResponse({ error: "FleetSubmissionRefused", message: "private brief 2 and private evidence" }, 403));
     const out = await Effect.runPromise(tools.peon_run({ brief: "private brief 2", docs: { patch: "private evidence" }, runId: "batch-2", workType: "scan" }));
@@ -228,6 +242,7 @@ describe("live run host", () => {
   });
 
   it.each([
+    [401, "SandboxTemplatesDeskOnly", "SandboxTemplatesDeskOnly"],
     [403, "NotGranted", "capability grant"],
     [401, "AuthRequired", "authenticate"],
     [403, "Unrecognized", "authenticate"],

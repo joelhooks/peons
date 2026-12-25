@@ -71,6 +71,8 @@ The route is provisional and needs Mischief's OpenCode Go provider enabled. It u
 
 #### Research tools and docs
 
+Only listed desks can submit plans with web or GitHub tools. If Mischief refuses a plain brief for that reason, Peons retries default grants once without tools, under the same run ID, and tells you. This applies per swarm job. An explicit nonempty `tools` list never falls back: ask your desk to run it, pass evidence as `docs` instead of requesting tools, or opt out with `tools: []`. A checkout still needs a listed desk.
+
 Mischief withholds research tools from any run submitted with docs, so private text in a doc can't reach a search query. That includes docs Peons writes itself. So:
 
 - A research run on a `{profile}` route with a plain brief submits no docs. Its brief goes straight into the prompt, and its frozen record goes in the plan's `goal`, which Mischief never sends to a model. When a report has no `peon-frozen` doc, the tools fetch the record with `readRun`. A caller that Mischief grants `inspectRun` but not `readRun` gets the same `FrozenRouteMissing` refusal as for a run with no record.

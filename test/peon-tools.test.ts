@@ -1,7 +1,9 @@
 import { Effect, Schema } from "effect";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as compiler from "../src/compile.ts";
 
 import { loadCatalog } from "../extensions/pi/catalog.ts";
+import { bodyRefusal } from "../extensions/pi/submission.ts";
 import { makeTools } from "../extensions/pi/tools.ts";
 import { checkSubmission, isCompound, isFinal, mischiefRunId, sha256 } from "../src/compile.ts";
 import type { MischiefSubmission } from "../src/compile.ts";
@@ -13,11 +15,16 @@ const liveCatalog = await Effect.runPromise(loadCatalog(ROOT));
 const checkout = { repo: "example/docs", sha: "a".repeat(40) };
 const job = { brief: "Check the public release notes.", workType: "research" };
 
-const fixture = (peonTools?: "on" | "off") => {
+const fixture = (peonTools?: "on" | "off", unlisted = false) => {
   const fake = fakeHost();
   const submissions: { docs: Readonly<Record<string, Schema.Json>>; plan: MischiefSubmission; runId: string }[] = [];
   const host: typeof fake.host = { ...fake.host, submit: (runId, plan, docs) => {
     submissions.push({ docs, plan, runId });
+    if (unlisted && plan.envelope.tools !== undefined) {
+      const refusal = bodyRefusal(403, { error: "SandboxTemplatesDeskOnly", message: "private evidence" });
+      if (refusal === null) {throw new Error("missing desk refusal");}
+      return Effect.fail(refusal);
+    }
     return fake.host.submit(runId, plan, docs);
   } };
   const tools = makeTools({ catalog: liveCatalog, checkout: true, cwd: "/work", desk: Effect.succeed(DESK), files: memoryFiles().files, host: Effect.succeed(host), ...(peonTools === undefined ? {} : { peonTools }) });
@@ -59,6 +66,20 @@ const expectGrants = (plan: MischiefSubmission | undefined, names: readonly stri
   expect(thinkAgent(plan)?.tools).toEqual(names.length === 0 ? undefined : names);
 };
 
+// Today's templates and plain profiles don't declare their own tools. Model that
+// compiler output here without changing the real catalog or granting research.
+const ownTools = () => {
+  const { compileRun } = compiler;
+  return vi.spyOn(compiler, "compileRun").mockImplementation((...args) => {
+    const compiled = compileRun(...args);
+    const [{ target }] = args;
+    if (compiled instanceof compiler.Prompt || (target.kind === "work-type" && target.workType === "research")) {return compiled;}
+    const { plan } = compiled;
+    const tools = ["github_read"];
+    return { ...compiled, plan: { ...plan, defaults: { agent: { ...plan.defaults.agent, tools } }, envelope: { ...plan.envelope, tools } } };
+  });
+};
+
 describe("peon research tools", () => {
   it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
     const before = "315a59fa20d6a9c464b27405aefda2644383e5b318df52bb0653e0eb7822cda4";
@@ -75,13 +96,88 @@ describe("peon research tools", () => {
       investigation_review: { evidence: "release notes" },
       review: { subject: "diff" },
     };
-    // These existing Haiku/Sonnet routes need a gateway-supported model override.
-    const override = ["bugfix", "refactor", "scan", "gather"].includes(workType) ? { model: "sol" } : {};
+    // The Sonnet routes need a gateway-supported model override.
+    const override = ["bugfix", "refactor"].includes(workType) ? { model: "sol" } : {};
     const { submissions, tools } = fixture(peonTools);
     const result = await run(tools.peon_run({ ...job, docs: docs[workType] ?? {}, workType, ...override }));
     expect(result.isError, result.text).toBe(false);
     const expected = peonTools === "on" && grantedWorkTypes.has(workType) ? allTools : [];
     expectGrants(submissions[0]?.plan, expected);
+  });
+
+  it.each(["gather", "scan", "research", "skim"])("retries only default grants on the same %s ID and starts once", async (workType) => {
+    const { fake, submissions, tools } = fixture("on", true);
+    const input = { ...job, workType };
+    const out = await run(tools.peon_run(input));
+    expect(out.isError, out.text).toBe(false);
+    expect(out.text).toMatch(/listed desks.*without/u);
+    const replay = await run(tools.peon_run(input));
+    expect(replay.text).toContain("without");
+    const explicit = await run(tools.peon_run({ ...input, tools: allTools }));
+    expect(explicit.isError).toBe(true);
+    expect(explicit.text).toContain("without");
+    expect(submissions).toHaveLength(2);
+    expect(submissions[1]?.runId).toBe(submissions[0]?.runId);
+    expectGrants(submissions[0]?.plan, allTools);
+    expectGrants(submissions[1]?.plan, []);
+    if (workType === "gather" || workType === "scan") {
+      expect(submissions[1]?.plan.defaults.agent).toMatchObject({ model: "luna", thinking: "low" });
+    }
+    expect(fake.calls.submit).toHaveLength(1);
+  });
+
+  const ownJobs = [
+    { brief: "Review.", docs: { subject: "diff" }, peon: "change-review@1" },
+    { brief: "Find callers.", model: "sol", workType: "bugfix" },
+  ];
+  it.each(ownJobs)("never strips or misreports tools owned by $brief", async (input) => {
+    using spy = ownTools();
+    const denied = fixture("on", true);
+    const refused = await run(denied.tools.peon_run(input));
+    expect(refused.text).toContain("SandboxTemplatesDeskOnly");
+    expect(refused.data).not.toHaveProperty("note");
+    expect(denied.submissions).toHaveLength(1);
+    const allowed = fixture("on");
+    const first = await run(allowed.tools.peon_run(input));
+    const replay = await run(allowed.tools.peon_run(input));
+    for (const out of [first, replay]) {
+      expect(out.isError, out.text).toBe(false);
+      expect(out.data).not.toHaveProperty("note");
+    }
+    expect(allowed.submissions).toHaveLength(1);
+    expect(spy).toHaveBeenCalledTimes(3);
+  });
+
+  it("only retries and annotates the default research job next to an independently equipped job", async () => {
+    using spy = ownTools();
+    const input = { jobs: [ownJobs[1], job] };
+    const denied = fixture("on", true);
+    const out = await run(denied.tools.peon_swarm(input));
+    expect(out.text).toContain("SandboxTemplatesDeskOnly");
+    expect(out.text).toContain("1 of 2 jobs");
+    expect(denied.submissions).toHaveLength(3);
+    const allowed = fixture("on");
+    await run(allowed.tools.peon_swarm(input));
+    const replay = await run(allowed.tools.peon_swarm(input));
+    expect(replay.isError, replay.text).toBe(false);
+    expect(replay.data).not.toHaveProperty("notes");
+    expect(allowed.submissions).toHaveLength(2);
+    expect(spy).toHaveBeenCalled();
+  });
+
+  it("refuses explicit grants and isolates them from default and opted-out swarm jobs", async () => {
+    const { fake, submissions, tools } = fixture("on", true);
+    const explicit = { ...job, tools: ["github_read"] };
+    const single = await run(tools.peon_run(explicit));
+    expect(single.isError).toBe(true);
+    expect(single.text).toMatch(/ask your desk.*docs.*tools: \[\]/u);
+    expect(submissions).toHaveLength(1);
+    const out = await run(tools.peon_swarm({ jobs: [job, explicit, { ...job, tools: [] }] }));
+    expect(out.text).toContain("1 of 3 jobs");
+    expect(out.text).toContain("ask your desk");
+    expect(JSON.stringify([single, out])).not.toContain("private evidence");
+    expect(submissions).toHaveLength(5);
+    expect(fake.calls.submit).toHaveLength(2);
   });
 
   it("grants tools to a DeepSeek research override and keeps shell grants for a checkout", async () => {

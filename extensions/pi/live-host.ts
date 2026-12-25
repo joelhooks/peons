@@ -94,7 +94,7 @@ const decodeHttpRefusal = Schema.decodeUnknownOption(Schema.Struct({
 const asText = (value: unknown) => typeof value === "string" && value.trim() !== "" ? value : undefined;
 const opaqueCredential = /[A-Za-z0-9+/_-]{24,}|\beyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/u;
 // These exact wire constants are known labels, not reflected opaque values.
-const safeLongLabels = new Set(["FleetDirectoryUnconfirmed", "FleetKeyRefreshCoolingDown"]);
+const safeLongLabels = new Set(["FleetDirectoryUnconfirmed", "FleetKeyRefreshCoolingDown", "SandboxTemplatesDeskOnly", "FleetCredentialScanLimit"]);
 const sensitiveRefusalText = (text: string, token: string) => text.includes(token) || opaqueCredential.test(text) || looksLikeCredential(text);
 const refusalHint = (reported: ReadonlySet<string | undefined>) => {
   if (reported.has("UnknownRun")) {return "that run ID isn't yours, or doesn't exist";}
@@ -109,11 +109,11 @@ const authRefused = (name: string, status: number, body: unknown, token: string)
   const error = asText(fields.error);
   const reason = asText(fields.message) ?? asText(fields.reason);
   // Mischief's capability errors use _tag; its HTTP admission layer also uses code/error.
-  const tag = asText(fields._tag) ?? (reason === undefined ? undefined : error);
+  const tag = asText(fields._tag) ?? (reason !== undefined || (error !== undefined && safeLongLabels.has(error)) ? error : undefined);
   const code = typeof fields.code === "number" && Number.isFinite(fields.code) ? String(fields.code) : asText(fields.code);
   const message = name === "submitPlan" ? undefined : reason ?? error;
   const labels = [...new Set([tag, code])].filter((label): label is string => label !== undefined && (
-    ((label === fields._tag || label === fields.code) && safeLongLabels.has(label))
+    safeLongLabels.has(label)
     || (/^[A-Za-z0-9_.-]{1,40}$/u.test(label) && !sensitiveRefusalText(label, token))
   ));
   if (message !== undefined && !labels.includes(message)) {
