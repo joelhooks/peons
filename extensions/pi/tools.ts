@@ -12,7 +12,7 @@ import { StringDecoder } from "node:string_decoder";
 import { Array as Arr, Effect, Option, Result, Schema } from "effect";
 
 import { Brief, Check, Checkout, PeonRequest, ResearchTool } from "../../src/contract.ts";
-import { DocKey, FROZEN_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, researchToolsFor, selectModel, sha256, thinkNames } from "../../src/compile.ts";
+import { DocKey, FROZEN_DOC, INPUT_DOC, ModelOverride, Prompt, canonical, compileRun, findThink, isCompound, isFinal, issuesOf, mischiefRunId, nameOf, prompt, researchToolsFor, selectModel, sha256, thinkNames } from "../../src/compile.ts";
 import type { Compiled, FrozenStep, MischiefStep, MischiefSubmission, StateNode } from "../../src/compile.ts";
 import { withFrictionNote } from "../../src/friction.ts";
 import { RouteRefused, resolveRoute } from "../../src/routing.ts";
@@ -113,14 +113,14 @@ const refusedRecord = (request: Addressed, template: string, route: FrozenStep["
 
 // Inspect first, submit only when the host has no such run. A host lookup, not a local cache, is what
 // makes this safe across a crash.
-export const submitOnce = (host: RunHostPort, compiled: Compiled, request: Addressed, refusedTemplate: string, route: FrozenStep["route"]) =>
+const submitChecked = (host: RunHostPort, compiled: Compiled, request: Addressed, refusedTemplate: string, route: FrozenStep["route"]) =>
   Effect.gen(function* submitOnceGen() {
     const existing = yield* host.inspect(compiled.runId).pipe(
       Effect.asSome,
       Effect.catchTag("UnknownRun", () => Effect.succeed(Option.none<RunReport>())),
     );
-    if (Option.isSome(existing)) {return fromRunReport(existing.value, request);}
-    return yield* host.submit(compiled.runId, compiled.plan, compiled.docs).pipe(
+    if (Option.isSome(existing)) {return { existing: existing.value, result: fromRunReport(existing.value, request) };}
+    const result = yield* host.submit(compiled.runId, compiled.plan, compiled.docs).pipe(
       Effect.map((report) => fromRunReport(report, request)),
       Effect.catchTag("PlanRefused", (refused) => {
         if (refused instanceof BodyRefused) {return Effect.succeed(refusedRecord(request, refusedTemplate, route, refused.refusal));}
@@ -128,7 +128,10 @@ export const submitOnce = (host: RunHostPort, compiled: Compiled, request: Addre
         return Effect.succeed(fromRunReport(submitted, request));
       }),
     );
+    return { existing: undefined, result };
   });
+
+export const submitOnce = (...args: Parameters<typeof submitChecked>) => submitChecked(...args).pipe(Effect.map(({ result }) => result));
 
 const hostFailure = (tool: string) => (failure: { readonly message: string }) =>
   Effect.succeed<ToolOutput>({ data: { tag: "HostFailure" }, isError: true, text: failure.message.startsWith("HostFailure:") ? failure.message : `HostFailure: you called ${tool}, and it failed because ${failure.message}\nAccepted: a reachable Mischief worker\nFix: retry the same call\nDebug: ${DEBUG}` });
@@ -273,7 +276,11 @@ const swarmPreview = (results: readonly (PeonRunResult | null)[], runIds: readon
     return kind === "done" || kind === "running" ? group.slice(0, 4) : group;
   }).slice(0, SWARM_PREVIEW_LINES) : rows;
   const lines = visible.map(({ index, result }) => {
-    const reason = result !== null && "type" in result && result.type === "peon.refused" && isBodyError(result.tag) ? `: ${result.debug}` : "";
+    let reason = "";
+    if (result !== null && "type" in result && result.type === "peon.refused") {
+      if (result.tag === "SandboxTemplatesDeskOnly" || result.tag === "ToolsRefused") {reason = `: ${result.fix}. ${result.debug}`;}
+      else if (isBodyError(result.tag)) {reason = `: ${result.debug}`;}
+    }
     const line = `${index}. ${result === null ? `missing · ${runIds[index] ?? ""}` : (resultText(result, readHint).split("\n")[0] ?? "")}${reason}`;
     return wide ? previewLine(line) : line;
   });
@@ -596,7 +603,31 @@ export const makeTools = (deps: ToolDeps) => {
       if (checkout !== undefined) {yield* checkoutOf(tool, checkout, deps.checkout === true);}
       const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded, grantsOf(given));
       if (compiled instanceof Prompt) {return refusedAs(refusedName, routeOf(resolved), compiled);}
-      return { compiled: { ...compiled, plan: withFrictionNote(compiled.plan) }, digest: sha256(canonical(identity)), refusedName, request, route: compiled.frozen.steps[compiled.frozen.final]?.route ?? null };
+      const route = compiled.frozen.steps[compiled.frozen.final]?.route ?? null;
+      const submit = (host: RunHostPort) => Effect.gen(function* submitPrepared() {
+        const send = (run: Compiled) => submitChecked(host, { ...run, plan: withFrictionNote(run.plan) }, request, refusedName, route);
+        const { existing, result } = yield* send(compiled);
+        const note = "Web and GitHub tools are only for listed desks. This run works without them.";
+        const research = checkout === undefined && (compiled.plan.envelope.tools?.length ?? 0) > 0;
+        // Identical default and explicit grants hash alike. Research inlines the brief, whereas
+        // the fallback stores peon-input. Don't report that existing run as an explicit grant.
+        if (research && existing !== undefined && Object.hasOwn(existing.docs, INPUT_DOC)) {
+          if (given.tools === undefined) {return { note, result };}
+          const conflict = prompt({ accepted: "an existing run with the requested tools", debug: "inspectRun returned a doc-based run", did: `called ${tool}`, fix: "ask your desk to run it, pass evidence as docs, or use tools: []", tag: "ToolsRefused", why: "this ID already runs without web and GitHub tools" });
+          return { note: undefined, result: refusedRecord(request, refusedName, route, conflict) };
+        }
+        // Only a rejected default grant can fall back. A checkout still requires a listed desk.
+        if (given.tools !== undefined || !research ||
+          !("type" in result && result.type === "peon.refused" && result.tag === "SandboxTemplatesDeskOnly")) {
+          return { note: compiled.note, result };
+        }
+        // Recompile the ordinary doc-based plan, keeping the original identity and inspect-before-submit.
+        const bare = compileRun(request, resolved, loaded);
+        if (bare instanceof Prompt) {return { note: undefined, result: refusedRecord(request, refusedName, route, bare) };}
+        const fallback = yield* send(bare);
+        return { note: "type" in fallback.result && fallback.result.type === "peon.refused" ? undefined : note, result: fallback.result };
+      });
+      return { compiled, digest: sha256(canonical(identity)), request, submit };
     });
 
   const peon_run = (raw: unknown) =>
@@ -608,8 +639,8 @@ export const makeTools = (deps: ToolDeps) => {
       const prepared = yield* runOf("peon_run", given, desk, (content) => `auto-${sha256(canonical(content)).slice(0, 24)}`);
       if ("refused" in prepared) {return prepared.refused;}
       const host = yield* hostFor("peon_run");
-      const result = yield* submitOnce(host, prepared.compiled, prepared.request, prepared.refusedName, prepared.route);
-      const { note, runId } = prepared.compiled;
+      const { result, note } = yield* prepared.submit(host);
+      const { runId } = prepared.compiled;
       const out = output(result, { mischiefRunId: runId, ...(note === undefined ? {} : { note }) });
       return note === undefined || out.isError ? out : { ...out, text: `${out.text}\n${note}` };
     }).pipe(finish("peon_run"));
@@ -678,8 +709,9 @@ export const makeTools = (deps: ToolDeps) => {
       let submitted = 0;
       const counted: RunHostPort = { ...host, submit: (...args) => host.submit(...args).pipe(Effect.tap(() => Effect.sync(() => {submitted += 1;}))) };
       const results: PeonRunResult[] = [];
+      const jobNotes: (string | undefined)[] = [];
       for (const batch of Arr.chunksOf(ready, 4)) {
-        const outcomes = yield* Effect.forEach(batch, (one) => submitOnce(counted, one.compiled, one.request, one.refusedName, one.route).pipe(Effect.result), { concurrency: 4 });
+        const outcomes = yield* Effect.forEach(batch, (one) => one.submit(counted).pipe(Effect.result), { concurrency: 4 });
         for (const outcome of outcomes) {
           if (Result.isFailure(outcome)) {
             const index = results.length;
@@ -688,13 +720,14 @@ export const makeTools = (deps: ToolDeps) => {
             const text = failed.text.replace("HostFailure: ", `HostFailure: ${context}. `).replace("\nDebug:", ". The same call resumes without starting anything twice.\nDebug:");
             return { data: { index, runId: planned[index], submitted, swarmId, tag: "HostFailure" }, isError: true, text };
           }
-          results.push(outcome.success);
+          results.push(outcome.success.result);
+          jobNotes.push(outcome.success.note);
         }
       }
       const runIds = jobs.map(({ runId }) => runId);
       const { counts, lines } = swarmPreview(results, runIds, false);
       const summary = wide ? `${results.length} peons · ${swarmSummary(counts)}` : `${results.length} peons`;
-      const notes = swarmNotes(ready.map(({ compiled }) => compiled.note));
+      const notes = swarmNotes(jobNotes);
       return { data: { ...(wide ? { counts } : {}), ...(notes.length === 0 ? {} : { notes }), results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${summary}`, ...lines, ...notes, `Watch it with peon_status({ swarmId: "${swarmId}" }).`].join("\n") };
     }).pipe(finish("peon_swarm"));
 

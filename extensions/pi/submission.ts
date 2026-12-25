@@ -7,7 +7,7 @@ import { PlanRefused } from "./host.ts";
 // Unlike a declared PlanRefused (422), it needs a body-specific fix.
 export class BodyRefused extends PlanRefused.extend<BodyRefused>("BodyRefused")({ refusal: Prompt }) {}
 
-const BodyError = Schema.Literals(["FleetBodyTooLarge", "FleetCredentialScanLimit", "FleetSubmissionRefused"]);
+const BodyError = Schema.Literals(["FleetBodyTooLarge", "FleetCredentialScanLimit", "FleetSubmissionRefused", "SandboxTemplatesDeskOnly"]);
 export const isBodyError = Schema.is(BodyError);
 const decodeBodyError = Schema.decodeUnknownOption(Schema.Struct({ error: BodyError, message: Schema.optionalKey(Schema.Unknown) }));
 const tooLarge = /^(?:Directory requests may carry at most \d+ bytes\. Send a smaller JSON body and retry\.|Requests may carry at most \d+ bytes\. This one is larger, so nothing was stored or run\. Send only the parts of each doc the steps need, or split the work into several runs, then retry\.)$/u;
@@ -25,6 +25,11 @@ export const bodyRefusal = (status: number, body: unknown) => {
     accepted,
     debug: `Mischief submitPlan (HTTP ${status})`, did: "called submitPlan", fix, tag: error, why,
   }) });
+  if (status === 403 && error === "SandboxTemplatesDeskOnly") {
+    return refuse("Only listed desks can submit plans with web and GitHub tools or a checkout",
+      "ask your desk to run it, pass the evidence as docs, or use tools: [] without a checkout",
+      "a model-only plan or a submission from a listed desk");
+  }
   if (status === 413 && error === "FleetBodyTooLarge") {
     return refuse(typeof message === "string" && tooLarge.test(message) ? message : "the submission exceeds the request size limit", "send only the parts of each doc the steps need, or split the work into several runs, then retry");
   }
