@@ -14,7 +14,7 @@
 // Exit codes: the table, which ones restart (only 1 and 2) and which wins when several apply all
 // live in exits.ts. The code is computed once, at the end, from every outcome of the run.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import nodePath from "node:path";
 import { parseArgs } from "node:util";
 
@@ -24,7 +24,7 @@ import { connect } from "./github.ts";
 import { codeOf, pickExit } from "./exits.ts";
 import type { ExitName } from "./exits.ts";
 import { LOCK_BUSY, acquireLock, releaseLock } from "./lock.ts";
-import { deliver, planSend, ratkingRunner } from "./mail.ts";
+import { deliver, mailBody, planSend, ratkingRunner } from "./mail.ts";
 import { pacific } from "./page.ts";
 import type { RepoEntry, Unreadable } from "./page.ts";
 import { connectPeons } from "./peons.ts";
@@ -33,8 +33,8 @@ import type { Peons } from "./peons.ts";
 import { addSection, hasPending, migrate, queueQuiet, readCursorOf, sectionIdFor, settle, trouble } from "./settle.ts";
 import type { PendingItem, State } from "./settle.ts";
 import { addItems, loadTakes, saveTakes } from "./takes.ts";
-import type { TakeItem, Takes } from "./takes.ts";
-import { decide, parseVerdict } from "./verdict.ts";
+import type { Takes } from "./takes.ts";
+import { parseVerdict, reviewRange } from "./verdict.ts";
 import type { Verdict } from "./verdict.ts";
 
 const HERE = import.meta.dirname;
@@ -80,6 +80,7 @@ interface Route {
   readonly match: string;
   readonly desk: string;
   readonly canWake?: boolean;
+  readonly takePaths?: readonly string[];
   readonly note?: string;
 }
 interface Owners {
@@ -107,6 +108,7 @@ Rules: claim only what the evidence shows. Plain English, short sentences, no hy
 
 breaksUs is narrow: true only if the ecosystem doc says we run this exact repo AND the patches show a change that will make our use of it fail or misbehave on upgrade (something we use removed or renamed, a default we rely on flipped, an incompatible config or API format, an upgrade that cannot install). Features, fixes, refactors and performance work are false. When unsure, false. If true, list in breakingFiles the changed source file paths, exactly as they appear under "Files changed", that make the break.
 
+${route?.takePaths === undefined ? "" : `Only recommend taking changes under these paths (a final * matches a filename suffix): ${route.takePaths.join(", ")}. Other changes are for information only. If the file list is incomplete, flag uncertain suggestions for a path check.`}
 If takeScore is 2 or 3, list in takes each concrete thing worth taking (one to three), each with a short imperative title (like "Merge the Bluetooth reconnect fix into hex-joel") and a one-line why. Otherwise takes is empty.
 
 Reply with ONLY one JSON object in a \`\`\`json fence, with exactly these keys:
@@ -190,35 +192,6 @@ const unjudgedEntry = (m: Movement): Pick<RepoEntry, "affects" | "changed" | "he
 });
 
 // ---------- mail ----------
-const mailBody = (entries: readonly { entry: RepoEntry; items: readonly TakeItem[] }[], sweepIds: readonly string[]) => {
-  const anyItems = entries.some((e) => e.items.length > 0);
-  return [
-    anyItems
-      ? "Upstream watch: what moved upstream in repos you own. Items marked TAKE are worth taking: you're expected to take them (or decline with a reason) and report back. The rest is for your information."
-      : "Upstream watch: what moved upstream in repos you own. For your information; nothing here is marked worth taking.",
-    "",
-    ...entries.flatMap(({ entry: e, items }) => [
-      `## ${e.repo}${e.breaksUs ? " (may break what you run)" : ""}`,
-      `What changed: ${e.changed}`,
-      `Worth taking: ${e.take}`,
-      `Affects us: ${e.affects}`,
-      ...items.map((i) => `TAKE ${i.id}: ${i.title}. Why: ${i.why}`),
-      `Links: ${[e.compareUrl, ...e.releaseUrls.map((r) => r.url)].filter((x) => x !== null).join(" ") || e.url}`,
-      "",
-    ]),
-    ...(anyItems
-      ? [
-          "Report back for each TAKE item, on Sloat:",
-          "  upstream-watch took <owner/repo> <id> --status in-progress|taken|declined [--link https://<where to load it>] [--note \"…\"] --by <your desk>",
-          "For example: upstream-watch took anomalyco/hex hex-1 --status taken --link https://… --by phone-apps/phone-apps-desk",
-          "Off Sloat, mail peons/desk the same fields and it records them. A link should load the result: a build, an update, a new tool.",
-          "",
-        ]
-      : []),
-    `Digest: ${PAGE_URL}#sweep-${sweepIds.at(-1) ?? ""}`,
-  ].join("\n");
-};
-
 const names = (entries: readonly RepoEntry[]) => {
   const short = entries.map((e) => e.repo.split("/")[1] ?? e.repo);
   return `${short.slice(0, 3).join(", ")}${short.length > 3 ? ` and ${short.length - 3} more` : ""}`;
@@ -336,13 +309,12 @@ const sweep = async (): Promise<number> => {
     };
     if (verdict !== null) {
       state.judgeTrouble = trouble(state.judgeTrouble, name, nowIso, null);
-      const decision = decide({ canWake: route?.canWake === true, changedFiles: m.files.filter((f) => f.shown).map((f) => f.name), isNewRepo: m.isNewRepo, verdict });
+      const { decision, fields, items } = reviewRange({ canWake: route?.canWake === true, files: m.files, isNewRepo: m.isNewRepo, takePaths: route?.takePaths, truncated: m.filesIncomplete ?? m.truncated, verdict });
       const note: RepoEntry["note"] = route === null ? "none" : held.has(name) ? "held" : decision.wake && route.desk !== DESK ? "wake" : "quiet";
-      const entry: RepoEntry = { ...base, affects: verdict.affects, breaksUs: decision.breaks, changed: verdict.changed, headline: verdict.headline, judged: "peon", note, take: verdict.take, takeScore: verdict.takeScore };
+      const entry: RepoEntry = { ...base, ...fields, breaksUs: decision.breaks, judged: "peon", note };
       sectionRepos.push(entry);
       // Actionable: a desk owns it, the judge says it's worth taking, and it touches something we run.
-      if (route !== null && verdict.takeScore >= 2 && !/^no\b/iu.test(verdict.affects.trim())) {
-        const items = verdict.takes.length > 0 ? verdict.takes : [{ title: verdict.take, why: verdict.headline }];
+      if (route !== null && items.length > 0) {
         const added = addItems(takes, { at: nowIso, desk: route.desk, items, repo: name, sweepId: sectionId });
         log(`take items for ${name}: ${added.map((i) => i.id).join(", ")}`);
       }
@@ -470,7 +442,7 @@ const deliverQueued = async (state: State, takes: Takes, owners: Owners, save: (
     const withItems = items.map((p) => ({
       entry: p.entry,
       items: takes.items.filter((i) => {
-        const fits = i.repo === p.repo && i.sweepId === p.sweepId && !listed.has(i.id);
+        const fits = p.entry.fyi !== true && i.repo === p.repo && i.sweepId === p.sweepId && !listed.has(i.id);
         if (fits) {
           listed.add(i.id);
         }
@@ -478,8 +450,9 @@ const deliverQueued = async (state: State, takes: Takes, owners: Owners, save: (
       }),
     }));
     const wake = entries.some((e) => e.note === "wake");
-    const summary = wake ? `Upstream change in ${names(entries.filter((e) => e.note === "wake"))} may break what you run` : `Upstream: ${names(entries)} moved; notes on what to take`;
-    const sent = await deliver(ratkingRunner, planSend({ body: mailBody(withItems, [...new Set(items.map((p) => p.sweepId))]), desk: DESK, selfAs: SELF_AS, summary, to: desk, wake }));
+    const quietSummary = entries.every((e) => e.fyi === true) ? `For your information: ${names(entries)} moved` : `Upstream: ${names(entries)} moved; notes on what to take`;
+    const summary = wake ? `Upstream change in ${names(entries.filter((e) => e.note === "wake"))} may break what you run` : quietSummary;
+    const sent = await deliver(ratkingRunner, planSend({ body: mailBody(withItems, `${PAGE_URL}#sweep-${items.at(-1)?.sweepId ?? ""}`, hostname()), desk: DESK, selfAs: SELF_AS, summary, to: desk, wake }));
     if (sent.ok) {
       for (const p of items) {
         p.mail = "done";

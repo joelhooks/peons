@@ -10,7 +10,7 @@ This is context for the peon that judges each upstream repo. Every line says whe
 
 ## Things we run that came from, or track, anomalyco
 
-- **hex → Jex.** Jex, Joel's dictation app, is built from the private `joelhooks/hex-joel`, which started as a fork of `anomalyco/hex`. Upstream hex changes may need merging into hex-joel. `transcribe.cpp` is hex's transcription engine. Owner: phone-apps desk.
+- **hex → Jex.** Jex, Joel's dictation app, is built from the private `joelhooks/hex-joel`, which started as a fork of `anomalyco/hex`. Jex keeps only Hex's iPhone app. The desk cannot merge desktop changes. `transcribe.cpp` is hex's transcription engine. Owner: phone-apps desk.
 - **opencode.** Installed fleet-wide by mise. Changes to its CLI, config, plugins, server API or providers can change how it behaves for us. `models.dev` is the model catalog opencode reads. Owner: peons desk.
 - **opentui, psychoscript.** opencode's TUI framework and scripting layer; watched by the peons desk for patterns and reuse.
 - **rift.** Worktree and clone tooling; the fleet uses `rift` (our rules warn that `rift gc` can delete untracked work). Owner: fleet-compute desk.
