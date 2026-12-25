@@ -23,13 +23,13 @@ Once a day, with no agent session alive, we read what the watched GitHub orgs sh
    - One note per owning desk. Items marked TAKE tell the desk it's expected to take them or decline, and give the exact `took` command to report back.
    - Notes are quiet. A desk wakes only when code decides so: `canWake` in `owners.json`, plus the judge's `breaksUs` flag, plus cited changed source files that really are in the diff.
    - Switchboard hears only about validated breaks and new repos, the latter a GitHub fact.
-   - Notes for peons/desk itself are signed `UPSTREAM_WATCH_SELF_AS` and are always quiet.
+   - The signing desk reads `digest.json` and `takes.json` directly. The sweep lists its notes instead of mailing them, including notes queued by older sweeps.
    - Every value goes in `--flag=value` form, so text starting with `-` can't read as a flag.
-6. **Settles.** A repo's bookmark moves only over items that are published, mailed and noticed. Anything undelivered stays queued and is retried next run without re-judging.
+6. **Settles.** A repo's bookmark moves only over items that are published with all required desk and Switchboard notices delivered. Anything undelivered stays queued and is retried next run without re-judging.
 
 ## Reporting what you took
 
-On Sloat:
+On the host that runs the timer:
 
 ```sh
 upstream-watch list --open                       # what's waiting, with ids
@@ -44,7 +44,7 @@ upstream-watch add anomalyco/hex --title "…" --why "…"   # an item found out
 - Each record re-renders the page at once.
 - No queue. `took` waits for the lock up to 4 hours (longer than any sweep) and says when it is waiting. If it still can't get the lock it prints NOT RECORDED and exits 75: run it again, or mail peons/desk.
 - Text that starts with "-" goes in `--flag=value` form: `--note="- shipped"`.
-- Off Sloat, mail peons/desk the same fields and it records them.
+- From another host, mail peons/desk the same fields and it records them.
 
 ## Exit codes (the sweep)
 
@@ -60,7 +60,7 @@ The table lives in `exits.ts`; a test checks the unit's `RestartPreventExitStatu
 | 6 | ALARM: every repo unreadable (GitHub or token outage) | no | |
 | 7 | repos moved but none could be judged; tomorrow retries | no | partial |
 | 75 | another writer holds the lock (counts as success) | no | |
-| 78 | mail signer missing or keyless, or the page isn't ours | no | config |
+| 78 | mail signer missing or keyless, attempted self-mail, or the page isn't ours | no | config |
 
 - **Restarts:** only 1 and 2, at most 3 times in 6 hours. Unreadable repos and judge failures wait for tomorrow, so a bad repo can't stack duplicate sections. A retry after code 2 writes into the same unpublished section rather than adding one.
 - **When several apply:** 6 beats 78 beats 2 beats 5 beats 7 beats 4, so a missing signer never hides an outage. The log lists every outcome.
@@ -91,4 +91,4 @@ The table lives in `exits.ts`; a test checks the unit's `RestartPreventExitStatu
   - The new code respects a running 1cd4ea6 sweep, and clears an empty `sweep.lock`.
 - **Writes to takes.json** happen only under the lock, and every one re-renders the page: `took`, `add`, `backfill` (when it adds), and the sweep (which publishes the items it creates).
 
-Mischief calls and desk mail are signed `peons/desk` (`PEONS_DESK`). Notes to peons/desk itself are signed `peons/upstream-watch`, which rats-nest is provisioning; until it exists those notes stay queued and the sweep exits 78.
+Mischief calls and desk mail are signed `peons/desk` (`PEONS_DESK`).

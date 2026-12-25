@@ -80,7 +80,7 @@ const takesBlock = (items: readonly TakeItem[], sweepIds: ReadonlySet<string>) =
       ? `<h4>Open: nothing waiting to be taken</h4>`
       : `<h4>Open: ${open.length} thing${open.length === 1 ? "" : "s"} worth taking, not yet taken</h4><ul>${open.map(line).join("")}</ul>`;
   const done = closed.length === 0 ? "" : `<h4>Taken and declined (${closed.length})</h4><ul>${closed.map(line).join("")}</ul>`;
-  return `<div class="open">${head}${done}<p class="meta">Desks report back with <code>upstream-watch took &lt;repo&gt; &lt;id&gt; --status taken|declined|in-progress [--link https://…]</code> on Sloat, or by mail to peons/desk.</p></div>`;
+  return `<div class="open">${head}${done}<p class="meta">Desks report back with <code>upstream-watch took &lt;repo&gt; &lt;id&gt; --status taken|declined|in-progress [--link https://…]</code> on the host that runs the timer, or by mail to peons/desk.</p></div>`;
 };
 
 const repoBlock = (r: RepoEntry, items: readonly TakeItem[]) => {

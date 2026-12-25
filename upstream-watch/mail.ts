@@ -1,12 +1,14 @@
 // Rat King delivery for the sweep. Pure planning plus one injectable runner, so the rules are tested:
 // - every value goes in `--flag=value` form, so model text starting with "-" can never read as a flag;
-// - Rat King refuses self-mail, so notes for the signing desk itself go out under SELF_AS, and that
-//   path is always quiet (rats-nest checks that SELF_AS mail never wakes);
+// - Rat King refuses self-mail, so the signing desk reads its own notes in the digest;
 // - an unset or keyless signer is a config error (exit 78, no restart); anything else is transient.
 import { execFile } from "node:child_process";
+import { hostname } from "node:os";
 
+import type { ExitName } from "./exits.ts";
+import type { PendingItem, State } from "./settle.ts";
 import type { RepoEntry } from "./page.ts";
-import type { TakeItem } from "./takes.ts";
+import type { TakeItem, Takes } from "./takes.ts";
 
 export const mailBody = (entries: readonly { entry: RepoEntry; items: readonly TakeItem[] }[], digest: string, host: string) => {
   const anyItems = entries.some((e) => e.items.length > 0);
@@ -50,18 +52,11 @@ export type Planned = { readonly ok: true; readonly send: Send } | { readonly ok
 export const RATKING_NAME = /^[a-z0-9][a-z0-9._-]{0,63}(?:\/[a-z0-9][a-z0-9._-]{0,63})?$/u;
 
 /** Who signs a note to `to`, and whether it may wake. */
-export const planSend = (input: { to: string; desk: string; selfAs: string; summary: string; body: string; wake: boolean }): Planned => {
-  if (input.to !== input.desk) {
-    return { ok: true, send: { as: input.desk, body: input.body, quiet: !input.wake, summary: input.summary, to: input.to } };
+export const planSend = (input: { to: string; desk: string; summary: string; body: string; wake: boolean }): Planned => {
+  if (input.to === input.desk) {
+    return { kind: "config", ok: false, why: `Rat King refuses self-mail to ${input.desk}; check the sweep's routing` };
   }
-  if (input.selfAs === "" || input.selfAs === input.desk) {
-    return { kind: "config", ok: false, why: `the note is for ${input.desk} itself, Rat King refuses self-mail, and UPSTREAM_WATCH_SELF_AS is unset` };
-  }
-  if (!RATKING_NAME.test(input.selfAs)) {
-    return { kind: "config", ok: false, why: `UPSTREAM_WATCH_SELF_AS (${JSON.stringify(input.selfAs.slice(0, 80))}) is not a Rat King name like peons/upstream-watch` };
-  }
-  // The self-signed path never wakes.
-  return { ok: true, send: { as: input.selfAs, body: input.body, quiet: true, summary: input.summary, to: input.to } };
+  return { ok: true, send: { as: input.desk, body: input.body, quiet: !input.wake, summary: input.summary, to: input.to } };
 };
 
 export const sendArgv = (s: Send): string[] => ["send", `--as=${s.as}`, `--to=${s.to}`, `--summary=${s.summary}`, `--body=${s.body}`, ...(s.quiet ? ["--quiet"] : [])];
@@ -90,4 +85,84 @@ export const deliver = async (run: Runner, planned: Planned): Promise<Delivered>
   }
   const first = out.trim().split("\n")[0] ?? "";
   return { detail: `NOT SENT as ${planned.send.as}: ${first}`, kind: CONFIG_REFUSALS.test(first) ? "config" : "transient", ok: false };
+};
+
+const names = (entries: readonly RepoEntry[]) => {
+  const short = entries.map((e) => e.repo.split("/")[1] ?? e.repo);
+  return `${short.slice(0, 3).join(", ")}${short.length > 3 ? ` and ${short.length - 3} more` : ""}`;
+};
+
+/** After verified publication, settle local notes and try each outstanding delivery independently. */
+export const deliverQueued = async ({ state, takes, signer, switchboard, pageUrl, run, log, save }: {
+  state: State;
+  takes: Takes;
+  signer: string;
+  switchboard: string;
+  pageUrl: string;
+  run: Runner;
+  log: (line: string) => void;
+  save: () => void;
+}) => {
+  const outcomes = new Set<ExitName>();
+  const mailLog: { to: string; repos: string[]; result: string }[] = [];
+  const todo = state.pending.filter((p): p is PendingItem & { entry: RepoEntry } => p.entry !== null && p.mail === "todo");
+  const byDesk = new Map<string, typeof todo>();
+  let localCount = 0;
+  for (const p of todo) {
+    const desk = p.entry.routedTo ?? "";
+    if (desk === signer) {
+      // The signing desk reads the digest and takes directly. Leave Switchboard's step alone.
+      p.mail = "done";
+      localCount++;
+      continue;
+    }
+    byDesk.set(desk, [...(byDesk.get(desk) ?? []), p]);
+  }
+  log(`listed ${localCount} notes for ${signer} instead of mailing them`);
+  for (const [desk, items] of byDesk) {
+    const entries = items.map((p) => p.entry);
+    // A repo that moved twice before delivery has two queued entries; list its TAKE items once.
+    const listed = new Set<string>();
+    const withItems = items.map((p) => ({
+      entry: p.entry,
+      items: takes.items.filter((i) => {
+        const fits = p.entry.fyi !== true && i.repo === p.repo && i.sweepId === p.sweepId && !listed.has(i.id);
+        if (fits) {
+          listed.add(i.id);
+        }
+        return fits;
+      }),
+    }));
+    const wake = entries.some((e) => e.note === "wake");
+    const quietSummary = entries.every((e) => e.fyi === true) ? `For your information: ${names(entries)} moved` : `Upstream: ${names(entries)} moved; notes on what to take`;
+    const summary = wake ? `Upstream change in ${names(entries.filter((e) => e.note === "wake"))} may break what you run` : quietSummary;
+    const sent = await deliver(run, planSend({ body: mailBody(withItems, `${pageUrl}#sweep-${items.at(-1)?.sweepId ?? ""}`, hostname()), desk: signer, summary, to: desk, wake }));
+    if (sent.ok) {
+      for (const p of items) {
+        p.mail = "done";
+      }
+    } else {
+      outcomes.add(sent.kind === "config" ? "config" : "mail-queued");
+    }
+    mailLog.push({ repos: entries.map((e) => e.repo), result: sent.detail, to: desk });
+    log(`mail ${desk}: ${sent.detail}`);
+    save();
+  }
+  const forSwitchboard = state.pending.filter((p): p is PendingItem & { entry: RepoEntry } => p.entry !== null && p.switchboard === "todo");
+  if (forSwitchboard.length > 0) {
+    const entries = forSwitchboard.map((p) => p.entry);
+    const lines = entries.map((e) => `- ${e.repo}: ${e.isNewRepo ? "new repository" : "a change that may break something we run"}. ${e.headline} ${e.compareUrl ?? e.url}`);
+    const body = [`The upstream sweep found ${entries.length} item(s) that may interest Joel: new repos in watched orgs, or validated breaks in repos we run. Your call whether to pass them on.`, "", ...lines, "", `Digest: ${pageUrl}`].join("\n");
+    const sent = await deliver(run, planSend({ body, desk: signer, summary: `Upstream: ${entries.length} item${entries.length === 1 ? "" : "s"} Joel may want to hear about`, to: switchboard, wake: false }));
+    if (sent.ok) {
+      for (const p of forSwitchboard) {
+        p.switchboard = "done";
+      }
+    } else {
+      outcomes.add(sent.kind === "config" ? "config" : "mail-queued");
+    }
+    mailLog.push({ repos: entries.map((e) => e.repo), result: sent.detail, to: switchboard });
+    log(`mail ${switchboard}: ${sent.detail}`);
+  }
+  return { mailLog, outcomes };
 };

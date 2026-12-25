@@ -10,7 +10,7 @@ StartLimitBurst=3
 
 [Service]
 Type=oneshot
-# Fenced like sloat-worker-scope's workers, but as this unit's own cgroup, so stop and timeout
+# Use the unit's own worker cgroup, so stop and timeout
 # signals reach the sweep directly (a transient scope would escape the unit's kill).
 Slice=fleet-workers.slice
 MemoryHigh=6G
@@ -18,13 +18,11 @@ MemoryMax=8G
 MemorySwapMax=0
 TasksMax=512
 Nice=10
-# Scratch on disk, never /tmp (RAM on Sloat).
+# Scratch on disk, not a RAM-backed temporary directory.
 Environment=TMPDIR=%h/.cache/fleet-workers/tmp/upstream-watch
 ExecStartPre=/usr/bin/mkdir -p %h/.cache/fleet-workers/tmp/upstream-watch
 # Signs Mischief peon runs and desk mail as peons/desk.
 Environment=PEONS_DESK=peons/desk
-# Rat King refuses self-mail, so notes for peons/desk itself are signed with this name, always quiet.
-Environment=UPSTREAM_WATCH_SELF_AS=peons/upstream-watch
 Environment=PATH=%h/.local/share/mise/installs/node/24/bin:%h/.local/bin:/usr/local/bin:/usr/bin
 # install.sh points this link at the peons checkout that should run.
 WorkingDirectory=%h/.local/share/upstream-watch/peons
