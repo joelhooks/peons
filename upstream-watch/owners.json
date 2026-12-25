@@ -9,7 +9,14 @@
       "match": "anomalyco/hex",
       "desk": "phone-apps/phone-apps-desk",
       "canWake": true,
-      "note": "Jex is built from the private joelhooks/hex-joel, which started from hex. Say what moved upstream so the desk can merge and ship."
+      "takePaths": [
+        "ios/", "app/AppIcon.icon",
+        "scripts/audit-ios-privacy.*", "scripts/test_audit_ios_privacy.py",
+        "tests/fixtures/hex-words/", "tests/fixtures/vocabulary/", "docs/specs/hex-words.md",
+        "src/dictation/cleanup/v2/fixtures/",
+        "tools/typing-lm/eval-suites/", "android/benchmark/typing/", "android/app/src/main/assets/typing/"
+      ],
+      "note": "Jex keeps only Hex's iPhone app. Desktop changes cannot be merged."
     },
     { "match": "anomalyco/transcribe.cpp", "desk": "phone-apps/phone-apps-desk", "canWake": true, "note": "hex's transcription engine; Jex inherits it." },
     { "match": "anomalyco/rift", "desk": "fleet-compute/fleet-desk", "canWake": true },

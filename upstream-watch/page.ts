@@ -15,6 +15,7 @@ export interface RepoEntry {
   readonly changed: string;
   readonly take: string;
   readonly takeScore: number;
+  readonly fyi?: boolean;
   readonly affects: string;
   /** A validated break (verdict.ts), not the judge's say-so. */
   readonly breaksUs: boolean;
@@ -88,6 +89,9 @@ const repoBlock = (r: RepoEntry, items: readonly TakeItem[]) => {
     ...(r.compareUrl === null ? [] : [`<a href="${esc(r.compareUrl)}">${r.commits} commit${r.commits === 1 ? "" : "s"}</a>`]),
     ...r.releaseUrls.slice(0, 3).map((rel) => `<a href="${esc(rel.url)}">${esc(rel.name)}</a>`),
   ].join(" · ");
+  if (r.fyi === true) {
+    return `<p>For your information: <a href="${esc(r.compareUrl ?? r.url)}">${esc(r.repo)}</a>: ${esc(r.headline)}</p>`;
+  }
   const badges = [
     r.isNewRepo ? `<span class="b new">new repo</span>` : "",
     r.breaksUs ? `<span class="b warn">may break us</span>` : "",

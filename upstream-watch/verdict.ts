@@ -64,3 +64,39 @@ export const decide = (input: { verdict: Verdict | null; canWake: boolean; chang
   const breaks = input.canWake && verdict !== null && verdict.breaksUs && cited.length > 0;
   return { breaks, switchboard: breaks || input.isNewRepo, wake: breaks };
 };
+
+const matchesPath = (file: string, path: string) => {
+  if (path.endsWith("*")) {
+    const stem = path.slice(0, -1);
+    return file.startsWith(stem) && !file.slice(stem.length).includes("/");
+  }
+  return file === path || file.startsWith(path.endsWith("/") ? path : `${path}/`);
+};
+
+// Suggestions don't cite individual commits. Check the entire range, including files without patches.
+// Breaks still need a specific matching patch, even if the range is incomplete.
+export const reviewRange = (input: {
+  verdict: Verdict;
+  files: readonly { name: string; shown: boolean }[];
+  takePaths: readonly string[] | undefined;
+  truncated: boolean;
+  canWake: boolean;
+  isNewRepo: boolean;
+}) => {
+  const { verdict, takePaths } = input;
+  const matching = input.files.filter((f) => takePaths === undefined || takePaths.some((path) => matchesPath(f.name, path)));
+  const decision = decide({ ...input, changedFiles: matching.filter((f) => f.shown).map((f) => f.name) });
+  const { affects, changed, headline, take, takeScore } = verdict;
+  if (takePaths !== undefined && matching.length === 0 && !input.truncated) {
+    return { decision, fields: { affects: "No.", changed, fyi: true, headline, take: "For your information only.", takeScore: 0 }, items: [] };
+  }
+  const actionable = takeScore >= 2 && !/^no\b/iu.test(affects.trim());
+  const candidates = verdict.takes.length > 0 ? verdict.takes : [{ title: take, why: headline }];
+  const items = actionable ? candidates : [];
+  const fields = { affects, changed, headline, take, takeScore };
+  if (takePaths !== undefined && input.truncated && actionable) {
+    const warning = "file list incomplete, check the paths";
+    return { decision, fields: { ...fields, take: `${take} (${warning})` }, items: items.map(({ title, why }) => ({ title, why: `${warning}: ${why}` })) };
+  }
+  return { decision, fields, items };
+};

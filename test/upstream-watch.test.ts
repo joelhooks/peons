@@ -17,15 +17,16 @@ import type { Cursor, RepoInfo } from "../upstream-watch/evidence.ts";
 import { GithubError } from "../upstream-watch/github.ts";
 import type { Github } from "../upstream-watch/github.ts";
 import { acquireLock, legacySweepRunning, lockPaths, releaseLock } from "../upstream-watch/lock.ts";
-import { deliver, planSend, sendArgv } from "../upstream-watch/mail.ts";
+import { deliver, mailBody, planSend, sendArgv } from "../upstream-watch/mail.ts";
 import type { Runner } from "../upstream-watch/mail.ts";
+import owners from "../upstream-watch/owners.json" with { type: "json" };
 import { renderPage } from "../upstream-watch/page.ts";
 import type { RepoEntry, SweepEntry } from "../upstream-watch/page.ts";
 import { addSection, emptyState, migrate, queueQuiet, readCursorOf, sectionIdFor, settle, trouble } from "../upstream-watch/settle.ts";
 import type { PendingItem, State } from "../upstream-watch/settle.ts";
 import { addItems, applyTook, checkTook, emptyTakes, loadTakes, saveTakes } from "../upstream-watch/takes.ts";
 import type { TookInput } from "../upstream-watch/takes.ts";
-import { decide, parseVerdict } from "../upstream-watch/verdict.ts";
+import { decide, parseVerdict, reviewRange } from "../upstream-watch/verdict.ts";
 
 const NOW = "2026-12-07T15:30:00.000Z";
 const LAST = "2026-12-06T15:30:00.000Z";
@@ -88,6 +89,58 @@ const cursor: Cursor = { branch: "dev", checkedAt: LAST, headSha: A, releaseIds:
 
 const sampleEntry: RepoEntry = { affects: "No.", breaksUs: false, changed: "c", commits: 1, compareUrl: null, headline: "h", isNewRepo: false, judged: "peon", note: "quiet", releaseUrls: [], repo: "acme/tool", routedTo: "peons/desk", take: "Nothing.", takeScore: 0, url: "https://github.com/acme/tool" };
 const item = (over: Partial<PendingItem>): PendingItem => ({ entry: null, mail: "none", next: { ...cursor, headSha: B }, published: true, repo: "acme/tool", sweepId: "s1", switchboard: "none", ...over });
+describe("mergeable upstream paths", () => {
+  const hex = owners.routes.find((r) => r.match === "anomalyco/hex");
+  const review = (names: string[], truncated = false, route = hex) => reviewRange({
+    canWake: true, files: names.map((name) => ({ name, shown: true })), isNewRepo: false, takePaths: route?.takePaths, truncated,
+    verdict: { affects: "Jex", breakingFiles: [names[0] ?? ""], breaksUs: true, changed: "Updates", headline: "Headline", take: "Merge it", takeScore: 3, takes: [{ title: "Merge fix", why: "Fixes a crash" }] },
+  });
+  it.each(["ios/App.swift", "app/AppIcon.icon/icon.json", "scripts/audit-ios-privacy.sh", "scripts/test_audit_ios_privacy.py", "tests/fixtures/hex-words/sample", "tests/fixtures/vocabulary/sample", "docs/specs/hex-words.md", "src/dictation/cleanup/v2/fixtures/sample", "tools/typing-lm/eval-suites/a", "android/benchmark/typing/a", "android/app/src/main/assets/typing/a"])("keeps a TAKE for %s", (path) => {
+    expect(review([path]).items).toEqual([{ title: "Merge fix", why: "Fixes a crash" }]);
+  });
+  it.each(["desktop/main.rs", "ios-old/App.swift", "scripts/audit-ios-privacyXsh", "scripts/audit-ios-privacy.foo/other", "docs/specs/hex-words.md.bak"])("demotes %s without waking or adding an item", (path) => {
+    const result = review([path]);
+    expect(result.decision.wake).toBe(false);
+    expect(result.fields.takeScore).toBe(0);
+    expect(result.items).toEqual([]);
+    const items = addItems(emptyTakes(), { at: NOW, desk: "d/e", items: result.items, repo: sampleEntry.repo, sweepId: "s1" });
+    const body = mailBody([{ entry: { ...sampleEntry, ...result.fields }, items }], "digest", "example-host");
+    expect(body).toContain("For your information: acme/tool");
+    expect(body).not.toMatch(/TAKE |upstream-watch took|Worth taking:/u);
+  });
+  it("keeps incomplete lists actionable without accepting an unrelated break", () => {
+    for (const files of [["desktop/main.rs"], []]) {
+      const result = review(files, true);
+      expect(result.items[0]?.why).toContain("file list incomplete, check the paths");
+      expect(result.fields.take).toContain("file list incomplete, check the paths");
+      expect(result.decision.wake).toBe(false);
+    }
+  });
+  it("uses all range files for TAKE, but only a matching cited patch for waking", () => {
+    const result = review(["desktop/main.rs", "ios/App.swift"]);
+    expect(result.items).toHaveLength(1);
+    expect(result.decision.wake).toBe(false);
+    expect(review(["ios/App.swift"]).decision.wake).toBe(true);
+  });
+  it("mixes an informational Hex range with an unrestricted repo in one sweep", () => {
+    const takes = emptyTakes();
+    const unrestricted = owners.routes.find((r) => r.match === "anomalyco/transcribe.cpp");
+    expect(unrestricted).not.toHaveProperty("takePaths");
+    const entries = ["anomalyco/hex", "anomalyco/transcribe.cpp"].map((name) => {
+      const result = review(["desktop/main.rs"], false, name === "anomalyco/hex" ? hex : unrestricted);
+      const items = addItems(takes, { at: NOW, desk: "d/e", items: result.items, repo: name, sweepId: "mixed" });
+      return { entry: { ...sampleEntry, ...result.fields, repo: name }, items };
+    });
+    expect(takes.items.map((take) => take.repo)).toEqual(["anomalyco/transcribe.cpp"]);
+    const body = mailBody(entries, "digest", "example-host");
+    expect(body).toContain("on example-host:");
+    expect(body).toContain("Off example-host, mail peons/desk");
+    expect(body).toContain("For your information: anomalyco/hex");
+    expect(body).toContain("TAKE transcribe.cpp-1");
+    expect(body).not.toContain("took anomalyco/hex");
+  });
+});
+
 const queued = (): State => ({ ...emptyState(), pending: [item({ entry: sampleEntry, mail: "todo" })], repos: { "acme/tool": cursor } });
 const neverRun: Runner = async () => await Promise.reject(new Error("must not run ratking"));
 const noKey: Runner = async () => await Promise.resolve({ code: 1, out: "NoIdentity: This machine holds no key for peons/upstream-watch\nAccepted: …" });
@@ -119,6 +172,19 @@ describe("upstream-watch cursor rules", () => {
     expect(seen.some((p) => p.includes("since="))).toBe(false);
   });
 
+  it.each([1, 300])("distinguishes patch clipping from a capped compare with %i files", async (count) => {
+    const files = Array.from({ length: count }, (_, i) => ({ additions: 1, deletions: 0, filename: `desktop/${i}.rs`, patch: i === 0 ? "x".repeat(141_000) : "+x", status: "modified" }));
+    const { gh } = fakeGithub({
+      "/repos/acme/tool/branches/": { commit: { sha: B } },
+      [`/repos/acme/tool/compare/${A}...${B}`]: { commits: [commit(B, NOW)], files, html_url: "h", status: "ahead", total_commits: 1 },
+      "/repos/acme/tool/releases": [],
+      "/repos/acme/tool/tags": [],
+    });
+    const { movement } = await readMovement(gh, repo(), cursor, LOOKBACK, NOW);
+    expect(movement?.truncated).toBe(true);
+    expect(movement?.filesIncomplete).toBe(count === 300);
+  });
+
   it("catches a release published on an old tag even when pushed_at has not moved", async () => {
     const { gh, seen } = fakeGithub({
       "/repos/acme/tool/branches/": { commit: { sha: A } },
@@ -144,6 +210,7 @@ describe("upstream-watch cursor rules", () => {
     const { movement, next } = await readMovement(gh, repo(), cursor, LOOKBACK, NOW);
     expect(movement).not.toBeNull();
     expect(movement?.notes.join(" ")).toContain("rewound");
+    expect(movement?.filesIncomplete).toBe(true);
     expect(next.headSha).toBe(C);
   });
 

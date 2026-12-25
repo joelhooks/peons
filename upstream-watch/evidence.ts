@@ -86,6 +86,8 @@ export interface Movement {
   readonly files: readonly { name: string; status: string; additions: number; deletions: number; shown: boolean }[];
   readonly patches: readonly string[];
   readonly notes: readonly string[];
+  /** Clipping patch text alone doesn't make a complete file list uncertain. */
+  readonly filesIncomplete?: boolean;
   readonly truncated: boolean;
 }
 
@@ -184,7 +186,7 @@ const readCommits = async (gh: Github, repo: RepoInfo, cursor: Cursor | undefine
         files: [...(data.files ?? [])],
         forced: data.status === "diverged" || notes.length > 0,
         notes,
-        truncated: data.total_commits > data.commits.length || (data.files?.length ?? 0) >= 300,
+        truncated: data.files === undefined || data.total_commits > data.commits.length || (data.files?.length ?? 0) >= 300,
       };
     }
     if (data !== null) {
@@ -220,16 +222,18 @@ const readCommits = async (gh: Github, repo: RepoInfo, cursor: Cursor | undefine
     if (data === null) {
       notes.push(`GitHub could not build a diff for this range (HTTP ${status}); commits only, no patches.`);
     }
-    return { commits, compareUrl: data?.html_url ?? `${repo.html_url}/commits/${headSha}`, files: [...(data?.files ?? [])], forced: false, notes, truncated: data === null || !listed.complete || (data.files?.length ?? 0) >= 300 };
+    return { commits, compareUrl: data?.html_url ?? `${repo.html_url}/commits/${headSha}`, files: [...(data?.files ?? [])], forced: false, notes, truncated: data?.files === undefined || !listed.complete || (data.files?.length ?? 0) >= 300 };
   }
   // The window reaches the root commit: compare has no base, so read each commit's own files.
   notes.push("The window includes the repository's first commit; files come from per-commit reads.");
   const files: CompareFile[] = [];
+  let incomplete = false;
   for (const c of commits.slice(0, ROOT_COMMIT_READS)) {
     const { data } = await gh.get<Commit>(`/repos/${owner}/commits/${c.sha}`);
+    incomplete ||= data?.files === undefined || data.files.length >= 300;
     files.push(...(data?.files ?? []));
   }
-  return { commits, compareUrl: `${repo.html_url}/commits/${repo.default_branch}`, files: dedupeFiles(files), forced: false, notes, truncated: !listed.complete || commits.length > ROOT_COMMIT_READS };
+  return { commits, compareUrl: `${repo.html_url}/commits/${repo.default_branch}`, files: dedupeFiles(files), forced: false, notes, truncated: incomplete || !listed.complete || commits.length > ROOT_COMMIT_READS };
 };
 
 /** Read a repo's movement since its cursor, and the cursor to store once that movement is handled. Throws on any GitHub error it can't route around. */
@@ -277,6 +281,7 @@ export const readMovement = async (gh: Github, repo: RepoInfo, cursor: Cursor | 
       commits: read.commits.map(shape),
       compareUrl: read.compareUrl,
       files: read.files.map((f) => ({ additions: f.additions, deletions: f.deletions, name: f.filename, shown: shown.has(f.filename), status: f.status })),
+      filesIncomplete: read.truncated || (read.forced && read.files.length === 0),
       isNewRepo,
       newTags,
       notes: read.notes,
