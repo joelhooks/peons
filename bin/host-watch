@@ -1,0 +1,22 @@
+#!/bin/bash
+set -eu
+
+# Follow the installed link, never a watch's pinned runner directory.
+launcher=$(readlink -f -- "$0")
+cli=${launcher%/*}/../host-watch/cli.ts
+if [[ -n ${HOSTWATCH_NODE:-} ]]; then
+  candidates=("$HOSTWATCH_NODE")
+else
+  candidates=(/usr/bin/node "${HOME:-}/.local/share/mise/shims/node" "$(command -v node || true)")
+fi
+for node in "${candidates[@]}"; do
+  [[ -n $node ]] || continue
+  version=$("$node" --version 2>/dev/null) || continue
+  [[ $version =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || continue
+  if (( BASH_REMATCH[1] > 22 || (BASH_REMATCH[1] == 22 && BASH_REMATCH[2] >= 18) )); then
+    export HOSTWATCH_NODE="$node"
+    exec "$node" "$cli" "$@"
+  fi
+done
+echo 'host-watch: Node 22.18 or newer is required; set HOSTWATCH_NODE to its absolute path.' >&2
+exit 69

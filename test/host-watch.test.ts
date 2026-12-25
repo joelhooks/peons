@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import nodePath from "node:path";
@@ -1124,6 +1124,82 @@ const mails = async (sent: string) => {
 describe("cli end to end", () => {
   const cli = nodePath.resolve("host-watch/cli.ts");
   const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive([process.execPath, cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+
+  it("runs through a symlink to a checkout with spaces, from elsewhere, and refuses old or missing Node", async () => {
+    const { env } = await cliSetup();
+    const cwd = await tempDir();
+    const repo = nodePath.join(cwd, "installed package");
+    const bin = nodePath.join(repo, "bin", "host-watch");
+    const link = nodePath.join(cwd, "my watch");
+    await mkdir(nodePath.dirname(bin), { recursive: true });
+    await mkdir(nodePath.join(repo, "host-watch"));
+    await copyFile("bin/host-watch", bin);
+    await copyFile(cli, nodePath.join(repo, "host-watch", "cli.ts"));
+    await copyFile("host-watch/core.ts", nodePath.join(repo, "host-watch", "core.ts"));
+    await symlink(bin, link);
+    const launch = async (node: string) => await execLive([link, "list"], { cwd, env: cliEnv({ ...env, HOSTWATCH_NODE: node, PEONS_DESK: base.owner }), timeoutMs: 10_000 });
+    const result = await launch(process.execPath);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("No host watches");
+    const old = nodePath.join(cwd, "old node");
+    await writeFile(old, "#!/bin/sh\necho v22.17.1\n", { mode: 0o755 });
+    const outdated = await launch(old);
+    const missing = await launch(nodePath.join(cwd, "missing"));
+    for (const bad of [outdated, missing]) {
+      expect(bad.code).toBe(69);
+      expect(bad.stderr.trim().split("\n")).toHaveLength(1);
+      expect(bad.stderr).toContain("22.18");
+    }
+  });
+
+  it.each(["", "help", "--help"])("shows a complete wait and mail example for '%s'", async (command) => {
+    const { env } = await cliSetup();
+    const out = await runCli(command === "" ? [] : [command], env);
+    expect(out.code).toBe(command === "" ? 64 : 0);
+    const text = out.stdout + out.stderr;
+    expect(text).toContain("ratking whoami --json");
+    expect(text).toMatch(/PEONS_DESK=.* host-watch arm/u);
+    expect(text).toMatch(/send-only.*to/u);
+    const example = text.split("\n").find((line) => line.startsWith("{"));
+    const request = armRequestFrom(JSON.parse((example ?? "").replace("$name", base.owner)));
+    const watch = def(request);
+    expect(watch.condition).toContain("test -f");
+    expect(watch).toMatchObject({ kind: "once", to: [base.owner] });
+  });
+
+  it("teaches a nameless T3 thread how to identify itself without enrolling it", async () => {
+    const { env, sent } = await cliSetup();
+    const out = await runCli(["arm"], { ...env, T3CODE_THREAD_ID: "thread" });
+    expect(out.code).toBe(65);
+    expect(out.stderr).toMatch(/thread.*enroll/u);
+    expect(out.stderr).toContain("ratking whoami --json");
+    expect(out.stderr).toMatch(/PEONS_DESK=.* host-watch arm/u);
+    expect(out.stderr).not.toContain("HOST_WATCH_OPERATOR");
+    expect(await mails(sent)).toEqual([]);
+  });
+
+  it.each([
+    { args: [], detail: "arm needs", label: "empty stdin" },
+    { args: ["--request", ""], detail: "arm needs", label: "empty request" },
+    { args: ["--request", '{"private-data":'], detail: "Unexpected end of JSON input", label: "unfinished object" },
+    { args: ["--request", "private-data"], detail: "Unexpected token", label: "non-JSON request" },
+  ])("explains $label without reflecting the input", async ({ args, detail }) => {
+    const { env } = await cliSetup();
+    const out = await runCli(["arm", ...args], { ...env, PEONS_DESK: base.owner });
+    expect(out.code).toBe(65);
+    expect(out.stderr).toContain(detail);
+    expect(out.stderr).toMatch(/--request.*JSON/u);
+    expect(out.stderr).toContain("host-watch help");
+    expect(out.stderr).not.toContain("private-data");
+  });
+
+  it("refuses interactive arm without waiting for JSON", async () => {
+    const { env } = await cliSetup();
+    const result = await execLive(["script", "-qec", '"$HOSTWATCH_NODE" "$CLI" arm', "/dev/null"], { env: cliEnv({ ...env, CLI: cli, PEONS_DESK: base.owner }), timeoutMs: 10_000 });
+    expect(result.timedOut).toBe(false);
+    expect(result.code).toBe(65);
+    expect(result.stdout).toMatch(/--request.*JSON/u);
+  });
 
   it("SIGTERM after reservation but before sending costs a backoff, not the alarm", async () => {
     const { env, sent } = await cliSetup(`if [ "$1" = delivery ]; then
