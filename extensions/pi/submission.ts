@@ -10,12 +10,12 @@ export class BodyRefused extends PlanRefused.extend<BodyRefused>("BodyRefused")(
 const BodyError = Schema.Literals(["FleetBodyTooLarge", "FleetCredentialScanLimit", "FleetSubmissionRefused"]);
 export const isBodyError = Schema.is(BodyError);
 const decodeBodyError = Schema.decodeUnknownOption(Schema.Struct({ error: BodyError, message: Schema.optionalKey(Schema.Unknown) }));
-const tooLarge = /^Directory requests may carry at most \d+ bytes\. Send a smaller JSON body and retry\.$/u;
+const tooLarge = /^(?:Directory requests may carry at most \d+ bytes\. Send a smaller JSON body and retry\.|Requests may carry at most \d+ bytes\. This one is larger, so nothing was stored or run\. Send only the parts of each doc the steps need, or split the work into several runs, then retry\.)$/u;
 const invalid = "This submission could not be checked for credentials. Send a valid JSON object and retry.";
 
 const keyMarkers = "This submission could not be checked for credentials because it has private-key BEGIN or END markers near text that could be a key, or has too many markers to check. If it holds a key, pass the key's secret-store name instead. If it only mentions markers, write them without their dashes and retry.";
 
-// worker-handler.ts: refuseDirectoryBody. Classify by wire code, never by prose.
+// worker-handler.ts: admitBody and credentialResponse. Classify by wire code, never by prose.
 // Only render the worker's known messages: arbitrary response text could echo evidence.
 export const bodyRefusal = (status: number, body: unknown) => {
   const decoded = decodeBodyError(body);
@@ -26,7 +26,7 @@ export const bodyRefusal = (status: number, body: unknown) => {
     debug: `Mischief submitPlan (HTTP ${status})`, did: "called submitPlan", fix, tag: error, why,
   }) });
   if (status === 413 && error === "FleetBodyTooLarge") {
-    return refuse(typeof message === "string" && tooLarge.test(message) ? message : "the submission exceeds the directory request size limit", "send a smaller JSON body and retry");
+    return refuse(typeof message === "string" && tooLarge.test(message) ? message : "the submission exceeds the request size limit", "send only the parts of each doc the steps need, or split the work into several runs, then retry");
   }
   if (status === 403 && error === "FleetCredentialScanLimit") {
     if (message === keyMarkers) {
