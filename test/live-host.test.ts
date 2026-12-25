@@ -1,7 +1,7 @@
 import { Effect, Exit, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
-import { leasedSigner, liveEnv, liveRunHost, makeLiveConnection } from "../extensions/pi/live-host.ts";
+import { leasedSigner, liveEnv, liveRunHost, liveWatchHost, makeLiveConnection } from "../extensions/pi/live-host.ts";
 import { mischiefRunId, Prompt } from "../src/compile.ts";
 import { CatalogEntry } from "../src/contract.ts";
 import { RoutingTable } from "../src/routing.ts";
@@ -35,6 +35,14 @@ const failingJob = async (respond: typeof fetch) => {
   const tools = toolsWith({ ...fake.host, submit: (key, plan, docs) => (failing && key === id ? denied : fake.host).submit(key, plan, docs) });
   const swarm = async () => await Effect.runPromise(tools.peon_swarm({ briefs: Array.from({ length: 16 }, (_, index) => `private brief ${index}`), swarmId: "batch", workType: "scan" }));
   return { fake, recover: () => {failing = false;}, swarm, tools };
+};
+
+const inspectFailure = async (response: Response) => {
+  const { text } = await identity();
+  const host = liveRunHost({ audience: "aud", endpoint: "http://m.example/", fetch: async () => await Promise.resolve(response), signer: leasedSigner("fixture", () => Effect.succeed(text)) });
+  const out = await Effect.runPromise(toolsWith(host).peon_run({ brief: "Find callers.", workType: "scan" }));
+  expect(out).toMatchObject({ data: { tag: "HostFailure" }, isError: true });
+  return out.text;
 };
 
 describe("live run host", () => {
@@ -132,6 +140,71 @@ describe("live run host", () => {
     const bad = await Effect.runPromiseExit(leasedSigner("n", () => Effect.succeed("not-an-identity-SECRETVALUE")));
     expect(Exit.isFailure(bad)).toBe(true);
     expect(Exit.isFailure(bad) && JSON.stringify(bad.cause)).not.toContain("SECRETVALUE");
+  });
+
+  it.each(["FleetDirectoryUnconfirmed", "FleetAdmissionUnavailable"])("explains %s before dispatch and honors Retry-After", async (code) => {
+    const message = await inspectFailure(Response.json({ code, error: "private details" }, { headers: { "Retry-After": "210" }, status: 503 }));
+    expect(message).toContain("Rat King");
+    expect(message).toContain("Nothing was started or changed by this call");
+    expect(message).toContain("210 seconds");
+    expect(message).toContain("same run or swarm ID");
+    expect(message).not.toContain("private details");
+  });
+
+  it("never retries a submit or prints free text when admission is unavailable", async () => {
+    let attempts = 0;
+    const { tools } = await failingJob(async () => {
+      attempts += 1;
+      return await jsonResponse({ code: "FleetDirectoryUnconfirmed", error: "private details" }, 503);
+    });
+    const out = await Effect.runPromise(tools.peon_run({ brief: "check", runId: "batch-2", workType: "scan" }));
+    expect(out.text).toContain("a few minutes");
+    expect(out.text).toContain("Nothing was started");
+    expect(out.text).not.toContain("private details");
+    expect(attempts).toBe(1);
+  });
+
+  it("honors an uncoded delay without claiming admission and keeps submit reasons private", async () => {
+    const message = await inspectFailure(new Response(null, { headers: { "Retry-After": "30" }, status: 503 }));
+    expect(message).toContain("the worker failed (HTTP 503)");
+    expect(message).toMatch(/30 seconds.*safe to repeat.*same run or swarm ID/u);
+    expect(message).not.toContain("Nothing was started");
+    const { tools } = await failingJob(async () => await jsonResponse({ code: "Busy", error: "private evidence" }, 500));
+    const out = await Effect.runPromise(tools.peon_run({ brief: "check", runId: "batch-2", workType: "scan" }));
+    expect(out.text).toContain("HTTP 500): Busy");
+    expect(out.text).not.toContain("private evidence");
+  });
+
+  it("keeps watch retry guidance tied to the request ID, even without a code", async () => {
+    const { text } = await identity();
+    const host = liveWatchHost({ audience: "aud", endpoint: "http://m.example/", fetch: async () => await Promise.resolve(Response.json({ error: "Directory unavailable" }, { headers: { "Retry-After": "12" }, status: 503 })), signer: leasedSigner("fixture", () => Effect.succeed(text)) });
+    const out = await Effect.runPromise(Effect.result(host.cancel({ requestId: "cancel", watchId: "watch" })));
+    expect(out._tag).toBe("Failure");
+    expect(JSON.stringify(out)).toMatch(/12 seconds.*same requestId/u);
+    expect(JSON.stringify(out)).not.toContain("Nothing was started");
+  });
+
+  it.each(["-1", "2.5", "0", "1e2", "9999999999"])("ignores invalid delay %s and does not infer admission from prose", async (delay) => {
+    const message = await inspectFailure(Response.json({ code: "Busy", error: "Directory unavailable" }, { headers: { "Retry-After": delay }, status: 503 }));
+    expect(message).toContain("the worker failed (HTTP 503): Busy: Directory unavailable");
+    expect(message).not.toMatch(/seconds|Nothing was started/u);
+  });
+
+  it("withholds credentials in a 500 reason and never treats it as admission", async () => {
+    const secret = "x".repeat(40);
+    const message = await inspectFailure(Response.json({ code: "FleetDirectoryUnconfirmed", reason: `rejected ${secret}` }, { status: 500 }));
+    expect(message).toContain("HTTP 500): FleetDirectoryUnconfirmed: [refusal details withheld: possible credential]");
+    expect(message).not.toContain(secret);
+    expect(message).not.toContain("Nothing was started");
+  });
+
+  it("keeps the old failure for absent, unreadable, oversized or non-JSON bodies", async () => {
+    const bodies = [null, "<html>offline", JSON.stringify({ code: "FleetDirectoryUnconfirmed", error: " ".repeat(100_000) }), new ReadableStream<Uint8Array>({ start(controller) {controller.error(new Error("broken"));} })];
+    const messages = await Promise.all(bodies.map(async (body) => await inspectFailure(new Response(body, { status: 503 }))));
+    for (const message of messages) {
+      expect(message).toContain("the worker failed (HTTP 503)\n");
+      expect(message).toContain("Fix: check Mischief worker health and retry the same call");
+    }
   });
 
   const registrationHint = "make sure your Rat King name is registered (ratking status), then ask peons/desk";

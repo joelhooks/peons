@@ -103,7 +103,7 @@ const refusalHint = (reported: ReadonlySet<string | undefined>) => {
   return "ask peons/desk to check why Mischief could not authenticate this request";
 };
 
-const authRefused = (name: string, status: number, body: unknown, token: string) => {
+const refusalDetails = (name: string, body: unknown, token: string) => {
   const decoded = decodeHttpRefusal(body);
   const fields = decoded._tag === "Some" ? decoded.value : {};
   const error = asText(fields.error);
@@ -121,9 +121,51 @@ const authRefused = (name: string, status: number, body: unknown, token: string)
   }
   const detail = labels.join(": ");
   const preview = detail.length > 300 ? `${detail.slice(0, 299)}…` : detail;
-  const reported = new Set([tag, code, error]);
+  return { code, preview, reported: new Set([tag, code, error]) };
+};
+
+const authRefused = (name: string, status: number, body: unknown, token: string) => {
+  const { preview, reported } = refusalDetails(name, body, token);
   const { message: text } = failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, refusalHint(reported));
   return new HostFailure({ message: text, ...(status === 403 && reported.has("NotGranted") ? { notGranted: true } : {}) });
+};
+
+// Error pages can be large or streamed without Content-Length. Only parse a complete,
+// small JSON body; any read or decode failure leaves the original HTTP error intact.
+const readFailureBody = async (response: Response): Promise<unknown> => {
+  if (response.body === null) {return null;}
+  const bytes = new Uint8Array(16 * 1024);
+  let size = 0;
+  for await (const chunk of response.body) {
+    if (size + chunk.length > bytes.length) {return null;}
+    bytes.set(chunk, size);
+    size += chunk.length;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
+};
+
+const serverFailure = (name: string, response: Response, body: unknown, token: string) => {
+  const { code, preview } = refusalDetails(name, body, token);
+  const { status } = response;
+  const did = `called Mischief ${name}`;
+  const reason = `the worker failed (HTTP ${status})`;
+  // worker-handler.ts sends { code?, error: reason } and a Retry-After header.
+  // An uncoded outage may have happened after dispatch, regardless of the prose.
+  const admission = status === 503 && (code === "FleetDirectoryUnconfirmed" || code === "FleetAdmissionUnavailable");
+  const header = status === 503 ? response.headers.get("Retry-After") : null;
+  const seconds = header !== null && /^[0-9]{1,5}$/u.test(header) ? Number(header) : 0;
+  const delay = seconds > 0 && seconds <= 86_400 ? `${seconds} second${seconds === 1 ? "" : "s"}` : null;
+  // Watch reads are read-only and mutations are idempotent (Mischief watches/capabilities.ts).
+  const watch = name.endsWith("Watch") || name === "listWatches";
+  const retry = watch
+    ? "repeat the same call with the same requestId if supplied"
+    : "repeat the same call with the same run or swarm ID";
+  if (admission) {
+    return failure(did, `Mischief temporarily couldn't check callers against Rat King (HTTP 503: ${code}). Nothing was started or changed by this call`, `wait ${delay ?? "a few minutes"}, then ${retry}`);
+  }
+  const safe = watch || name === "inspectRun" || name === "readRun" || name === "submitPlan";
+  const fix = delay === null ? "check Mischief worker health and retry the same call" : `wait ${delay}, then ${safe ? "it's safe to " : ""}${retry}`;
+  return failure(did, preview === "" ? reason : `${reason}: ${preview}`, fix);
 };
 
 const signedCapability = (options: LiveOptions) => {
@@ -148,7 +190,8 @@ const signedCapability = (options: LiveOptions) => {
           }),
       });
       if (response.status >= 500) {
-        return yield* failure(did, `the worker failed (HTTP ${response.status})`, "check Mischief worker health and retry the same call");
+        const body = yield* Effect.tryPromise(async () => await readFailureBody(response)).pipe(Effect.orElseSucceed(() => null));
+        return yield* serverFailure(name, response, body, token);
       }
       if (response.status === 401 || response.status === 403 || response.status === 413) {
         const refusalBody = yield* Effect.tryPromise(async (): Promise<unknown> => await response.json()).pipe(Effect.orElseSucceed(() => null));
