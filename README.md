@@ -133,7 +133,29 @@ Pick the tool by what the check needs:
 
 `host_watch({ action: "arm", fromUntil: "<id>" })` moves a live pi-until watch. It keeps the condition, cwd, interval and instruction (the instruction becomes the mail body). The remaining expiry carries over unless `timeoutSeconds` replaces it; pi-until forces an expiry on recurring watches, and a host watch needs none. A recurring gate mails on every passing tick, an until watch mails once, and a notify wake becomes a quiet mail. An interval that isn't on the supported list rounds up to the next one, and the reply says so. An interval over a day is refused, because a calendar timer can't repeat every N days evenly; arm it with `onCalendar`. An omitted or relative cwd resolves against the session's cwd, and `~` and `~/` expand to the home directory, as pi-until does. The session copy is cancelled only after the host watch is armed, and only when no wake is pending; a recurring watch that has already delivered is cancelled too, because the host watch now owns its cadence. The same tool also takes `list`, `status` and `cancel`.
 
-Operators use the CLI directly: `node host-watch/cli.ts arm < request.json`, `list`, `status <id>`, `cancel <id>` and `refresh <id>`. `refresh` rewrites an active watch's units onto the current runner and keeps its state. The CLI applies the same rules as the tool. A shell acts as `PEONS_DESK`, else `RATKING_NAME` (an empty value counts as unset). With neither, it must set `HOST_WATCH_OPERATOR=1` to act as an operator, who may act for anyone; anything else is refused. `run` is what the timer calls and takes no caller: it runs one tick of an existing watch, early at worst. These checks keep the defaults from handing out authority by accident. They are not a security boundary: every desk runs as the same Unix user and can set these variables or edit the state files.
+#### Use host-watch outside Pi
+
+On each Linux host, link the installed package once. Pulling updates in that checkout updates the command. Don't link to a `runner-<sha>` directory: each timer keeps its own pinned runner.
+
+```sh
+mkdir -p ~/.local/bin
+ln -s ~/.local/share/pi-packages/peons/bin/host-watch ~/.local/bin/host-watch
+```
+
+With `~/.local/bin` on PATH, run `host-watch help`. The launcher needs Node 22.18 or newer. Set `HOSTWATCH_NODE` to pin an executable; otherwise it checks the system Node, the mise shim and PATH.
+
+The CLI uses `PEONS_DESK` first, then `RATKING_NAME`. An inherited name might belong to the parent desk, not your thread. Check your own name with `ratking whoami --json` (in T3 this can enroll the thread). For example, with `jq`:
+
+```sh
+name=$(ratking whoami --json | jq -er 'select(.key.held) | .name') &&
+PEONS_DESK="$name" host-watch arm <<JSON
+{"owner":"$name","summary":"Report ready","message":"Read ~/report.ready","condition":"test -f ~/report.ready","intervalSeconds":60,"kind":"once"}
+JSON
+```
+
+A T3 thread can wake on non-quiet mail when its relay is listening and wakes are enabled. A standalone Claude or Codex session may have a send-only name. In that case add `"to":["your-project/listening-desk"]` with a real recipient who can act. If Rat King can't confirm your own identity, ask a listening desk to arm the watch instead.
+
+Use the same `PEONS_DESK` for `host-watch list`, `status <id>`, `cancel <id>` and `refresh <id>`. `refresh` rewrites an active watch's units onto the current runner and keeps its state. `run` is what the timer calls and takes no caller. The caller checks prevent accidental use of another desk's name, not deliberate impersonation by the same Unix user.
 
 ### Reading a peon's output
 

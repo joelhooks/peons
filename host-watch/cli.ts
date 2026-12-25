@@ -301,6 +301,15 @@ const setValue = (value: string | undefined) => (value === undefined || value ==
 /** PEONS_DESK, then RATKING_NAME; empty counts as unset, and RATKING_NAME=off means no name. */
 export const deskOf = (env: NodeJS.ProcessEnv) => setValue(env.PEONS_DESK) ?? (env.RATKING_NAME === "off" ? undefined : setValue(env.RATKING_NAME));
 
+const armExample = `name=$(ratking whoami --json | jq -er 'select(.key.held) | .name') &&
+PEONS_DESK="$name" host-watch arm <<JSON
+{"owner":"$name","summary":"Report ready","message":"Read ~/report.ready","condition":"test -f ~/report.ready","intervalSeconds":60,"kind":"once"}
+JSON`;
+const usage = `usage: host-watch arm [--request <json>] | list [--owner <name>] | status <id> | cancel <id> | refresh <id> | run <id>   (add --json for JSON)
+Wait for a file and mail yourself (requires jq; in T3, whoami can enroll this thread):
+${armExample}
+A send-only name needs a listening recipient in the JSON "to" list or nobody reads the mail.\n`;
+
 /**
  * Who is calling the CLI. This is not a security boundary: the CLI runs as the same Unix user as
  * every desk, and anyone can set these variables. It keeps the defaults from handing out authority
@@ -311,7 +320,8 @@ export const callerOf = (env: NodeJS.ProcessEnv): Caller => {
   const name = deskOf(env);
   if (name !== undefined) {return { kind: "desk", name };}
   if (env.HOST_WATCH_OPERATOR === "1") {return { kind: "operator" };}
-  throw new NotAllowedError("no caller: this shell has no Rat King name and is not marked as an operator", "set RATKING_NAME (or PEONS_DESK) to act as a desk, or HOST_WATCH_OPERATOR=1 in an operator shell");
+  const identity = setValue(env.T3CODE_THREAD_ID) === undefined ? "Use your own Rat King name, not a parent desk's." : "The name belongs to this T3 thread; whoami can enroll it.";
+  throw new NotAllowedError("no caller: this shell has no Rat King name", `${identity} Example (requires jq):\n${armExample}`);
 };
 
 const may = (caller: Caller, owner: string) => caller.kind === "operator" || mayActAs(caller.name, owner);
@@ -981,7 +991,11 @@ const flagValue = (args: readonly string[], name: string) => {
 
 const armCommand = async (host: Host, args: readonly string[], env: NodeJS.ProcessEnv, print: Print) => {
   const caller = callerOf(env);
-  const raw = flagValue(args, "--request") ?? await readStdin();
+  const request = flagValue(args, "--request");
+  if (request === undefined && process.stdin.isTTY) {
+    throw new RefusedError("arm needs --request '<json>' or a piped JSON request", "run host-watch help for an example");
+  }
+  const raw = request ?? await readStdin();
   const parsed: unknown = JSON.parse(raw);
   const armed = await arm(host, armRequestFrom(parsed), caller);
   print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed.definition)}`);
@@ -1024,6 +1038,10 @@ const idCommand = async (host: Host, command: string, id: string, env: NodeJS.Pr
 };
 
 export const main = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env) => {
+  if (argv[0] === "help" || argv[0] === "--help") {
+    process.stdout.write(usage);
+    return 0;
+  }
   const host = liveHost(env);
   const json = argv.includes("--json");
   const args = argv.filter((arg) => arg !== "--json");
@@ -1039,7 +1057,7 @@ export const main = async (argv: readonly string[], env: NodeJS.ProcessEnv = pro
     return 0;
   }
   if (id !== undefined && await idCommand(host, command, id, env, print)) {return 0;}
-  process.stderr.write("usage: host-watch arm [--request <json>] | list [--owner <name>] | status <id> | cancel <id> | refresh <id> | run <id>   (add --json for JSON)\n");
+  process.stderr.write(usage);
   return 64;
 };
 
