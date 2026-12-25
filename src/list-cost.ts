@@ -2,12 +2,15 @@ import type { RunReport } from "./run-report.ts";
 
 // USD per million tokens, standard-tier list prices, checked 2026-10-12.
 // This estimates list-price-equivalent usage, not the provider's invoice.
+// pi-ai 1.11.0 anthropic.json: 5.5 and 5.6 cost the same, including frozen "opus" runs.
+const opus = { cacheRead: 0.2, cacheWrite: 5, input: 4, output: 20 };
 const prices: Readonly<Record<string, { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number }>> = {
-  "claude-opus-5-5": { cacheRead: 0.2, cacheWrite: 5, input: 4, output: 20 },
+  "claude-opus-5-5": opus,
+  "claude-opus-5-6": opus,
   "gpt-6.1-sol": { cacheRead: 0.1, cacheWrite: 2.5, input: 2, output: 10 },
   // gpt-6.2-sol: same base tier as 6.1 in pi-ai's OpenAI model data, checked 2026-12-12; `sol` is 6.2 since Mischief #99.
   "gpt-6.2-sol": { cacheRead: 0.1, cacheWrite: 2.5, input: 2, output: 10 },
-  opus: { cacheRead: 0.2, cacheWrite: 5, input: 4, output: 20 },
+  opus,
   sol: { cacheRead: 0.1, cacheWrite: 2.5, input: 2, output: 10 },
 };
 // A type alias keeps usage assignable to Schema.Json's string-indexed object type.
@@ -32,7 +35,7 @@ export const listCost = (models: readonly string[], thinking?: RunReport["thinki
   const tokens = usageOf(thinking);
   const unique = [...new Set(models)];
   const frozenModel = unique.length === 1 ? unique[0] : undefined;
-  const model = frozenModel?.replace(/^(?:openai-codex|anthropic)\//u, "");
+  const model = frozenModel?.replace(/^(?:openai-codex|anthropic|claude-bridge)\//u, "");
   const price = model === undefined ? undefined : prices[model];
   if (price === undefined) {return { costReason: model === undefined ? "missing or mixed frozen profile models" : `unknown list price for model ${model}`, costUsd: null, tokens };}
   if (tokens === null) {return { costReason: "missing token usage or cache-write total", costUsd: null, tokens };}

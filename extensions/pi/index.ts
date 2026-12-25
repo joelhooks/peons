@@ -32,8 +32,8 @@ const Input = {
   event: Type.Optional(Type.Object({ data: Type.Unknown(), name: Type.String() }, { description: "An event instead of a brief" })),
 };
 
-const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus"), Type.Literal("deepseek")], {
-  description: 'Override a workType profile. Checkouts accept sol or opus (drovr: opus only); unsupported defaults use opus. Template pins never change. Use "deepseek" only for read-only gathering, with evidence in docs.',
+const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus"), Type.Literal("claude-opus-5-5"), Type.Literal("claude-opus-5-6"), Type.Literal("deepseek")], {
+  description: 'Override a workType profile. opus means 5.6 for thinks, 5.5 for checkouts. Checkouts accept Opus 5.5 or sol (drovr: Opus only). Template pins never change. Use "deepseek" only for read-only gathering, with evidence in docs.',
 }));
 
 const ResearchTools = Type.Optional(Type.Array(Type.String({ enum: [...RESEARCH_TOOLS] }), {
@@ -344,7 +344,7 @@ export default function peons(pi: ExtensionAPI) {
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false, readOnlyHint: false },
     description:
-      'Compile a workflow of peon steps into one Mischief plan and write it as a versioned doc under .peons/workflows/<id>/v<version>.json. Definition: { schema: "peons.workflow.v1", id, version, desk, steps: [{ id, kind: "peon", template | workType, model?: "sol" | "luna" | "opus" | "deepseek", input: { text, from?: ["input" | earlier step id] for a {profile} step, docs?: { <template input>: "input" | earlier step id } for a templated step }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }. Routes freeze now. Also accepts peons.workflow.v2 compositions with peon, digest-pinned v1 workflow, map and gather steps; see docs/workflow-v2.md. A v2 peon step or map peon task also accepts model. V2 writes a content-addressed definition.',
+      'Compile a workflow of peon steps into one Mischief plan and write it as a versioned doc under .peons/workflows/<id>/v<version>.json. Definition: { schema: "peons.workflow.v1", id, version, desk, steps: [{ id, kind: "peon", template | workType, model?: "sol" | "luna" | "opus" | "claude-opus-5-5" | "claude-opus-5-6" | "deepseek", input: { text, from?: ["input" | earlier step id] for a {profile} step, docs?: { <template input>: "input" | earlier step id } for a templated step }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }. opus means 5.6. Routes freeze now. Also accepts peons.workflow.v2 compositions with peon, digest-pinned v1 workflow, map and gather steps; see docs/workflow-v2.md. A v2 peon step or map peon task also accepts model. V2 writes a content-addressed definition.',
     execute: execute("workflow_define"),
     label: "Workflow define",
     name: "workflow_define",

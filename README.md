@@ -59,6 +59,8 @@ The `pi` key loads `extensions/pi`. A desk runs a peon in one call, or builds a 
 
 #### Cheap read-only gathering
 
+`opus` selects 5.6 for thinks and 5.5 for checkouts. Pin a think with `claude-opus-5-5` or `claude-opus-5-6`. Coding boxes accept `opus` or `claude-opus-5-5`, not 5.6 yet. Both versions cost the same.
+
 New `{profile}` routes that select Opus run at `high` or `xhigh`, including checkout defaults and workflow steps. Levels below `high` rise to `high`; `max` becomes `xhigh`. Templates keep their pins. Retrying a run or swarm returns its original profile. Running an existing workflow reuses its frozen plan, even at `medium`; define a new version to apply the rule.
 
 Use `peon_swarm({ workType: "skim", briefs, docs })` to gather, summarize, locate callers, or map code. You can also pass `model: "deepseek"` on a `skim`, `research`, `scan`, or `gather` profile in `peon_run`, a swarm job, or a workflow peon step (including a v2 map task). Templates keep their pinned models. Workflow definitions freeze the chosen profile; `workflow_run` does not override it.

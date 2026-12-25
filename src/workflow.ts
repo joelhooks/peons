@@ -93,7 +93,7 @@ export const DefinedWorkflow = Schema.Struct({
 export type DefinedWorkflow = typeof DefinedWorkflow.Type;
 
 export const ACCEPTED_SHAPE =
-  'peons.workflow.v1: { schema, id, version, desk, steps: [{ id, kind: "peon", template: "<name>[@<version>]" | workType: "<concept>", model?: "sol" | "luna" | "opus" | "deepseek", input: { text, from?: ["input" | <earlier step id>], docs?: { <template input>: "input" | <earlier step id> } }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }';
+  'peons.workflow.v1: { schema, id, version, desk, steps: [{ id, kind: "peon", template: "<name>[@<version>]" | workType: "<concept>", model?: "sol" | "luna" | "opus" | "claude-opus-5-5" | "claude-opus-5-6" | "deepseek", input: { text, from?: ["input" | <earlier step id>], docs?: { <template input>: "input" | <earlier step id> } }, gate?: "verify" | "owner-approve", check?, failurePolicy?: "stop" }] }';
 const DEBUG = "read src/workflow.ts in joelhooks/peons";
 const FIX = "call workflow_define({ workflow }) with the step fixed";
 

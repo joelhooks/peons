@@ -17,7 +17,8 @@ const Slug = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9-]{0,47}$/u));
 const DocName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_-]{0,63}$/u));
 const RelPath = Schema.String.check(Schema.isPattern(/^(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]+$/u));
 
-export const ThinkModel = Schema.Literals(["sol", "gpt-6-luna", "opus"]);
+export const OPUS_MODELS = ["opus", "claude-opus-5-5", "claude-opus-5-6"] as const;
+export const ThinkModel = Schema.Literals(["sol", "gpt-6-luna", ...OPUS_MODELS]);
 
 export const ThinkTemplate = Schema.Struct({
   inputs: Schema.NonEmptyArray(

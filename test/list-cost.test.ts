@@ -15,8 +15,8 @@ describe("list-price-equivalent cost", () => {
       const total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
       const line = `opus · ${total.toLocaleString("en-US")} tok · finished`;
       const { cacheWrite: _write, ...legacy } = tokens;
-      for (const model of ["opus", "claude-opus-5-5", "sol", "gpt-6.2-sol", "openai-codex/gpt-6.2-sol", "gpt-6.1-sol", "openai-codex/gpt-6.1-sol"]) {
-        const opus = model === "opus" || model === "claude-opus-5-5";
+      for (const model of ["opus", "claude-opus-5-5", "claude-opus-5-6", "claude-bridge/claude-opus-5-5", "claude-bridge/claude-opus-5-6", "sol", "gpt-6.2-sol", "openai-codex/gpt-6.2-sol", "gpt-6.1-sol", "openai-codex/gpt-6.1-sol"]) {
+        const opus = model.includes("opus");
         const expected = (tokens.input * (opus ? 4 : 2) + tokens.output * (opus ? 20 : 10) + tokens.cacheRead * (opus ? 0.2 : 0.1) + tokens.cacheWrite * (opus ? 5 : 2.5)) / 1_000_000;
         for (const raw of [tokens, legacy]) {
           // Exercise the host decoder as well: dropping cacheWrite here must not erase paid usage.
