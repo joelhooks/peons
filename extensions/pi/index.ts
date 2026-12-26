@@ -123,10 +123,10 @@ const Condition = Type.Union([
     type: Type.Literal("http"), url: Type.String({ description: "Allowlisted HTTPS URL. Never include credentials or secrets." }),
   }),
   Type.Object({
-    expect: Type.Object({ pendingClear: Type.Optional(Type.Literal(true)), state: Type.Optional(Type.String()) }),
-    peonId: Type.String(), type: Type.Literal("peon"),
+    expect: Type.Object({ pendingClear: Type.Optional(Type.Literal(true)), state: Type.Optional(Type.String({ description: "Box peon lifecycle state, not a run state." })) }),
+    peonId: Type.String({ description: "Box peon ID from spawnPeon (at most 40 characters), not a run ID." }), type: Type.Literal("peon"),
   }),
-]);
+], { description: "HTTP check or box peon lifecycle (spawnPeon), not run completion." });
 const Mutate = Type.Object({ requestId: Type.String(), watchId: Type.String() });
 
 const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Effect.Effect<LiveOptions, Prompt>, desk: () => Effect.Effect<string, Prompt>) => {
@@ -159,7 +159,7 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
   };
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Arm a Mischief durable HTTP or peon watch with a stable requestId and secret-free Rat King message. Or pass fromUntil to move an active, unfired session watch; the local watch is cancelled only after Mischief acknowledges the arm. Use watch_arm for HTTP status/JSON/body and peon-state conditions, run by Mischief. For shell commands, ssh checks, files, cursor scripts or a plain cadence, use host_watch (systemd user timers on this host).",
+    description: "Arm a Mischief durable HTTP or peon watch with a stable requestId and secret-free Rat King message. Or pass fromUntil to move an active, unfired session watch; the local watch is cancelled only after Mischief acknowledges the arm. Mischief checks HTTP status/JSON/body and box peon lifecycles (spawnPeon), not run completion. For shell commands, ssh checks, files, cursor scripts or a plain cadence, use host_watch (systemd user timers on this host).",
     execute: execute("watch_arm"),
     label: "Arm durable watch",
     name: "watch_arm",
@@ -201,7 +201,7 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: "Durable host watches: a shell condition (optionally over ssh), a cursor script, or a plain cadence, run by a systemd user timer on this host and mailed over Rat King as the owner. Survives Pi restarts, logout and reboot. Use host_watch for shell, ssh, files and plain cadences; use watch_arm for HTTP and peon conditions run by Mischief. arm: { summary, message, intervalSeconds (a value that repeats evenly in an hour or a day) | onCalendar, condition?, host?, fire: success|failure|always, kind: once|repeat, to?, cc?, quiet?, timeoutSeconds? }; with no condition it mails every interval. fire=failure suits liveness checks. Repeats mail only when the outcome changes unless fire=always or dedupe=false. Evidence (exit code, last 12 lines) is credential-scanned; never put secrets in the message. arm { fromUntil } moves a live pi-until watch here and then cancels the session copy. owner defaults to this session's Rat King name. Only the owner, peons/desk or switchboard may arm, cancel or read status for an owner, and only peons/desk or switchboard may set cc; list shows other desks' watches as id, owner, label and next run only. These checks keep defaults safe; they are not a security boundary, since every desk runs as the same Unix user.",
+    description: "Durable host watches: a shell condition (optionally over ssh), a cursor script, or a plain cadence, run by a systemd user timer on this host and mailed over Rat King as the owner. Survives Pi restarts, logout and reboot. Use host_watch for shell, ssh, files and plain cadences; use watch_arm for HTTP and box peon lifecycle conditions (not runs) run by Mischief. arm: { summary, message, intervalSeconds (a value that repeats evenly in an hour or a day) | onCalendar, condition?, host?, fire: success|failure|always, kind: once|repeat, to?, cc?, quiet?, timeoutSeconds? }; with no condition it mails every interval. fire=failure suits liveness checks. Repeats mail only when the outcome changes unless fire=always or dedupe=false. Evidence (exit code, last 12 lines) is credential-scanned; never put secrets in the message. arm { fromUntil } moves a live pi-until watch here and then cancels the session copy. owner defaults to this session's Rat King name. Only the owner, peons/desk or switchboard may arm, cancel or read status for an owner, and only peons/desk or switchboard may set cc; list shows other desks' watches as id, owner, label and next run only. These checks keep defaults safe; they are not a security boundary, since every desk runs as the same Unix user.",
     execute: hostWatch,
     label: "Host watch",
     name: HOST_WATCH,

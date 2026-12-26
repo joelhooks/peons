@@ -99,7 +99,7 @@ The desk files what breaks in its peon runs on the fleet issue board through `fl
 
 ### Durable watches
 
-`watch_arm({ requestId, kind, condition, intervalSeconds, timeoutSeconds, notify, message, label })` schedules an allowlisted HTTPS GET or a Mischief peon-state check. Use `kind: "once"` or `"repeat"` and an interval of at least 60 seconds. `notify.to` wakes up to four recipients; `notify.cc` delivers quietly. Keep URLs and messages free of secrets and private session context. `watch_list({ owner?, target? })` filters by caller DID or recipient. `watch_status({ watchId })` shows the last check, cursor, evidence, and firings. The owner or Switchboard can stop checks with `watch_cancel` or `watch_complete`, both taking `{ watchId, requestId }`. Reuse the same request ID and inputs on a retry.
+`watch_arm({ requestId, kind, condition, intervalSeconds, timeoutSeconds, notify, message, label })` schedules an allowlisted HTTPS GET or a Mischief box peon lifecycle check (`spawnPeon`), not a run check. A `peon` condition takes a box `peonId` (at most 40 characters) and box states, not `"done"`. For run completion, poll `peon_status({ runId })` with an `until` watch in this session, or with `host_watch` if it must survive a restart. Use `kind: "once"` or `"repeat"` and an interval of at least 60 seconds. `notify.to` wakes up to four recipients; `notify.cc` delivers quietly. Keep URLs and messages free of secrets and private session context. `watch_list({ owner?, target? })` filters by caller DID or recipient. `watch_status({ watchId })` shows the last check, cursor, evidence, and firings. The owner or Switchboard can stop checks with `watch_cancel` or `watch_complete`, both taking `{ watchId, requestId }`. Reuse the same request ID and inputs on a retry.
 
 `watch_arm({ fromUntil: "<id>" })` moves an active, unfired pi-until watch. Pi recognizes these exact shell forms without running them:
 
@@ -113,7 +113,7 @@ Local file, pane and process predicates can't move to Mischief; move those with 
 
 Pick the tool by what the check needs:
 
-- `watch_arm` handles HTTP status, JSON and body checks and peon state. Mischief runs it.
+- `watch_arm` handles HTTP status, JSON and body checks and box peon lifecycle (`spawnPeon`), not runs. Mischief runs it.
 - `host_watch` handles shell commands, ssh checks, local files, cursor scripts and plain cadences. A systemd user timer on the desk's host runs it, so it survives Pi restarts, logout and reboot (lingering is on).
 
 `host_watch({ action: "arm", summary, message, intervalSeconds | onCalendar, condition?, host?, cwd?, fire?, kind?, to?, cc?, quiet?, timeoutSeconds? })` keeps state under `~/.local/state/host-watch/<id>/` (mode 0600) and writes `hostwatch-<id>.service` and `.timer` to `~/.config/systemd/user/`. The units run an immutable copy of the runner at `~/.local/share/host-watch/runner-<sha>/` under `/usr/bin/node` (or the mise shim when there is no system node; node 22.18 or newer), so a watch doesn't depend on the checkout that armed it or on a mise version that a prune removes. Paths reach the service through an `EnvironmentFile`, and a value that would need quoting is refused rather than quoted.

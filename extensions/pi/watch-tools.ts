@@ -1,11 +1,11 @@
-import { Effect, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
 
 import { prompt } from "../../src/compile.ts";
 import type { Prompt } from "../../src/compile.ts";
 import type { HostFailure } from "./host.ts";
 import { decodeToolParams } from "./tool-params.ts";
 import type { ToolOutput } from "./tools.ts";
-import { ArmWatch, ListWatches, WatchId, WatchMutation } from "./watch-contract.ts";
+import { ArmWatch, ListWatches, PeonCondition, PeonId, PeonState, WatchId, WatchMutation } from "./watch-contract.ts";
 import type { WatchHostPort, WatchList, WatchRefused, WatchStatus } from "./watch-contract.ts";
 import { untilRefusal } from "./watch-until.ts";
 import type { UntilPort } from "./watch-until.ts";
@@ -27,8 +27,43 @@ interface WatchDeps {
   readonly until: UntilPort;
 }
 
+// Diagnose only id/state failures: every other field must still decode strictly.
+const PeonArmDiagnostic = Schema.Struct({
+  ...ArmWatch.fields,
+  condition: Schema.Struct({
+    ...PeonCondition.fields,
+    expect: Schema.Struct({ ...PeonCondition.fields.expect.fields, state: Schema.optionalKey(Schema.Unknown) }),
+    peonId: Schema.Unknown,
+  }),
+});
+const valuePreview = (value: unknown): string => {
+  if (typeof value === "string") {return JSON.stringify(value.length > 60 ? `${value.slice(0, 59)}…` : value);}
+  if (value === null) {return "null";}
+  if (value === undefined) {return "undefined";}
+  if (Array.isArray(value)) {return "an array";}
+  return `${typeof value === "object" ? "an" : "a"} ${typeof value}`;
+};
+const peonConditionRefusal = (raw: unknown): Prompt | undefined => {
+  const decoded = decodeToolParams(PeonArmDiagnostic, raw);
+  if (Result.isFailure(decoded)) {return undefined;}
+  const { expect, peonId } = decoded.success.condition;
+  const wrong = [
+    ...(Schema.is(PeonId)(peonId) ? [] : [`peonId ${valuePreview(peonId)}`]),
+    ...("state" in expect && !Schema.is(PeonState)(expect.state) ? [`expect.state ${valuePreview(expect.state)}`] : []),
+  ];
+  if (wrong.length === 0) {return undefined;}
+  return prompt({
+    accepted: `a box peon ID (1–40 lowercase letters, digits or hyphens, starting with a letter or digit) and expect.state: ${PeonState.literals.join(", ")}`,
+    debug: DEBUG,
+    did: "called watch_arm",
+    fix: "poll peon_status({ runId }) with an until watch in this session, or with host_watch if it must survive a restart",
+    tag: "ParamsRefused",
+    why: `${wrong.join(" and ")} ${wrong.length === 1 ? "is" : "are"} not valid for a box peon's lifecycle (spawnPeon); a finished run cannot be watched this way`,
+  });
+};
+
 const params = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, raw: unknown, tool: string, shape: string) =>
-  Effect.fromResult(decodeToolParams(schema, raw)).pipe(Effect.mapError(() => prompt({
+  Effect.fromResult(decodeToolParams(schema, raw)).pipe(Effect.mapError(() => (tool === "watch_arm" ? peonConditionRefusal(raw) : undefined) ?? prompt({
     accepted: shape, debug: DEBUG, did: `called ${tool}`, fix: `call ${tool} with ${shape}`, tag: "ParamsRefused", why: "the arguments do not match its schema",
   })));
 
