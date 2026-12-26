@@ -2,7 +2,7 @@
 // that started the run. A cell has no Rat King identity and no egress, so the desk reports for it.
 //
 // Two hooks, both on the run-host port, so every tool that reaches Mischief is covered (peon_run,
-// peon_swarm, peon_status, peon_read, peon_verify, peon_answer, workflow_run):
+// peon_swarm, peon_status, peon_abort, peon_read, peon_verify, peon_answer, workflow_run):
 // - run failures: a HostFailure from any capability, and a run Mischief reports failed, stuck or
 //   amendment-refused;
 // - friction: the entries a done run's output doc carries (src/friction.ts).
@@ -242,7 +242,7 @@ export interface Observers {
 
 export const observersFor = (reporter: Reporter, tool: string): Observers => ({
   failure: (failure, capability, runId) => {
-    if (failure.message.startsWith("MischiefPaused:")) {return;}
+    if (failure.message.startsWith("MischiefPaused:") || (capability === "abortRun" && failure.timedOut === true)) {return;}
     reporter.file(issueOfFailure(failure, capability, tool, runId));
   },
   report: (report) => {
@@ -272,7 +272,9 @@ export const reportingHost = (host: RunHostPort, observers: Observers): RunHostP
     answer: (runId, reply) => host.answer(runId, reply).pipe(seen("answerRun", runId)),
     deliver: (line) => host.deliver(line).pipe(seen("deliverReply", line.runId ?? "unknown")),
     inspect: (runId) => host.inspect(runId).pipe(seen("inspectRun", runId)),
-    read: host.read,
+    read: (runId) => host.read(runId).pipe(
+      Effect.tapError((raised) => (raised instanceof HostFailure ? safely(() => {observers.failure(raised, "readRun", runId);}) : Effect.void)),
+    ),
     submit: (runId, plan, docs) => host.submit(runId, plan, docs).pipe(seen("submitPlan", seededRunId(runId, plan.goal, docs) ?? runId)),
   };
 };

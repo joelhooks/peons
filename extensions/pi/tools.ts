@@ -144,6 +144,40 @@ const finish = (tool: string) => (effect: Effect.Effect<ToolOutput, Prompt | { r
     }),
   );
 
+// Mischief's terminal statuses; stuck and envelope-exceeded are resumable halts.
+const ended = (report: RunReport) => ["done", "failed", "aborted", "amendment-refused"].includes(report.status);
+
+const failureLine = (failure: { readonly message: string; readonly _tag: string }) => {
+  const line = failure.message.split("\n")[0] ?? failure._tag;
+  return (line === "" ? failure._tag : line).slice(0, 200);
+};
+
+const abortChecked = (host: RunHostPort, id: string, report: RunReport, reason: string) =>
+  Effect.gen(function* abortCheckedGen() {
+    if (ended(report)) {return { kind: "alreadyEnded" as const, status: report.status };}
+    const sent = yield* host.abort(id, undefined, reason).pipe(Effect.result);
+    if (Result.isSuccess(sent) && sent.success.status === "aborted") {return { kind: "stopped" as const, status: "aborted" };}
+    const checked = yield* host.inspect(id).pipe(Effect.result);
+    if (Result.isSuccess(checked)) {
+      if (checked.success.status === "aborted") {return { kind: "stopped" as const, status: "aborted" };}
+      if (ended(checked.success)) {return { kind: "alreadyEnded" as const, status: checked.success.status };}
+    }
+    const mayFinish = Result.isFailure(sent) ? sent.failure._tag === "HostFailure" && sent.failure.timedOut === true : !ended(sent.success);
+    const why = Result.isFailure(sent)
+      ? `${mayFinish ? "Abort not confirmed" : "Stop request failed"}: ${failureLine(sent.failure)}`
+      : `Abort not confirmed: worker answered ${sent.success.status}.`;
+    const recheck = Result.isFailure(checked) ? ` Recheck failed: ${failureLine(checked.failure)}` : "";
+    return { kind: "notConfirmed" as const, mayFinish, reason: `${why}${recheck}`, status: null };
+  });
+const abortWarning = "The stop was asked for but isn't confirmed. A run in the middle of a model call can still finish. Check later with peon_status.";
+const abortReasonSummary = (results: readonly { readonly reason?: string }[]) => {
+  const reasons = new Map<string, number>();
+  for (const { reason } of results) {
+    if (reason !== undefined) {reasons.set(reason, (reasons.get(reason) ?? 0) + 1);}
+  }
+  return [...reasons].toSorted((a, b) => b[1] - a[1]).slice(0, 3).map(([why, count]) => `${count} × ${why}`);
+};
+
 const RUN_SHAPE = '{ workType: "<concept>" | peon: "<template>[@<version>]", brief: "<text>", docs?: { <slug>: "<text>" } | event: { name, data }, base?: { repo, sha }, checkout?: { repo: "<owner/repo>", sha: "<40 hex>" }, scope?: ["<path>"], tools?: ["web_search" | "web_fetch" | "github_search" | "github_read", ...], runId?: "<id>" }';
 const RunParams = Schema.Struct({
   base: Schema.optionalKey(Schema.Struct({ repo: Schema.String, sha: Schema.String })),
@@ -728,7 +762,7 @@ export const makeTools = (deps: ToolDeps) => {
       const { counts, lines } = swarmPreview(results, runIds, false);
       const summary = wide ? `${results.length} peons · ${swarmSummary(counts)}` : `${results.length} peons`;
       const notes = swarmNotes(jobNotes);
-      return { data: { ...(wide ? { counts } : {}), ...(notes.length === 0 ? {} : { notes }), results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${summary}`, ...lines, ...notes, `Watch it with peon_status({ swarmId: "${swarmId}" }).`].join("\n") };
+      return { data: { ...(wide ? { counts } : {}), ...(notes.length === 0 ? {} : { notes }), results, runIds, swarmId }, isError: false, text: [`🪓 swarm ${swarmId} · ${summary}`, ...lines, ...notes, `Watch it with peon_status({ swarmId: "${swarmId}" }); stop queued runs with peon_abort({ swarmId: "${swarmId}" }).`].join("\n") };
     }).pipe(finish("peon_swarm"));
 
   const inspected = (tool: string, runId: string) =>
@@ -775,6 +809,50 @@ export const makeTools = (deps: ToolDeps) => {
       const out = output(result, { run: status }, true);
       return { ...out, text: `${out.text}\nMischief: ${report.status} at ${report.value ?? "no state"} · ${report.transitions} transitions${report.thinking === undefined ? "" : ` · ${report.thinking.line}`}` };
     }).pipe(finish("peon_status"));
+
+  const peon_abort = (raw: unknown) =>
+    Effect.gen(function* peonAbortGen() {
+      const shape = '{ runId: "<id>", reason?: "<text>" } or { swarmId: "<id>", reason?: "<text>", running?: true }';
+      const given = yield* params("peon_abort", Schema.Struct({ reason: Schema.optionalKey(Schema.String), runId: Schema.optionalKey(NonBlank), running: Schema.optionalKey(Schema.Boolean), swarmId: Schema.optionalKey(NonBlank) }), shape)(raw);
+      if ((given.runId === undefined) === (given.swarmId === undefined) || (given.runId !== undefined && given.running !== undefined)) {
+        return yield* prompt({ accepted: shape, debug: DEBUG, did: "called peon_abort", fix: "supply exactly one of runId or swarmId; running is only for a swarm", tag: "ParamsRefused", why: "the ids or running option do not match one abort shape" });
+      }
+      const reason = (given.reason === undefined || given.reason.trim() === "" ? "Stopped at the caller's request." : given.reason).slice(0, 200);
+      if (given.runId !== undefined) {
+        const { host, id, report } = yield* inspected("peon_abort", given.runId);
+        const result = yield* abortChecked(host, id, report, reason);
+        if (result.kind === "notConfirmed") {
+          return yield* prompt({ accepted: "a report confirming aborted or another final status", debug: `inspectRun({ runId: ${JSON.stringify(id)} })`, did: `called peon_abort for run ${JSON.stringify(given.runId)}`, fix: `check later with peon_status({ runId: ${JSON.stringify(given.runId)} })`, tag: "AbortUnconfirmed", why: `${result.mayFinish ? `${abortWarning} ` : ""}${result.reason}` });
+        }
+        return { data: { ...result, runId: given.runId }, isError: false, text: `${given.runId} · ${result.kind === "stopped" ? "stopped · aborted" : `already ended · ${result.status}`}. Documents remain readable.` };
+      }
+      const swarmId = given.swarmId ?? "";
+      const stored = yield* storedSwarm(swarmId);
+      if (stored === null || stored === "unreadable") {
+        return yield* prompt({ accepted: "a swarmId peon_swarm returned from this working directory", debug: `read ${swarmPath(swarmId)}`, did: `called peon_abort for swarm ${swarmId}`, fix: "use the recorded swarmId from the same working directory", tag: "UnknownSwarm", why: stored === null ? "no swarm with that id was recorded here" : "its record does not decode" });
+      }
+      // Resolve the host outside per-run recovery: a planned pause refuses the tool itself.
+      yield* hostFor("peon_abort");
+      const runIds = swarmRunIds(stored);
+      const results = yield* Effect.forEach(runIds, (runId) => Effect.gen(function* abortSwarmRunGen() {
+        const first = yield* inspected("peon_abort", runId).pipe(Effect.result);
+        if (Result.isFailure(first)) {
+          return { kind: first.failure instanceof Prompt && first.failure.tag === "UnknownRun" ? "neverSubmitted" as const : "couldNotCheck" as const, reason: `Could not check: ${failureLine(first.failure)}`, runId, status: null };
+        }
+        const { host, id, report } = first.success;
+        if (given.running !== true && !ended(report) && report.status !== "waiting-for-provider") {return { kind: "leftRunning" as const, runId, status: report.status };}
+        return { ...yield* abortChecked(host, id, report, reason), runId };
+      }), { concurrency: 4 });
+      const counts = { alreadyEnded: 0, couldNotCheck: 0, leftRunning: 0, neverSubmitted: 0, notConfirmed: 0, stopped: 0 };
+      for (const result of results) {counts[result.kind] += 1;}
+      const uncertain = results.filter((result) => result.kind === "notConfirmed" || result.kind === "couldNotCheck");
+      const lines = uncertain.slice(0, 20).map(({ kind, runId }) => `${runId} · ${kind === "notConfirmed" ? "not confirmed" : "could not check"}`);
+      if (uncertain.length > 20) {lines.push(`… ${uncertain.length - 20} more`);}
+      lines.push(...abortReasonSummary(uncertain));
+      if (uncertain.some((result) => result.kind === "notConfirmed" && result.mayFinish)) {lines.push(abortWarning);}
+      if (counts.leftRunning > 0) {lines.push(`To stop started runs too, call peon_abort({ swarmId: ${JSON.stringify(swarmId)}, running: true }).`);}
+      return { data: { counts, results, runIds, swarmId }, isError: uncertain.length > 0, text: [`swarm ${swarmId} · ${counts.stopped} stopped · ${counts.alreadyEnded} already ended · ${counts.leftRunning} left running · ${counts.neverSubmitted} never submitted · ${counts.notConfirmed} not confirmed · ${counts.couldNotCheck} could not check`, ...lines].join("\n") };
+    }).pipe(finish("peon_abort"));
 
   const peon_answer = (raw: unknown) =>
     Effect.gen(function* peonAnswerGen() {
@@ -1013,5 +1091,5 @@ export const makeTools = (deps: ToolDeps) => {
       return output(result, { mischiefRunId: compiled.runId, workflow: { digest: defined.digest, id: defined.definition.id, version: defined.definition.version } });
     }).pipe(finish("workflow_run"));
 
-  return { peon_answer, peon_catalog, peon_read, peon_run, peon_status, peon_swarm, peon_verify, workflow_define, workflow_run };
+  return { peon_abort, peon_answer, peon_catalog, peon_read, peon_run, peon_status, peon_swarm, peon_verify, workflow_define, workflow_run };
 };
