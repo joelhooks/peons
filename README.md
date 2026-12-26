@@ -68,7 +68,7 @@ New `{profile}` routes that select Opus run at `high` or `xhigh`, including chec
 
 Use `peon_swarm({ workType: "skim", briefs, docs })` to gather, summarize, locate callers, or map code. You can also pass `model: "deepseek"` on a `skim`, `research`, `scan`, or `gather` profile in `peon_run`, a swarm job, or a workflow peon step (including a v2 map task). Templates keep their pinned models. Workflow definitions freeze the chosen profile; `workflow_run` does not override it.
 
-In the Dec 10, 2026 bake-off (64 blind pairs judged by Sol), DeepSeek scored 3.78 for accuracy vs Luna's 4.53; Luna won 36 pairs and DeepSeek won 27. DeepSeek found callers better even on summaries, but lost 4–12 on error handling and 4–12 on bug-finding. Use it for breadth, not bug-finding, review, judging, councils, or customer text.
+In the Dec 10, 2026 bake-off (64 blind pairs judged by Sol), DeepSeek scored 3.78 for accuracy vs Luna's 4.53; Luna won 36 pairs and DeepSeek won 27. DeepSeek found callers better even on summaries, but lost 4–12 on error handling and 4–12 on bug-finding. Use it for breadth, not bug-finding, review, judging, councils, or writing customer text. It may read customer data, never secrets.
 
 The route is provisional and needs Mischief's OpenCode Go provider enabled. It uses DeepSeek V4.1 Flash at `low`, the lowest supported reasoning level; the gateway drops `medium`. The provider cannot mount a workspace. Pass source evidence in `docs`, not `checkout`.
 
