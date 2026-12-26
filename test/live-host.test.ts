@@ -46,6 +46,53 @@ const inspectFailure = async (response: Response) => {
 };
 
 describe("live run host", () => {
+  it("refuses planned pauses before signing or fetching, for runs and watches", () => {
+    const reason = `${"planned maintenance ".repeat(20)}unique-pause-tail`;
+    let signed = 0;
+    let fetched = 0;
+    const connect = makeLiveConnection({
+      fetch: async () => { fetched += 1; return await Promise.resolve(jsonResponse(report)); },
+      signerFor: () => { signed += 1; return Effect.die("signer should not be called"); },
+    });
+    const config = { mischiefHost: "http://m.example/", paused: reason };
+    const run = connect({ config, env: { PEONS_DESK: "agent-graph/desk" }, tool: "peon_run" });
+    const watch = connect({ config, env: { PEONS_DESK: "agent-graph/desk" }, tool: "watch_arm" });
+    expect(run).toBeInstanceOf(Prompt);
+    expect(watch).toBeInstanceOf(Prompt);
+    for (const refusal of [run, watch]) {
+      expect(refusal instanceof Prompt && refusal.message).toContain("MischiefPaused");
+      expect(refusal instanceof Prompt && refusal.message).toContain("planned maintenance");
+      expect(refusal instanceof Prompt && refusal.message).toContain("Nothing was started or changed by this call");
+      expect(refusal instanceof Prompt && refusal.message).toContain("Runs already started keep going");
+      expect(refusal instanceof Prompt && refusal.message).toContain("repeat the same call later");
+      const pauseLine = refusal instanceof Prompt ? refusal.message.split("\n")[0] ?? "" : "";
+      expect(pauseLine).toContain("planned maintenance ".repeat(10).trim());
+      expect(pauseLine).not.toContain("unique-pause-tail");
+      expect(pauseLine).toContain("…");
+    }
+    expect(signed).toBe(0);
+    expect(fetched).toBe(0);
+  });
+
+  it("ignores empty pauses, lets MISCHIEF_HOST win, and resumes when lifted", async () => {
+    const { text } = await identity();
+    const seen: string[] = [];
+    const connect = makeLiveConnection({
+      fetch: async (url) => { seen.push(urlText(url)); return await jsonResponse(report); },
+      signerFor: () => leasedSigner("fixture", () => Effect.succeed(text)),
+    });
+    const env = { PEONS_DESK: "agent-graph/desk" };
+    expect(connect({ config: { mischiefHost: "http://m.example/", paused: "  " }, env, tool: "peon_run" })).not.toBeInstanceOf(Prompt);
+    expect(connect({ config: { mischiefHost: "http://m.example/", paused: "maintenance" }, env: { ...env, MISCHIEF_HOST: "http://env.example/" }, tool: "peon_run" })).not.toBeInstanceOf(Prompt);
+    let config: { mischiefHost: string; paused?: string } = { mischiefHost: "http://m.example/", paused: "maintenance" };
+    expect(connect({ config, env, tool: "peon_run" })).toBeInstanceOf(Prompt);
+    config = { mischiefHost: "http://m.example/" };
+    const resumed = connect({ config, env, tool: "peon_run" });
+    expect(resumed).not.toBeInstanceOf(Prompt);
+    if (!(resumed instanceof Prompt)) {await Effect.runPromise(resumed.host.inspect("run-abc"));}
+    expect(seen).toEqual(["http://m.example/inspectRun"]);
+  });
+
   it("routes the next call to the changed config origin without restarting, and keys the signer and audience", async () => {
     const { text } = await identity();
     const seen: string[] = [];

@@ -86,6 +86,7 @@ The run tools need a host, an identity and a desk name. A fleet desk needs no en
 
 - `MISCHIEF_HOST`: the worker origin, like `http://host:port/`. When it's unset, the tools read `mischiefHost` from `~/.config/peons/config.json` (`PEONS_CONFIG` overrides the path). The address is private: it lives in that machine file, never in this repo.
 - `researchTools` in the same config is `"on"` or `"off"`, and defaults to `"off"`. Set it to `"on"` only when the selected Mischief worker has `MISCHIEF_PEON_TOOLS=on`. With it on, `peon_run` and `peon_swarm` grant read-only web and GitHub tools to research, gather, scan and skim jobs by default. `tools: []` opts out; a nonempty `tools` list replaces the defaults. With it off, no live tools are granted, even when requested. Only a plain brief gets the tools; see [Research tools and docs](#research-tools-and-docs). The older `peonTools` key is ignored: Pis still running older code read it, and they submit docs that make Mischief withhold the tools.
+- Set optional `paused` in the same config to a reason such as `"Mischief update, back by 3 PM PT"` for a planned pause; an empty value means not paused. `MISCHIEF_HOST` still overrides the configured host and its pause.
 - `PEONS_IDENTITY_SECRET`: the agent-secrets name of the desk's Rat King identity. Every call is signed with that identity's DID. When it's unset, it follows Lockjaw's fleet naming, `rat_king_fleet_agent_<project>.<row>_identity`, from the desk name.
 - `PEONS_DESK`: the desk's Rat King name. When it's unset, the tools fall back to `RATKING_NAME`.
 

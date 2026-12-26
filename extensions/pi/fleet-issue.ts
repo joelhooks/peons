@@ -241,7 +241,10 @@ export interface Observers {
 }
 
 export const observersFor = (reporter: Reporter, tool: string): Observers => ({
-  failure: (failure, capability, runId) => {reporter.file(issueOfFailure(failure, capability, tool, runId));},
+  failure: (failure, capability, runId) => {
+    if (failure.message.startsWith("MischiefPaused:")) {return;}
+    reporter.file(issueOfFailure(failure, capability, tool, runId));
+  },
   report: (report) => {
     for (const issue of issuesOfReport(report, tool)) {reporter.file(issue);}
   },

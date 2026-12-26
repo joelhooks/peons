@@ -86,6 +86,7 @@ const files: Files = {
 // Mischief would withhold them. That is why the switch has a new key and peonTools is ignored here.
 const FleetConfigFile = Schema.fromJsonString(Schema.Struct({
   mischiefHost: Schema.optionalKey(Schema.String),
+  paused: Schema.optionalKey(Schema.String),
   researchTools: Schema.optionalKey(Schema.Literals(["on", "off"])),
 }));
 const CONFIG_PATH = process.env.PEONS_CONFIG ?? nodePath.join(homedir(), ".config", "peons", "config.json");
@@ -94,7 +95,7 @@ const fleetConfig: Effect.Effect<FleetConfig, Prompt> = files.read(CONFIG_PATH).
     bytes === null
       ? Effect.succeed({})
       : Schema.decodeUnknownEffect(FleetConfigFile)(new TextDecoder().decode(bytes)).pipe(
-          Effect.mapError(() => prompt({ accepted: 'optional mischiefHost (worker origin) and researchTools ("on" or "off")', debug: DEBUG, did: `read ${CONFIG_PATH}`, fix: `fix ${CONFIG_PATH}, then retry`, tag: "ConfigUnreadable", why: "the peons config is not that JSON shape" })),
+          Effect.mapError(() => prompt({ accepted: 'optional mischiefHost (worker origin), paused (text), and researchTools ("on" or "off")', debug: DEBUG, did: `read ${CONFIG_PATH}`, fix: `fix ${CONFIG_PATH}, then retry`, tag: "ConfigUnreadable", why: "the peons config is not that JSON shape" })),
         ),
   ),
 );
