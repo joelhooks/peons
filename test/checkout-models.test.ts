@@ -84,7 +84,7 @@ it.each(opusNames.slice(1))("keeps the bridge pin for %s and never falls back on
   if (route instanceof RouteRefused) {throw route;}
   const profile = { model: `claude-bridge/${model}`, thinking: "max" as const };
   const routed = { ...route, route: { ...route.route, specialist: { profile } } };
-  const options = { gatewayOnly: true, tool: "workflow_define" };
+  const options = { tool: "workflow_define" };
   const expected = { route: { specialist: { profile: { model, thinking: "xhigh" } } } };
   expect(selectModel(routed, null, options)).toMatchObject(expected);
   const workspace = { ...options, checkout: other };
@@ -110,7 +110,7 @@ it("keeps Sol for a docs-only drovr review and a permitted checkout template", a
 it.each(["gpt-6.1-sol", "gpt-6.2-sol", "openai-codex/gpt-6.2-sol"])("defaults a drovr route on %s to Opus but never rewrites a template pin", (model) => {
   const route = resolveRoute(catalog.routing, "work");
   if (route instanceof RouteRefused) {throw route;}
-  const options = { checkout: drovr, gatewayOnly: true, tool: "peon_run" };
+  const options = { checkout: drovr, tool: "peon_run" };
   const routed = { ...route, route: { ...route.route, specialist: { profile: { model, thinking: "max" as const } } } };
   expect(selectModel(routed, null, options)).toMatchObject({ route: { specialist: { profile: { model: "opus", thinking: "xhigh" } } } });
   const pinned = { spec: { ...reviewTemplate.spec, profile: { model } } };
@@ -118,7 +118,7 @@ it.each(["gpt-6.1-sol", "gpt-6.2-sol", "openai-codex/gpt-6.2-sol"])("defaults a 
 });
 
 it("accepts an Opus pin on drovr but refuses max rather than changing a template", () => {
-  const options = { checkout: drovr, gatewayOnly: true, tool: "peon_run" };
+  const options = { checkout: drovr, tool: "peon_run" };
   const high = { spec: { ...reviewTemplate.spec, profile: { model: "opus", thinking: "high" } } };
   const max = { spec: { ...reviewTemplate.spec, profile: { model: "opus", thinking: "max" } } };
   expect(selectModel(null, high, options)).toBeNull();
@@ -170,7 +170,7 @@ it.each([
   for (const model of [...opusNames, "claude-bridge/claude-opus-5-5", "claude-bridge/claude-opus-5-6", "sol"]) {
     const routed = { ...route, route: { ...route.route, specialist: { profile: { model, thinking } } } };
     const options = { tool: "workflow_define" };
-    expect(selectModel(routed, null, options)).toMatchObject({ route: { specialist: { profile: { model, thinking: model === "sol" ? thinking : expected } } } });
+    expect(selectModel(routed, null, options)).toMatchObject({ route: { specialist: { profile: { model: model.replace("claude-bridge/", ""), thinking: model === "sol" ? thinking : expected } } } });
     expect(selectModel(routed, reviewTemplate, options)).toBe(routed);
   }
 });

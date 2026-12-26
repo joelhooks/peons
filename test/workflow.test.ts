@@ -100,7 +100,7 @@ describe("workflow_define", () => {
     expect(defined.steps.gather).toMatchObject({ route: { concept: "scan", tableVersion: 3 }, template: null, verdict: null });
     expect(defined.steps.judge).toMatchObject({ cites: { brief: "judge-brief", rules: "judge-rules", subject: "gather" }, route: { concept: "review" }, template: { template: "fix-review", version: 1 }, verdict: "peons.verdict.change-review.v1" });
     expect(defined.plan.envelope.names).toEqual([DESK]);
-    expect(defined.plan.envelope.models).toEqual(["openai-codex/gpt-6-luna", "sol"]);
+    expect(defined.plan.envelope.models).toEqual(["luna", "sol"]);
     expect("version" in defined.plan).toBe(false);
   });
 
@@ -155,8 +155,8 @@ describe("workflow tools", () => {
     const [id] = fake.calls.submit;
     if (id === undefined) {throw new Error(first.text);}
     const inspect = async () => await run(tools.peon_status({ runId }));
-    const profile = { model: "openai-codex/gpt-6-luna", thinking: "low" };
-    expect(first.text).toContain("gpt-6-luna low");
+    const profile = { model: "luna", thinking: "low" };
+    expect(first.text).toContain("luna low");
     fake.patch(id, { value: "s1" });
     const second = await inspect();
     expect(second.text).toContain("sol high");
@@ -172,7 +172,7 @@ describe("workflow tools", () => {
     fake.patch(id, { status: "aborted", value: "s0" });
     const stopped = await inspect();
     expect(stopped.data).toMatchObject({ result: { profile, route: { concept: "scan" }, step: "s0", template: null, type: "peon.failed" } });
-    expect(stopped.text).toContain("step s0 · openai-codex/gpt-6-luna low");
+    expect(stopped.text).toContain("step s0 · luna low");
     fake.patch(id, { status: "envelope-exceeded", value: "unknown" });
     const unknown = await inspect();
     expect(unknown.data).toMatchObject({ result: { profile: { model: "sol", thinking: "high" }, type: "peon.failed" } });
@@ -217,6 +217,7 @@ describe("workflow tools", () => {
     expect(unchanged.text).toContain("unchanged");
     const changed = await run(tools.workflow_define({ workflow: { ...workflow, steps: workflow.steps.map((step) => ({ ...step, input: { ...step.input, text: "Other." } })) } }));
     expect(changed.text.split("\n")[0]).toMatch(/^WorkflowVersionTaken: /u);
+    expect(changed.text).toContain("with version: 2");
     const first = await run(tools.workflow_run({ brief: "main at f4ff64e", runId: "tick-15", workflow: ".peons/workflows/measure-tick/v1.json" }));
     const again = await run(tools.workflow_run({ brief: "main at f4ff64e", runId: "tick-15", workflow: ".peons/workflows/measure-tick/v1.json" }));
     expect(first.data).toMatchObject({ result: { status: "running" } });

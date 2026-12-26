@@ -53,7 +53,7 @@ describe("peon_swarm one call", () => {
     const resolved = resolveRoute(live.routing, SWARM_DEFAULT_WORK_TYPE);
     expect(resolved).not.toBeInstanceOf(RouteRefused);
     if (resolved instanceof RouteRefused) {return;}
-    const onIt = selectModel(resolved, null, { gatewayOnly: true, tool: "peon_swarm" });
+    const onIt = selectModel(resolved, null, { tool: "peon_swarm" });
     expect(onIt).not.toBeInstanceOf(Error);
   });
 });

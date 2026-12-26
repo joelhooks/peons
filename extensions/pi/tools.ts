@@ -563,7 +563,7 @@ export const makeTools = (deps: ToolDeps) => {
     if (Option.isNone(target)) {return false;}
     const choice = targetOf(catalog, { desk, runId: job.runId ?? "swarm-preflight", target: target.value }, templatesAccepted);
     if ("refused" in choice) {return false;}
-    const selected = selectModel(choice.resolved, choice.loaded, { ...job, gatewayOnly: true, tool: "peon_swarm" });
+    const selected = selectModel(choice.resolved, choice.loaded, { ...job, tool: "peon_swarm" });
     if (selected instanceof Prompt) {return false;}
     const specialist = selected?.route.specialist;
     return choice.loaded !== null || (specialist !== undefined && "profile" in specialist && specialist.profile.model !== "deepseek");
@@ -632,7 +632,7 @@ export const makeTools = (deps: ToolDeps) => {
       if ("refused" in targeted) {return { refused: targeted.refused };}
       const { loaded, resolved: routed } = targeted;
       const refusedName = loaded?.spec.template ?? routed?.concept.replaceAll("_", "-") ?? "unrouted";
-      const resolved = selectModel(routed, loaded, { ...given, gatewayOnly: true, tool });
+      const resolved = selectModel(routed, loaded, { ...given, tool });
       if (resolved instanceof Prompt) {return refusedAs(refusedName, routeOf(routed), resolved);}
       if (checkout !== undefined) {yield* checkoutOf(tool, checkout, deps.checkout === true);}
       const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded, grantsOf(given));
