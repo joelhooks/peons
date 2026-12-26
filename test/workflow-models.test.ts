@@ -87,12 +87,8 @@ describe("workflow gateway models", () => {
       if (template === undefined) {throw new Error(`Missing template for ${workType}`);}
       const input = template === null ? { from: ["input"], text: "Read it." } : { docs: Object.fromEntries(template.spec.inputs.map(({ doc }) => [doc, "input"])), text: "Read it." };
       const defined = defineWorkflow({ ...raw, steps: [{ id: "word", input, kind: "peon", workType }] }, real);
-      if (defined instanceof Prompt) {
-        expect(defined.tag, workType).toBe("ModelRefused");
-        expect(defined.message, workType).toContain("gateway does not serve");
-        expect(defined.fix, workType).toBeTruthy();
-        continue;
-      }
+      expect(defined, `${workType}: ${defined instanceof Prompt ? defined.message : ""}`).not.toBeInstanceOf(Prompt);
+      if (defined instanceof Prompt) {throw defined;}
       const models = [defined.plan.defaults?.agent?.model, ...defined.plan.envelope.models, ...Object.values(defined.steps).map(({ profile }) => profile.model), ...Object.values(defined.plan.machine.states).flatMap((state) => "meta" in state && state.meta !== undefined && "step" in state.meta && state.meta.step.kind === "think" ? [state.meta.step.agent?.model] : [])];
       for (const model of models) {expect(GATEWAY_MODELS, workType).toContain(model);}
     }

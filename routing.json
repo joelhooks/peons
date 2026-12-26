@@ -1,6 +1,6 @@
 {
   "schema": "agent-graph.routing.v0.1",
-  "version": 2,
+  "version": 3,
   "scheme": {
     "id": "worktype-v1",
     "version": 3,
@@ -90,24 +90,24 @@
     "bugfix": {
       "specialist": {
         "profile": {
-          "model": "claude-bridge/claude-sonnet-5-5",
+          "model": "openai-codex/gpt-6.2-sol",
           "thinking": "medium"
         }
       },
       "status": "provisional",
-      "why": "Joel's Claude tier for bug fixes, with owner review.",
-      "source": "Joel 2026-10-10, fleet prompt Models section"
+      "why": "Mischief doesn't serve Sonnet; same profile as work until outcomes are measured.",
+      "source": "agent-graph/desk 2026-12-25"
     },
     "refactor": {
       "specialist": {
         "profile": {
-          "model": "claude-bridge/claude-sonnet-5-5",
+          "model": "openai-codex/gpt-6.2-sol",
           "thinking": "medium"
         }
       },
       "status": "provisional",
-      "why": "Joel's Claude tier for refactors, with owner review.",
-      "source": "Joel 2026-10-10, fleet prompt Models section"
+      "why": "Mischief doesn't serve Sonnet; same profile as work until outcomes are measured.",
+      "source": "agent-graph/desk 2026-12-25"
     },
     "investigation": {
       "specialist": {
