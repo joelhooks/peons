@@ -82,7 +82,8 @@ const ownTools = () => {
 
 describe("peon research tools", () => {
   it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
-    const before = "315a59fa20d6a9c464b27405aefda2644383e5b318df52bb0653e0eb7822cda4";
+    // Changed from 315a59fa… only by routing.json table version 2 -> 3.
+    const before = "4d3f567f0c061a0c77115cc5847388d2f2083f645642269b50efe65f7692912a";
     expect(await plansHash(peonTools)).toBe(before);
     expect(await plansHash(peonTools, ["web_fetch"])).toBe(before);
     expect(await plansHash(peonTools, [])).toBe(before);
@@ -96,13 +97,27 @@ describe("peon research tools", () => {
       investigation_review: { evidence: "release notes" },
       review: { subject: "diff" },
     };
-    // The Sonnet routes need a gateway-supported model override.
-    const override = ["bugfix", "refactor"].includes(workType) ? { model: "sol" } : {};
     const { submissions, tools } = fixture(peonTools);
-    const result = await run(tools.peon_run({ ...job, docs: docs[workType] ?? {}, workType, ...override }));
+    const result = await run(tools.peon_run({ ...job, docs: docs[workType] ?? {}, workType }));
     expect(result.isError, result.text).toBe(false);
     const expected = peonTools === "on" && grantedWorkTypes.has(workType) ? allTools : [];
     expectGrants(submissions[0]?.plan, expected);
+  });
+
+  const codingCases = ["bugfix", "refactor"].flatMap((workType) => [
+    { expected: { model: "sol", thinking: "medium" }, repo: undefined, workType },
+    { expected: { model: "sol", thinking: "medium" }, repo: "example/docs", workType },
+    { expected: { model: "opus", thinking: "high" }, repo: "badass-courses/drovr", workType },
+  ]);
+  it.each(codingCases)("runs $workType with checkout $repo on $expected.model $expected.thinking", async ({ expected, repo, workType }) => {
+    const { submissions, tools } = fixture();
+    const result = await run(tools.peon_run({ ...job, workType, ...(repo === undefined ? {} : { checkout: { ...checkout, repo } }) }));
+    expect(result.isError, result.text).toBe(false);
+    expect(submissions).toHaveLength(1);
+    const plan = submissions[0]?.plan;
+    expect(plan?.defaults.agent).toMatchObject(expected);
+    expect(plan?.envelope.models).toEqual([expected.model]);
+    expect(plan?.goal).toContain(`peon ${workType} (route table v3)`);
   });
 
   it.each(["gather", "scan", "research", "skim"])("retries only default grants on the same %s ID and starts once", async (workType) => {
