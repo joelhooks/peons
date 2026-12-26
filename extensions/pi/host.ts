@@ -21,6 +21,8 @@ export class HostFailure extends Schema.TaggedError<HostFailure, { readonly bran
   message: Schema.String,
   // The worker knows this caller but does not grant it this capability.
   notGranted: Schema.optionalKey(Schema.Boolean),
+  // The client deadline elapsed; dispatch or execution may already have happened.
+  timedOut: Schema.optionalKey(Schema.Boolean),
 }) {}
 
 export interface RunHostPort {

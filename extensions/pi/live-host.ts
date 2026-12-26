@@ -144,6 +144,10 @@ const readFailureBody = async (response: Response): Promise<unknown> => {
   return JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
 };
 
+const retry = (name: string) => name.endsWith("Watch") || name === "listWatches"
+  ? "repeat the same call with the same requestId if supplied"
+  : "repeat the same call with the same run or swarm ID";
+
 const serverFailure = (name: string, response: Response, body: unknown, token: string) => {
   const { code, preview } = refusalDetails(name, body, token);
   const { status } = response;
@@ -157,14 +161,11 @@ const serverFailure = (name: string, response: Response, body: unknown, token: s
   const delay = seconds > 0 && seconds <= 86_400 ? `${seconds} second${seconds === 1 ? "" : "s"}` : null;
   // Watch reads are read-only and mutations are idempotent (Mischief watches/capabilities.ts).
   const watch = name.endsWith("Watch") || name === "listWatches";
-  const retry = watch
-    ? "repeat the same call with the same requestId if supplied"
-    : "repeat the same call with the same run or swarm ID";
   if (admission) {
-    return failure(did, `Mischief temporarily couldn't check callers against Rat King (HTTP 503: ${code}). Nothing was started or changed by this call`, `wait ${delay ?? "a few minutes"}, then ${retry}`);
+    return failure(did, `Mischief temporarily couldn't check callers against Rat King (HTTP 503: ${code}). Nothing was started or changed by this call`, `wait ${delay ?? "a few minutes"}, then ${retry(name)}`);
   }
   const safe = watch || name === "inspectRun" || name === "readRun" || name === "submitPlan";
-  const fix = delay === null ? "check Mischief worker health and retry the same call" : `wait ${delay}, then ${safe ? "it's safe to " : ""}${retry}`;
+  const fix = delay === null ? "check Mischief worker health and retry the same call" : `wait ${delay}, then ${safe ? "it's safe to " : ""}${retry(name)}`;
   return failure(did, preview === "" ? reason : `${reason}: ${preview}`, fix);
 };
 
@@ -178,15 +179,20 @@ const signedCapability = (options: LiveOptions) => {
         catch: () => failure(did, "the desk's signing key could not sign a service token", "lease the desk identity again and retry the call"),
         try: async () => await serviceToken(signer, { aud: options.audience, lxm: `sh.mschf.mischief.${name}`, now: now() }),
       });
+      const timeout = AbortSignal.timeout(15_000);
       const response = yield* Effect.tryPromise({
-        catch: () => failure(did, "the request did not reach the worker", "check MISCHIEF_HOST and the tailnet connection, then retry the same call"),
+        catch: (error) => {
+          if (!timeout.aborted && !(error instanceof Error && error.name === "TimeoutError")) {return failure(did, "the request did not reach the worker", "check MISCHIEF_HOST and the tailnet connection, then retry the same call");}
+          const fix = ["abortRun", "answerRun", "deliverReply"].includes(name) ? "check first with peon_status with the run or swarm ID before repeating the call" : retry(name);
+          return new HostFailure({ message: failure(did, "the worker didn't answer within 15 seconds; the call may or may not have been carried out", fix).message, timedOut: true });
+        },
         try: async (signal) =>
           await options.fetch(new URL(`/${name}`, options.endpoint), {
             body: JSON.stringify(input),
             headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
             method: "POST",
             redirect: "error",
-            signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+            signal: AbortSignal.any([signal, timeout]),
           }),
       });
       if (response.status >= 500) {

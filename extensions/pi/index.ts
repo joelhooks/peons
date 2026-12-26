@@ -53,7 +53,7 @@ const RunJob = Type.Object({
 
 const TOOL_ACCESS = "When researchTools is on in the peons config, research, gather, scan and skim can search and fetch the web and search and read GitHub (read-only), and tools: [...] grants the same to another workType. Only a plain brief gets them: with docs, an event, a template or a checkout, the host withholds them, and the result says so. So research first without docs, then pass the findings as a doc to a second run. Checkout jobs use shell tools in the workspace. Missing required tools return NeedsTool.";
 
-const PEON_TOOLS = ["peon_catalog", "peon_run", "peon_swarm", "peon_status", "peon_read", "peon_answer", "peon_verify", "workflow_define", "workflow_run"];
+const PEON_TOOLS = ["peon_catalog", "peon_run", "peon_swarm", "peon_status", "peon_abort", "peon_read", "peon_answer", "peon_verify", "workflow_define", "workflow_run"];
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const DEBUG = "read extensions/pi/index.ts in joelhooks/peons";
@@ -317,6 +317,14 @@ export default function peons(pi: ExtensionAPI) {
     // One object, not a union: Claude-bridge sessions refuse non-object tool schemas at the first turn.
     // tools.ts still decodes exactly one of runId or swarmId.
     parameters: Type.Object({ runId: Type.Optional(Type.String()), swarmId: Type.Optional(Type.String()) }),
+  });
+  pi.registerTool({
+    annotations: { destructiveHint: true, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
+    description: "Abort a run or swarm. Abort is final; documents remain readable. Exactly one of runId or swarmId (including workflow leaf run IDs). Swarms stop only waiting-for-provider runs unless running: true. Started runs may finish anyway; unconfirmed stops need peon_status later.",
+    execute: execute("peon_abort"),
+    label: "Peon abort",
+    name: "peon_abort",
+    parameters: Type.Object({ reason: Type.Optional(Type.String({ description: "Reason for the record, cut at 200 characters" })), runId: Type.Optional(Type.String()), running: Type.Optional(Type.Boolean({ description: "With swarmId only: also request stops for started runs" })), swarmId: Type.Optional(Type.String()) }),
   });
   pi.registerTool({
     annotations: { destructiveHint: false, openWorldHint: true, readOnlyHint: false },
