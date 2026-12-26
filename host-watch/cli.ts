@@ -382,37 +382,51 @@ const SWEEP_TIMEOUT_MS = 2000;
 /** A watch that ended this long ago has no tick in flight and no plausible queued start. */
 const SWEEP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
 
+const sweepDue = async (host: Host, id: string) => {
+  if (existsSync(unitPath(host, id, "timer"))) {return false;}
+  const state = await loadState(host, id).catch(() => null);
+  return state !== null && state.status !== "active" && state.endedAt !== null
+    && host.now() - Date.parse(state.endedAt) >= SWEEP_MIN_AGE_MS;
+};
+
 /**
  * Remove .service files left by self-removing ticks. Only a watch whose own state ended over a day
  * ago qualifies: arm refuses to reuse such an id, so no timer can come back for it, and nothing
  * should still start it. The check and the unlink also happen under that watch's lock, taken
- * without waiting, and only after a clean "inactive" or "failed" read. At most SWEEP_LIMIT files
- * are examined per arm, each systemctl call is short-timed, and the sweep runs after the arm.
+ * without waiting, and only after a clean "inactive" or "failed" read. Only due files spend the
+ * lock/probe budget. Resume after the last attempt, even if the whole batch was busy or failed.
  */
 const sweepOrphanServices = async (host: Host) => {
   const quick = async (...args: string[]) => await host.exec([host.bins.systemctl, "--user", ...args], { env: cleanEnv(process.env), timeoutMs: SWEEP_TIMEOUT_MS });
   const names = await readdir(host.unitDir).catch(() => [] as string[]);
+  const cursor = nodePath.join(host.root, ".sweep-cursor");
+  const after = await readFile(cursor, "utf-8").catch(() => "");
+  names.sort();
+  // The previous service may already be gone. Start at its successor and wrap once.
+  const start = names.findIndex((name) => name > after);
   const prefix = unitName("");
   let removed = 0;
   let tried = 0;
-  for (const name of names) {
+  for (const name of start > 0 ? [...names.slice(start), ...names.slice(0, start)] : names) {
     if (tried >= SWEEP_LIMIT) {break;}
     if (!name.startsWith(prefix) || !name.endsWith(".service")) {continue;}
     const id = name.slice(prefix.length, -".service".length);
-    if (existsSync(unitPath(host, id, "timer"))) {continue;}
+    if (!await sweepDue(host, id)) {continue;}
     tried += 1;
-    const state = await loadState(host, id).catch(() => null);
-    const ended = state?.endedAt === null || state?.endedAt === undefined ? Number.NaN : Date.parse(state.endedAt);
-    if (state === null || state.status === "active" || !(host.now() - ended >= SWEEP_MIN_AGE_MS)) {continue;}
+    if (tried === SWEEP_LIMIT) {await writePrivate(cursor, name).catch(ignoreError);}
     const held = await takeLock(host, id, 0).catch(() => null);
     if (held === null) {continue;}
     try {
       // A running oneshot is "activating", not "active"; only a clean inactive or failed read is safe.
       const shown = await quick("show", "-p", "ActiveState", "--value", name).catch(() => null);
-      if (shown === null || shown.code !== 0 || !["inactive", "failed"].includes(shown.stdout.trim())) {continue;}
+      if (shown === null || shown.timedOut || shown.code !== 0 || !["inactive", "failed"].includes(shown.stdout.trim())) {continue;}
       if (existsSync(unitPath(host, id, "timer"))) {continue;}
-      await rm(unitPath(host, id, "service"), { force: true });
-      removed += 1;
+      try {
+        await rm(unitPath(host, id, "service"));
+        removed += 1;
+      } catch {
+        // Missing or unremovable: still try the next file and reload for earlier removals.
+      }
     } finally {
       await held.release();
     }
