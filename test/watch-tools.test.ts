@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { HostFailure } from "../extensions/pi/host.ts";
 import { liveWatchHost } from "../extensions/pi/live-host.ts";
-import { WatchRefused } from "../extensions/pi/watch-contract.ts";
+import { PeonState, WatchRefused } from "../extensions/pi/watch-contract.ts";
 import type { ArmWatch, WatchHostPort, WatchStatus } from "../extensions/pi/watch-contract.ts";
 import { makeWatchTools } from "../extensions/pi/watch-tools.ts";
 import { convertUntilCondition, makeUntilReader } from "../extensions/pi/watch-until.ts";
@@ -139,6 +139,72 @@ describe("pi-until conversion", () => {
 });
 
 describe("durable watch tools", () => {
+  it("explains why a run id and done are not a box peon condition", async () => {
+    const f = fixture();
+    const runId = `run-${"a".repeat(64)}`;
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...input, condition: { expect: { state: "done" }, peonId: runId, type: "peon" } }));
+    expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+    for (const text of [`${runId.slice(0, 59)}…`, 'expect.state "done"', "box peon", "finished run", "peon_status({ runId })", "until", "this session", "host_watch", "restart", ...PeonState.literals]) {
+      expect(out.text).toContain(text);
+    }
+    expect(f.host.arm).not.toHaveBeenCalled();
+  });
+  it.each(["peonId", "state"])("limits long %s strings without exposing their tail", async (field) => {
+    const f = fixture();
+    const value = `${"start-".repeat(1000)}private-tail-do-not-share`;
+    const condition = { expect: { state: field === "state" ? value : "idle" }, peonId: field === "peonId" ? value : "peon-a", type: "peon" };
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...input, condition }));
+    expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+    expect(out.text).toContain(`"${value.slice(0, 59)}…"`);
+    expect(out.text).not.toContain(value.slice(0, 60));
+    expect(out.text).not.toContain("private-tail-do-not-share");
+    expect(f.host.arm).not.toHaveBeenCalled();
+  });
+  it.each([
+    { name: "an object", value: { text: "private-object-text" } },
+    { name: "an array", value: ["private-array-text"] },
+    { name: "a number", value: 123_456_789 },
+  ])("shows only the type for $name", async ({ name, value }) => {
+    const f = fixture();
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...input, condition: { expect: { state: value }, peonId: value, type: "peon" } }));
+    expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+    expect(out.text).toContain(`peonId ${name} and expect.state ${name}`);
+    expect(out.text).not.toContain(JSON.stringify(value));
+    for (const text of ["private-object-text", "private-array-text", "123456789"]) {expect(out.text).not.toContain(text);}
+    expect(f.host.arm).not.toHaveBeenCalled();
+  });
+  it("explains an unknown box state with a valid peon id", async () => {
+    const f = fixture();
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...input, condition: { expect: { state: "unknown" }, peonId: "peon-a", type: "peon" } }));
+    expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+    for (const text of ['expect.state "unknown"', "box peon", "peon_status", ...PeonState.literals]) {expect(out.text).toContain(text);}
+    expect(out.text).not.toContain('peonId "peon-a"');
+    expect(f.host.arm).not.toHaveBeenCalled();
+  });
+  it("explains an invalid peon id even with a valid box state", async () => {
+    const f = fixture();
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...input, condition: { expect: { state: "idle" }, peonId: "a".repeat(41), type: "peon" } }));
+    expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+    expect(out.text).toContain(`peonId "${"a".repeat(41)}"`);
+    expect(out.text).toContain("peon_status");
+    expect(out.text).not.toContain('expect.state "idle"');
+    expect(f.host.arm).not.toHaveBeenCalled();
+  });
+  it.each(["idle", "done"])("keeps the old refusal for another bad argument with peon state %s", async (state) => {
+    const f = fixture();
+    const out = await Effect.runPromise(f.tools.watch_arm({ ...input, condition: { expect: { state }, peonId: "peon-a", type: "peon" }, intervalSeconds: "60" }));
+    const shape = "{ requestId, kind, condition, intervalSeconds, timeoutSeconds, notify, message, label } or { fromUntil, timeoutSeconds? }";
+    expect(out).toMatchObject({ data: { tag: "ParamsRefused" }, isError: true });
+    expect(out.text).toBe(`ParamsRefused: you called watch_arm, and it failed because the arguments do not match its schema\nAccepted: ${shape}\nFix: call watch_arm with ${shape}\nDebug: read extensions/pi/watch-tools.ts in joelhooks/peons`);
+    expect(f.host.arm).not.toHaveBeenCalled();
+  });
+  it("passes a valid box condition through unchanged", async () => {
+    const f = fixture();
+    const boxInput = { ...input, condition: { expect: { pendingClear: true as const, state: "idle" as const }, peonId: "peon-a", type: "peon" as const } };
+    expect(await Effect.runPromise(f.tools.watch_arm(boxInput))).toMatchObject({ data: acknowledge, isError: false });
+    expect(f.host.arm).toHaveBeenCalledExactlyOnceWith(boxInput);
+    expect(f.executeTool).not.toHaveBeenCalled();
+  });
   it("maps the recurring snapshot and cancels only after Mischief acknowledges arm", async () => {
     const f = fixture();
     f.observe(curl);
