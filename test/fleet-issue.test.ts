@@ -177,6 +177,16 @@ describe("fleet-issue hook: run failures", () => {
 });
 
 describe("fleet-issue hook: host failures", () => {
+  it("does not file a planned pause", async () => {
+    const { reporter } = reporterOf();
+    const fake = fakeHost();
+    const paused = new HostFailure({ message: prompt({ accepted: "a Mischief worker that is available", debug: "d", did: "called Mischief submitPlan", fix: "repeat the same call later", tag: "MischiefPaused", why: "this is a planned pause: update" }).message });
+    const host: RunHostPort = { ...fake.host, submit: () => Effect.fail(paused) };
+    await run(reportedTools(fake, reporter, "peon_run", undefined, host).peon_run(scanRun));
+    await reporter.settled();
+    expect(await recorded()).toEqual([]);
+  });
+
   it("files a Mischief 403 as a service fault on that capability, tagged mischief, without changing the tool's answer", async () => {
     const { argv, out } = await hostFailureFiled();
     expect(out.isError).toBe(true);

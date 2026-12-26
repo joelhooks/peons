@@ -290,14 +290,16 @@ export interface LiveEnv {
 // An explicit env value always wins.
 export interface FleetConfig {
   readonly mischiefHost?: string;
+  readonly paused?: string;
   readonly researchTools?: "on" | "off";
 }
 
 export const identitySecretOf = (desk: string | undefined): string | undefined =>
   desk === undefined || desk === "" || desk === "off" ? undefined : `rat_king_fleet_agent_${desk.replaceAll("/", ".")}_identity`;
 
-export const liveEnv = (env: Readonly<Record<string, string | undefined>>, tool: string, config: FleetConfig = {}): LiveEnv | Prompt => {
-  const endpoint = env.MISCHIEF_HOST === undefined || env.MISCHIEF_HOST === "" ? config.mischiefHost : env.MISCHIEF_HOST;
+const liveEnvWithoutPause = (env: Readonly<Record<string, string | undefined>>, tool: string, config: FleetConfig): LiveEnv | Prompt => {
+  const envHost = env.MISCHIEF_HOST;
+  const endpoint = envHost === undefined || envHost === "" ? config.mischiefHost : envHost;
   const secretName = env.PEONS_IDENTITY_SECRET === undefined || env.PEONS_IDENTITY_SECRET === "" ? identitySecretOf(env.PEONS_DESK ?? env.RATKING_NAME) : env.PEONS_IDENTITY_SECRET;
   const missing = [...(endpoint === undefined || endpoint === "" ? ["MISCHIEF_HOST"] : []), ...(secretName === undefined || secretName === "" ? ["PEONS_IDENTITY_SECRET"] : [])];
   const accepted = "MISCHIEF_HOST=<the Mischief worker origin, like http://host:port/> (or mischiefHost in ~/.config/peons/config.json) and PEONS_IDENTITY_SECRET=<the agent-secrets name of this desk's Rat King identity> (or RATKING_NAME, which names it by fleet convention)";
@@ -306,6 +308,16 @@ export const liveEnv = (env: Readonly<Record<string, string | undefined>>, tool:
   if (Result.isFailure(Schema.decodeResult(Endpoint)(endpoint)))
     {return prompt({ accepted, debug: DEBUG, did: `called ${tool}`, fix: `set MISCHIEF_HOST to the worker origin ending in /, /reload, then call ${tool} again`, tag: "HostUnset", why: "MISCHIEF_HOST is not an origin without credentials, path, query or fragment" });}
   return { audience: env.MISCHIEF_AUDIENCE ?? DEFAULT_AUDIENCE, endpoint, secretName };
+};
+
+export const liveEnv = (env: Readonly<Record<string, string | undefined>>, tool: string, config: FleetConfig = {}): LiveEnv | Prompt => {
+  const usesConfigHost = env.MISCHIEF_HOST === undefined || env.MISCHIEF_HOST === "";
+  const pause = config.paused?.replaceAll(/\s+/gu, " ").trim();
+  if (usesConfigHost && pause !== undefined && pause !== "") {
+    const reason = pause.length <= 200 ? pause : `${pause.slice(0, 199)}…`;
+    return prompt({ accepted: "a Mischief worker that is available", debug: DEBUG, did: `called ${tool}`, fix: "repeat the same call later", tag: "MischiefPaused", why: `this is a planned pause: ${reason}. Nothing was started or changed by this call. Runs already started keep going; repeat the same call later` });
+  }
+  return liveEnvWithoutPause(env, tool, config);
 };
 
 // Cache the connection and its signer together, not the selection. A resolved
