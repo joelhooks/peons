@@ -130,6 +130,17 @@ const tick = (made: Definition, results: readonly (ExecResult | null)[]) => {
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const serviceName = (id: string) => `hostwatch-${id}.service`;
+const leftovers = (host: Host, ids: readonly string[]) => ids.filter((id) => existsSync(nodePath.join(host.unitDir, serviceName(id))));
+const finish = async (host: Host, ids: readonly string[]) => {
+  await mkdir(host.unitDir, { recursive: true });
+  const state = { ...initialState, endedAt: new Date(host.now()).toISOString(), status: "done" };
+  await Promise.all(ids.map(async (id) => {
+    await mkdir(nodePath.join(host.root, id), { recursive: true });
+    await writeFile(nodePath.join(host.root, id, "state.json"), JSON.stringify(state));
+    await writeFile(nodePath.join(host.unitDir, serviceName(id)), "");
+  }));
+};
 
 const sweepSetup = async (reply: () => ExecResult | Promise<ExecResult>, { aged = true, lock = memoryLock() }: { readonly aged?: boolean; readonly lock?: ReturnType<typeof memoryLock> } = {}) => {
   const f = await fake(lock);
@@ -725,6 +736,47 @@ describe("runner", () => {
   });
 
   describe("orphan .service sweep on arm (#380)", () => {
+    it("skips four fresh files ahead of both due files without spending a probe", async () => {
+      const f = await fake();
+      const due = ["hw-old001", "hw-old002"];
+      const fresh = ["hw-new001", "hw-new002", "hw-new003", "hw-new004"];
+      await finish(f.host, due);
+      f.clock.now += DAY_MS - 1000;
+      await finish(f.host, fresh);
+      f.clock.now += 1000;
+      const host: Host = { ...f.host, exec: async (argv, options) => {
+        const result = await f.host.exec(argv, options);
+        return argv.includes("ActiveState") ? ok("inactive") : result;
+      } };
+      await arm(host, { ...base, id: "hw-next01" }, OP);
+      expect(f.calls.filter((args) => args.includes("ActiveState")).map((args) => args.at(-1))).toEqual(due.map(serviceName));
+      expect(leftovers(host, [...fresh, ...due])).toEqual(fresh);
+    });
+
+    it("moves past a full batch of persistent failures on the next arm, with at most four probes and one reload", async () => {
+      const f = await fake();
+      const stuck = ["hw-bad001", "hw-bad002", "hw-bad003", "hw-bad004"];
+      const due = ["hw-good01", "hw-good02"];
+      await finish(f.host, [...stuck, ...due]);
+      f.clock.now += DAY_MS;
+      const host: Host = { ...f.host, exec: async (argv, options) => {
+        const result = await f.host.exec(argv, options);
+        if (!argv.includes("ActiveState")) {return result;}
+        return stuck.some((id) => argv.includes(serviceName(id))) ? fail(1) : ok("inactive");
+      } };
+      const sweep = async (id: string) => {
+        f.calls.length = 0;
+        await arm(host, { ...base, first: "afterInterval", id }, OP);
+        // Exclude the install reload and enable.
+        const calls = f.calls.filter(([command]) => command === "systemctl").slice(2);
+        expect(calls.filter((args) => args.includes("ActiveState"))).toHaveLength(4);
+        return calls.map((args) => args[2]);
+      };
+      expect(await sweep("hw-next01")).toEqual(["show", "show", "show", "show"]);
+      expect(await sweep("hw-next02")).toEqual(["show", "show", "show", "show", "daemon-reload"]);
+      expect(leftovers(host, [...stuck, ...due])).toEqual(stuck);
+    });
+
     it.each(["inactive", "failed"])("removes a finished watch's leftover .service when systemd reads %s", async (state) => {
       const { host, service, f } = await sweepSetup(() => ok(`${state}\n`));
       await arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP);
@@ -738,6 +790,7 @@ describe("runner", () => {
       ["an empty read", () => ok("")],
       ["a nonzero exit", () => fail(1)],
       ["a thrown read", () => {throw new Error("timed out");}],
+      ["a late inactive read", () => ({ ...ok("inactive"), timedOut: true })],
     ] as const)("keeps it on %s, and the arm still succeeds", async (_label, reply) => {
       const { host, service } = await sweepSetup(reply);
       await expect(arm(host, { ...base, condition: "c", id: "hw-sweep2" }, OP)).resolves.toMatchObject({ created: true });
