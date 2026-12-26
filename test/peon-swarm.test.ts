@@ -43,7 +43,7 @@ const routed = (workType: string): Resolved => {
 };
 
 const onGateway = (resolved: Resolved | null, loaded: LoadedTemplate | null, model?: string) =>
-  selectModel(resolved, loaded, { gatewayOnly: true, tool: "peon_run", ...(model === undefined ? {} : { model }) });
+  selectModel(resolved, loaded, { tool: "peon_run", ...(model === undefined ? {} : { model }) });
 
 const modelOf = (resolved: ReturnType<typeof onGateway>) => (resolved !== null && !(resolved instanceof Error) && "profile" in resolved.route.specialist ? resolved.route.specialist.profile.model : null);
 

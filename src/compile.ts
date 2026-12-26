@@ -112,7 +112,6 @@ const modelRefused = (tool: string, why: string, accepted: string, fix: string) 
 
 interface ModelSelection {
   readonly checkout?: Pick<typeof Checkout.Type, "repo">;
-  readonly gatewayOnly?: boolean;
   readonly model?: string;
   readonly tool: string;
   readonly workType?: string;
@@ -198,12 +197,11 @@ export const selectModel = (resolved: Resolved | null, loaded: TemplateModel | n
   if (loaded !== null) {return pinnedModelRefusal(loaded, resolved, options) ?? resolved;}
   if (resolved === null || !("profile" in resolved.route.specialist)) {return resolved;}
   const { profile } = resolved.route.specialist;
-  const { gatewayOnly, model, tool } = options;
+  const { model, tool } = options;
   const selected = model ?? profile.model;
   const mapped = gatewayAlias(selected);
   if (isDeepSeek(mapped)) {return deepSeekRoute(resolved, options);}
   if (options.checkout !== undefined) {return checkoutProfile(resolved, profile, mapped, options.checkout.repo, options);}
-  if (gatewayOnly !== true) {return routeWithProfile(resolved, { ...profile, model: selected });}
   return GATEWAY_MODELS.some((name) => name === mapped)
     ? routeWithProfile(resolved, { ...profile, model: mapped })
     : modelRefused(tool, `the ${resolved.concept} route runs ${selected}, which Mischief's gateway does not serve`, `a gateway route or model override (${SWARM_MODELS.join(", ")})`, `call ${tool} with model: "sol", or fix the route in routing.json`);
