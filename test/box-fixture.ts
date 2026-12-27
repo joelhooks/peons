@@ -54,9 +54,9 @@ export const fixture = async () => {
   const calls: { body: unknown; method: string }[] = [];
   const state: {
     alive: boolean; bundle: ReturnType<typeof bundleOf>; exit: number; fault: string | null; hibernated: boolean; last: string;
-    lost: "" | "before" | "after"; pending: string; refusal: Response | null; refuseMethod: string; replica: boolean; sleep: number;
+    lost: "" | "before" | "after"; operation: string; pending: string; refusal: Response | null; refuseMethod: string; replica: boolean; sleep: number;
   } = {
-    alive: true, bundle, exit: 0, fault: null, hibernated: false, last: "", lost: "", pending: "", refusal: null, refuseMethod: "inspectPeon", replica: false, sleep: 0,
+    alive: true, bundle, exit: 0, fault: null, hibernated: false, last: "", lost: "", operation: "prompt", pending: "", refusal: null, refuseMethod: "inspectPeon", replica: false, sleep: 0,
   };
   const finish = (words = "Fixed clock") => {
     state.last = `${words}\n${JSON.stringify(message)}`;
@@ -65,6 +65,7 @@ export const fixture = async () => {
   const prompt = (requestId: string, text: string) => {
     if (state.lost === "before") {throw new Error("lost");}
     if (state.pending && state.pending !== requestId) {return Response.json({ _tag: "PeonRefused", reason: "Peon already has pending prompt" }, { status: 422 });}
+    // Worker conflict refuses idle suspension before recording the prompt, so the same ID can retry.
     if (state.sleep > 0) {
       state.sleep -= 1;
       return Response.json({ ...denied("IdleSuspendPending"), retryAt: Date.now() + 1 }, { status: 422 });
@@ -100,14 +101,18 @@ export const fixture = async () => {
       if (failure) {return failure;}
     }
     if (method === "destroyPeon") {
-      if (!state.replica) {return await jsonResponse(denied("ReplicaPending"), 422);}
+      // Destroy bypasses Boxes.request receipts. A refusal leaves a fault but no replay receipt.
+      if (!state.replica) {
+        state.fault = "Box destroy returned HTTP 409 (ReplicaPending). internal details";
+        return await jsonResponse(denied("ReplicaPending"), 422);
+      }
       state.alive = false;
     }
     if (method === "readPeonBundle") {return await jsonResponse(state.bundle);}
     const index = { owner: "did:web:example.invalid", peonId, template, updatedAt: 1 };
     if (!state.alive) {return await jsonResponse({ ...index, destroyedAt: 2, state: "destroyed" });}
     const lastTurn = state.last ? { exit: state.exit, model: "opus", output: state.last, thinking: "high", toolCalls: [], usage, wallMs: 123 } : null;
-    const pending = state.pending ? { kind: "prompt", requestId: state.pending } : null;
+    const pending = state.pending ? { kind: state.operation, requestId: state.pending } : null;
     const idle = state.hibernated ? "hibernated" : "idle";
     return await jsonResponse({ ...index, bytes: null, fault: state.fault, lastTurn, pending, resolvedTemplate, state: pending ? "running" : idle, usage });
   };

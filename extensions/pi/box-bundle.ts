@@ -62,18 +62,22 @@ const verify = async (dir: string, repo: string, packet: Packet, pack: Buffer) =
   } catch {
     throw refused("the local checkout lacks the pinned base or is unreadable", `fetch ${packet.base} into the source checkout yourself, then call result with checkout`);
   }
+  let listing: string;
   try {
     await git(dir, ["bundle", "verify", "packet.bundle"]);
     // bundle verify checks prerequisites, not the pack. Index and check the objects here only.
     const indexed = await git(dir, ["index-pack", "--strict", "--fix-thin", "--stdin", "--threads=1"], pack);
     const hash = /^pack\s+(?<hash>[0-9a-f]{40})$/u.exec(indexed)?.groups?.hash;
     if (hash === undefined) {throw new Error("missing index");}
-    const listing = await git(dir, ["verify-pack", "-v", `objects/pack/pack-${hash}.idx`]);
-    const commits = listing.split("\n").filter((line) => /^[a-f0-9]{40} commit /u.test(line));
-    if (commits.length !== 1 || commits[0]?.startsWith(`${packet.head} `) !== true) {throw new Error("wrong packed commits");}
+    listing = await git(dir, ["verify-pack", "-v", `objects/pack/pack-${hash}.idx`]);
   } catch {
-    throw bad("Git rejected the bundle, its pack is damaged or it does not contain exactly the reported commit");
+    throw bad("Git rejected the bundle or could not validate its pack");
   }
+  const commits = listing.split("\n").filter((line) => /^[a-f0-9]{40} commit /u.test(line));
+  if (commits.length > 1) {
+    throw refused(`the bundle contains ${commits.length} commits`, "call send to combine them into one commit on the pinned base and rebuild the bundle, then result", "BundleRejected");
+  }
+  if (commits[0]?.startsWith(`${packet.head} `) !== true) {throw bad("the pack does not contain the reported commit");}
   const parents = await git(dir, ["rev-list", "--parents", "-1", packet.head]);
   if (parents !== `${packet.head} ${packet.base}`) {throw bad("the new commit is not directly on the pinned base");}
 };
@@ -83,7 +87,7 @@ export const collect = async (raw: unknown, packet: Packet, jobId: string, repo:
   const root = await ensureDir(path.join(cwd, ".peons"));
   const boxes = await ensureDir(path.join(root, "boxes"));
   const output = await ensureDir(path.join(boxes, jobId));
-  const target = path.join(output, `${packet.head}.bundle`);
+  const target = path.join(output, `${packet.head}-${sha256.slice(0, 12)}.bundle`);
   const dir = await mkdtemp(path.join(output, ".verify-"));
   try {
     const file = path.join(dir, "packet.bundle");

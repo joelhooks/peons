@@ -77,9 +77,8 @@ const start = async (call: Call, peonId: string, input: Extract<Input, { action:
     }
     return `Running: ${peonId}, turn ${turn}; ${next}.`;
   }
-  const box = report(response, peonId);
-  if (box.fault !== null || (box.lastTurn !== null && box.lastTurn.exit !== 0 && !box.pending)) {throw turnFailure(box.fault ?? "");}
-  return `Prompt acknowledged: ${peonId}, turn ${turn}; ${next}.`;
+  const status = promptStatus(report(response, peonId), turn);
+  return `${status}: ${peonId}, turn ${turn}; ${next}.`;
 };
 
 const describeTurn = (peonId: string, last: Report["lastTurn"]) => {
@@ -90,25 +89,50 @@ const describeTurn = (peonId: string, last: Report["lastTurn"]) => {
   return { delivery, header, turn };
 };
 
+const promptStatus = (box: Report, turn: string) => {
+  if (!box.pending && box.lastTurn?.exit === 0 && describeTurn(box.peonId, box.lastTurn).turn === turn) {return "Finished";}
+  if (box.fault !== null || (box.lastTurn !== null && box.lastTurn.exit !== 0 && !box.pending)) {throw turnFailure(box.fault ?? "");}
+  return "Prompt acknowledged";
+};
+
+const running = (box: Report, requested: string | undefined) => {
+  const { pending } = box;
+  if (!pending) {return `Running: ${box.state}; call result again.`;}
+  const other = requested !== undefined && (pending.kind !== "prompt" || pending.requestId !== `${box.peonId}-${requested}`);
+  return `Running: ${pending.kind} ${pending.requestId}${other ? `, not requested turn ${requested}` : ""}; call result again.`;
+};
+
+// Only a completed prompt updates lastTurn. Later operations, including destroy, can set fault independently.
+const laterFault = (box: Report, turn: string, requested: string | undefined) => {
+  if (box.lastTurn !== null && box.lastTurn.exit !== 0) {throw turnFailure(box.fault ?? "");}
+  if (box.fault === null) {return "";}
+  if (turn === "missing" || (requested !== undefined && requested !== turn)) {throw turnFailure(box.fault);}
+  const hint = fault(box.fault, refused("an operation failed", "check the box before starting more work"));
+  // The recovery action for a failed prompt would start paid work, not recover this delivery.
+  const note = `The box reported a fault afterwards: ${hint.why}.${box.fault.includes("ReplicaPending") ? ` Next: ${hint.fix}.` : ""}`;
+  if (requested === undefined) {throw refused(`turn ${turn} was delivered. ${note}`, `call result with turn: ${turn} to collect that delivery`);}
+  return `\n${note}`;
+};
+
 const result = async (call: Call, peonId: string, input: Extract<Input, { action: "result" }>, cwd: string) => {
   const box = report(await call("inspectPeon", { peonId }), peonId);
   const last = box.lastTurn;
   const { delivery, header, turn } = describeTurn(peonId, last);
   try {
     if (box.pending || box.state === "running" || box.state === "attaching") {
-      return `Running: ${box.pending?.kind === "prompt" ? box.pending.requestId : box.state}; call result again.\n${header}`;
+      return `${running(box, input.turn)}\n${header}`;
     }
-    if (box.fault !== null || (last !== null && last.exit !== 0)) {throw turnFailure(box.fault ?? "");}
+    const warning = laterFault(box, turn, input.turn);
     if (box.state === "hibernated") {throw turnFailure("BundleBoxHibernated");}
     if (!last) {throw refused("no turn has been recorded", "repeat the exact run or send call");}
     if (Option.isNone(delivery)) {throw refused("missing turn id or invalid final JSON line", "call send for a corrected delivery with the new turn id");}
-    if (input.turn !== undefined && turn !== input.turn) {throw refused(`the last message is not for requested turn ${input.turn}`, "repeat the exact run or send, then result with that turn");}
+    if (input.turn !== undefined && turn !== input.turn) {throw refused(`the last message is not for requested turn ${input.turn}`, `if the call never arrived, repeat the exact run or send to start it; if a newer turn answered, call result with turn: ${turn}`);}
     const packet = delivery.value;
     if (packet.base !== box.resolvedTemplate.workspace.sha) {throw refused("message base differs from the pinned workspace", "call send to rebuild on the pinned base");}
     const repo = path.resolve(cwd, input.checkout ?? ".");
     const bundle = await collect(await call("readPeonBundle", { peonId }), packet, input.jobId, repo, cwd);
     const intake = { lane: input.lane ?? input.jobId, result: { base: packet.base, box: peonId, bundle, checks: packet.checks, head: packet.head, peon: peonId, repo, summary: `Box ${input.jobId}, turn ${turn}` } };
-    return `Done. ${header}\nReview worker-supplied checks before calling packet_intake(${JSON.stringify(intake)})`;
+    return `Done. ${header}${warning}\nReview worker-supplied checks before calling packet_intake(${JSON.stringify(intake)})`;
   } catch (error) {
     const issue = failure(error);
     throw refused(`${issue.why}\n${header}`, issue.fix, issue.tag);

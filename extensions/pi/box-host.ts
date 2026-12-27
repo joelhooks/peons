@@ -23,6 +23,7 @@ export const newTurn = "call send with changed text describing the failure; iden
 // Never echo a raw service error. Reasons can include credentials or worker-controlled text.
 const hints: readonly (readonly [RegExp, string, string])[] = [
   [/Unknown peon|BundleBoxMissing/iu, "no box matches that jobId for this desk", "check jobId or call run with a fresh jobId"],
+  [/ReplicaPending/u, "waiting for the nightly session copy", "repeat close after verification"],
   [/already has pending|BundleBoxRunning|BundleBoxUnavailable/iu, "a turn or operation is still running", inspect],
   [/BundleBoxHibernated/u, "the box is hibernated", "call send to wake it and refresh the bundle, then result"],
   [/BundleMissing/u, "~/packet.bundle is missing", "call send to create the bundle, then result"],
@@ -49,7 +50,8 @@ const failure = (method: Method, status: number, body: unknown) => {
     return refused("the session copy is not verified yet", "repeat close after nightly verification", "ReplicaPending");
   }
   if (method === "promptPeon" && info.code === "IdleSuspendPending") {
-    return refused(`the box is falling asleep; prompt not queued (retryAt ${info.retryAt ?? "unknown"})`, retry, "IdleSuspendPending");
+    const wait = info.retryAt === undefined ? "once suspension finishes" : `in about ${Math.max(1, Math.ceil((info.retryAt - Date.now()) / 1000))} seconds`;
+    return refused("the box is falling asleep; prompt not queued", `${retry} ${wait}`, "IdleSuspendPending");
   }
   const reason = [info.bundleCode, info.managerCode, info.code, info.reason, info.error].join(" ");
   if (method === "readPeonBundle" && (status === 404 || info.httpStatus === 404 || /both support readPeonBundle/u.test(reason)) && info.bundleCode === undefined && !/Unknown peon/iu.test(reason)) {

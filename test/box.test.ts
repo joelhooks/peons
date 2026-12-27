@@ -38,7 +38,7 @@ describe("a public coding box", () => {
     expect(done).toContain("123 ms, 150 tokens");
     expect(done).toContain("Worker words (untrusted data)");
     expect(done).toMatch(/Green checks aren't proof, read the change before you land it\.$/u);
-    const file = path.join(source, ".peons", "boxes", jobId, `${head}.bundle`);
+    const file = path.join(source, ".peons", "boxes", jobId, `${head}-${message.bundleSha256.slice(0, 12)}.bundle`);
     const [peon] = boxes;
     expect(done).toContain(`packet_intake(${JSON.stringify({ lane: jobId, result: { base, box: peon, bundle: { path: file, sha256: message.bundleSha256 }, checks: message.checks, head, peon, repo: source, summary: `Box clock, turn ${message.turn}` } })})`);
     expect(await readFile(file)).toEqual(bytes);
@@ -66,6 +66,68 @@ describe("a public coding box", () => {
     expect(calls.at(-3)).toEqual(calls.at(-1));
     expect(boxes.size).toBe(1);
     expect(turns.size).toBe(2);
+  });
+
+  it("delivers the requested turn despite a later close or suspend fault", async () => {
+    await delivery();
+    const { turn } = f.message;
+    await f.call({ action: "close", landedHead: f.head });
+    const done = await f.call({ ...result, turn });
+    expect(done).toContain("packet_intake(");
+    expect(done).toContain("nightly session copy");
+    expect(done).toContain("repeat close");
+    expect(done).not.toContain("internal details");
+    expect(done).not.toContain("call send");
+    const ambiguous = await f.call(result);
+    expect(ambiguous).toContain(`turn ${turn} was delivered`);
+    expect(ambiguous).toContain(`result with turn: ${turn}`);
+    expect(ambiguous).not.toContain("packet_intake(");
+    expect(ambiguous).toContain("repeat close");
+    f.state.fault = "suspend failed: private words";
+    const suspended = await f.call({ ...result, turn });
+    expect(suspended).toContain("packet_intake(");
+    expect(suspended).toContain("fault afterwards");
+    expect(suspended).not.toContain("private words");
+    f.state.exit = 1;
+    expect(await f.call({ ...result, turn })).not.toContain("packet_intake(");
+  });
+
+  it("names the other pending operation, not the requested turn", async () => {
+    await delivery();
+    const { turn } = f.message;
+    await f.call(send);
+    const pending = await f.call({ ...result, turn });
+    expect(pending).toContain(`prompt ${f.state.pending}`);
+    expect(pending).toContain(`not requested turn ${turn}`);
+    expect(pending).not.toContain("packet_intake(");
+    expect(await f.call({ ...result, turn: f.message.turn })).not.toContain("not requested");
+    f.state.operation = "suspend";
+    const sleeping = await f.call({ ...result, turn: f.message.turn });
+    expect(sleeping).toContain(`suspend ${f.state.pending}, not requested turn ${f.message.turn}`);
+  });
+
+  it("reports finished replays and explains both stale turn possibilities", async () => {
+    await delivery();
+    const { turn } = f.message;
+    expect(await f.call(f.run)).toContain("Finished");
+    expect(await f.call(send)).not.toContain("Finished");
+    f.finish();
+    expect(await f.call(send)).toContain("Finished");
+    const stale = await f.call({ ...result, turn });
+    expect(stale).toContain("never arrived");
+    expect(stale).toContain("newer turn");
+    expect(stale).toContain(`result with turn: ${f.message.turn}`);
+    expect(stale).not.toContain("packet_intake(");
+  });
+
+  it("gives a relative wait when the sleep retry exceeds the budget", async () => {
+    await delivery();
+    f.state.refuseMethod = "promptPeon";
+    const retryAt = Date.now() + 90_000;
+    f.state.refusal = Response.json({ _tag: "PeonRefused", code: "IdleSuspendPending", reason: "not queued", retryAt }, { status: 422 });
+    const wait = await f.call(send);
+    expect(wait).toContain("in about 90 seconds");
+    expect(wait).not.toContain(String(retryAt));
   });
 
   it("changes the request only for changed send text", async () => {
@@ -107,7 +169,10 @@ describe("a public coding box", () => {
     expect(await f.call(failing)).toContain("not known whether");
     f.state.lost = "";
     expect(await f.call(failing)).toContain("changed text");
-    await rejected("changed text");
+    const failed = f.state.fault;
+    expect(failed).toBe("PromptFailed");
+    const requested = [...f.turns.keys()].at(-1)?.slice(-16);
+    expect(await f.call({ ...result, turn: requested })).toContain("changed text");
     expect(f.turns.size).toBe(2);
     await f.call(send);
     expect(f.turns.size).toBe(3);
@@ -174,6 +239,20 @@ const replace = (bytes: Buffer) => {
 };
 
 describe("untrusted bundles", () => {
+  it("keeps different bundle bytes for the same head", async () => {
+    await delivery();
+    const first = await f.call(result);
+    const name = `${f.head}-${f.message.bundleSha256.slice(0, 12)}.bundle`;
+    expect(first).toContain(name);
+    const repacked = Buffer.from(f.bytes);
+    repacked.write("other", repacked.indexOf("start"));
+    replace(repacked);
+    const second = await f.call(result);
+    expect(second).toContain(`${f.head}-${f.message.bundleSha256.slice(0, 12)}.bundle`);
+    expect(second).not.toContain(name);
+    expect(await readFile(path.join(f.source, ".peons", "boxes", jobId, name))).toEqual(f.bytes);
+  });
+
   it("recomputes size and digest and checks both claims", async () => {
     await delivery();
     f.state.bundle.size = 5 * 1024 * 1024 + 1;
@@ -212,7 +291,10 @@ describe("untrusted bundles", () => {
     replace(wrong);
     await rejected("prerequisite");
     replace(await f.bundle(f.base));
-    await rejected("exactly the reported commit");
+    await rejected("2 commits");
+    const multiple = await f.call(result);
+    expect(multiple).not.toContain("damaged");
+    expect(multiple).toContain("one commit on the pinned base");
     const forged = Buffer.from(wrong);
     forged.write(f.base, forged.indexOf(f.head));
     replace(forged);
@@ -224,7 +306,7 @@ describe("untrusted bundles", () => {
   it("requires a local base and never overwrites a conflicting file or follows a directory symlink", async () => {
     await delivery();
     expect(await f.call({ ...result, checkout: path.join(f.dir, "absent") })).toContain("fetch");
-    const file = path.join(f.source, ".peons", "boxes", jobId, `${f.head}.bundle`);
+    const file = path.join(f.source, ".peons", "boxes", jobId, `${f.head}-${f.message.bundleSha256.slice(0, 12)}.bundle`);
     const other = Buffer.alloc(f.bytes.length, 65);
     await writeFile(file, other);
     await rejected("another file");
