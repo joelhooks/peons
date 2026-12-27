@@ -41,7 +41,6 @@ it.each([
 });
 
 it.each([
-  [{ checkout: other, model: "claude-opus-5-6", workType: "work" }, "coding boxes", 'model: "opus"'],
   [{ checkout: other, model: "luna", workType: "scan" }, "sol", "opus"],
   [{ checkout: drovr, model: "sol", workType: "work" }, 'model: "opus"', "drop model"],
   [{ checkout: drovr, docs: { subject: "diff" }, workType: "review" }, "pins", "sol"],
@@ -64,8 +63,10 @@ it.each([
 
 it.each([
   ...opusNames.map((model) => ({ model })),
+  { checkout: other, model: "claude-opus-5-6" },
   { checkout: drovr, model: "opus" },
   { checkout: drovr, model: "claude-opus-5-5" },
+  { checkout: drovr, model: "claude-opus-5-6" },
 ])("keeps %j in single and swarm submissions", async (selection) => {
   const { fake, tools } = setup();
   const given = { brief, ...selection, workType: "work" };
@@ -88,14 +89,12 @@ it.each(opusNames.slice(1))("keeps the bridge pin for %s and never falls back on
   const expected = { route: { specialist: { profile: { model, thinking: "xhigh" } } } };
   expect(selectModel(routed, null, options)).toMatchObject(expected);
   const workspace = { ...options, checkout: other };
-  const blocked = model === "claude-opus-5-6";
-  expect(selectModel(routed, null, workspace)).toMatchObject(blocked ? { tag: "ModelRefused" } : expected);
+  expect(selectModel(routed, null, workspace)).toMatchObject(expected);
   const pin = { spec: { ...reviewTemplate.spec, profile: { model, thinking: "high" } } };
   expect(Schema.is(ThinkTemplate)(pin.spec)).toBe(true);
   expect(selectModel(null, pin, options)).toBeNull();
   const result = selectModel(null, pin, workspace);
-  if (blocked) {expect(result).toMatchObject({ tag: "ModelRefused" });}
-  else {expect(result).toBeNull();}
+  expect(result).toBeNull();
 });
 
 it("keeps Sol for a docs-only drovr review and a permitted checkout template", async () => {
@@ -120,8 +119,10 @@ it.each(["gpt-6.1-sol", "gpt-6.2-sol", "openai-codex/gpt-6.2-sol"])("defaults a 
 it("accepts an Opus pin on drovr but refuses max rather than changing a template", () => {
   const options = { checkout: drovr, tool: "peon_run" };
   const high = { spec: { ...reviewTemplate.spec, profile: { model: "opus", thinking: "high" } } };
-  const max = { spec: { ...reviewTemplate.spec, profile: { model: "opus", thinking: "max" } } };
+  const exact = { spec: { ...reviewTemplate.spec, profile: { model: "claude-opus-5-6", thinking: "high" } } };
+  const max = { spec: { ...reviewTemplate.spec, profile: { model: "claude-opus-5-6", thinking: "max" } } };
   expect(selectModel(null, high, options)).toBeNull();
+  expect(selectModel(null, exact, options)).toBeNull();
   expect(selectModel(null, max, options)).toMatchObject({ tag: "ModelRefused" });
 });
 
