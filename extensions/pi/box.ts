@@ -5,7 +5,7 @@ import path from "node:path";
 import { Effect, Option, Schema } from "effect";
 
 import { Prompt } from "../../src/compile.ts";
-import { Commit, Delivery, collect } from "./box-bundle.ts";
+import { Commit, Delivery, collect, manualClose, verifyLanding } from "./box-bundle.ts";
 import { boxHost, fault, newTurn, refused } from "./box-host.ts";
 import type { Call } from "./box-host.ts";
 import { boxJob } from "./box-job.ts";
@@ -29,7 +29,7 @@ const Input = Schema.Union([
   Schema.Struct({ action: Schema.Literal("run"), base: Commit, brief: text, checks: Schema.optionalKey(Schema.Array(text)), jobId, memory: Schema.optionalKey(Schema.Literals(["4g", "12g"])), model: Schema.optionalKey(Schema.Literals(["opus", "sol"])), repo: Schema.String }),
   Schema.Struct({ action: Schema.Literal("send"), jobId, text }),
   Schema.Struct({ action: Schema.Literal("result"), checkout: Schema.optionalKey(text), jobId, lane: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,63}$/u))), turn: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f0-9]{16}$/u))) }),
-  Schema.Struct({ action: Schema.Literal("close"), jobId, landedHead: Commit }),
+  Schema.Struct({ action: Schema.Literal("close"), checkout: Schema.optionalKey(text), jobId, landedHead: Commit }),
   Schema.Struct({ action: Schema.Literal("close"), discard: Schema.Literal(true), jobId }),
 ]);
 type Input = typeof Input.Type;
@@ -139,16 +139,28 @@ const result = async (call: Call, peonId: string, input: Extract<Input, { action
   }
 };
 
+const dispositionFor = async (box: Report, input: Extract<Input, { action: "close" }>, cwd: string) => {
+  if ("discard" in input) {return { discardWorkspace: true };}
+  const { delivery } = describeTurn(box.peonId, box.lastTurn);
+  if (Option.isNone(delivery)) {throw refused("no readable delivery in the box's last message", manualClose);}
+  const { head } = delivery.value;
+  await verifyLanding(path.resolve(cwd, input.checkout ?? "."), head, input.landedHead);
+  // The box can verify its own commit, not the desk's later merge.
+  return { landedHead: head };
+};
+
 const perform = async (call: Call, desk: string, input: Input, cwd: string) => {
   const peonId = `${hash(desk)}-${input.jobId}`;
   switch (input.action) {
     case "run": case "send": {return await start(call, peonId, input);}
     case "result": {return await result(call, peonId, input, cwd);}
     case "close": {
-      const disposition = "discard" in input ? { discardWorkspace: true } : { landedHead: input.landedHead };
+      const observed = await call("inspectPeon", { peonId });
+      if (destroyed(observed) && observed.peonId === peonId) {return `Closed ${peonId}.`;}
+      const disposition = await dispositionFor(report(observed, peonId), input, cwd);
       const raw = await call("destroyPeon", { ...disposition, peonId, requestId: `${peonId}-close-${hash(JSON.stringify(disposition))}` });
       if (destroyed(raw) && raw.peonId === peonId) {return `Closed ${peonId}.`;}
-      throw refused("destruction is not confirmed", "inspect with result and repeat close");
+      throw refused("the box may have been closed", "repeat this exact call");
     }
     default: {return input satisfies never;}
   }

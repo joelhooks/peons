@@ -52,6 +52,27 @@ const git = async (cwd: string, args: string[], input?: Buffer) => await Effect.
   }).end(input);
 }));
 
+export const manualClose = "only after checking the content landed and keeping the bundle file, call close with discard: true";
+
+export const verifyLanding = async (repo: string, head: string, landedHead: string) => {
+  const hasCommit = async (sha: string) => await git(repo, ["cat-file", "-t", sha]).catch(() => null) === "commit";
+  if (!await hasCommit(head)) {
+    throw refused(`the checkout lacks box commit ${head}; cannot prove it is part of landedHead ${landedHead}`, `fetch ${head} and repeat close; if never imported, ${manualClose}`);
+  }
+  if (head === landedHead) {return;}
+  if (!await hasCommit(landedHead)) {
+    throw refused(`the checkout lacks landedHead commit ${landedHead}`, `fetch ${landedHead} into the checkout and repeat close`);
+  }
+  try {
+    await git(repo, ["merge-base", "--is-ancestor", head, landedHead]);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 1) {
+      throw refused(`box commit ${head} is not part of landedHead ${landedHead}`, manualClose);
+    }
+    throw refused(`Git could not compare ${head} with ${landedHead}`, "check the checkout and fetch missing history, then repeat close");
+  }
+};
+
 const verify = async (dir: string, repo: string, packet: Packet, pack: Buffer) => {
   try {
     const objects = await git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);

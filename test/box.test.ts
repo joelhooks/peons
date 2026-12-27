@@ -57,13 +57,16 @@ describe("a public coding box", () => {
     finish();
     const revised = await call({ ...result, checkout: source, lane: "review", turn: message.turn });
     expect(revised).toContain('packet_intake({"lane":"review"');
+    git(source, "fetch", file, `refs/heads/box/${jobId}`);
+    git(source, "merge", "--ff-only", head);
     const close = { action: "close", landedHead: head };
     expect(await call(close)).toContain("Not yet");
     state.replica = true;
     expect(await call(close)).toContain("Closed");
     expect(await call(close)).toContain("Closed");
-    expect(calls.at(-1)?.body).toMatchObject({ landedHead: head });
-    expect(calls.at(-3)).toEqual(calls.at(-1));
+    const destroys = calls.filter(({ method }) => method === "destroyPeon");
+    expect(destroys[0]?.body).toMatchObject({ landedHead: head });
+    expect(destroys).toEqual([destroys[0], destroys[0]]);
     expect(boxes.size).toBe(1);
     expect(turns.size).toBe(2);
   });
@@ -71,7 +74,7 @@ describe("a public coding box", () => {
   it("delivers the requested turn despite a later close or suspend fault", async () => {
     await delivery();
     const { turn } = f.message;
-    await f.call({ action: "close", landedHead: f.head });
+    await f.call({ action: "close", checkout: f.work, landedHead: f.head });
     const done = await f.call({ ...result, turn });
     expect(done).toContain("packet_intake(");
     expect(done).toContain("nightly session copy");
@@ -198,13 +201,29 @@ describe("a public coding box", () => {
 describe("refusals", () => {
   it.each([
     [403, {}, "box rights"], [422, { reason: "insufficient daily model tokens" }, "daily model limit"],
-    [422, { code: "BoxCapacity" }, "room"], [503, { reason: "Only 1 bytes free" }, "disk"],
+    [422, { code: "BoxCapacity" }, "room"], [422, { reason: "Only 1 bytes free" }, "disk"],
     [422, { bundleCode: "BundleTooLarge" }, "5 MiB"], [404, { bundleCode: "BundleMissing" }, "packet.bundle is missing"],
   ] as const)("maps HTTP %i %j", async (status, body, why) => {
     await delivery();
     if ("bundleCode" in body) {f.state.refuseMethod = "readPeonBundle";}
     f.state.refusal = Response.json({ _tag: "PeonRefused", ...body }, { status });
     await rejected(why);
+  });
+  it.each([502, 503, 504, 524, 422, null])("retries unanswered reads without suggesting a new turn (HTTP %s)", async (status) => {
+    await delivery();
+    const body = status === 422 ? { httpStatus: 504, reason: "timed out" } : { reason: "timed out" };
+    f.state.refusal = status === null ? new Response(null) : Response.json(body, { status });
+    const inspect = await f.call({ action: "close", landedHead: f.head });
+    expect(f.calls.at(-1)?.method).toBe("inspectPeon");
+    f.state.refuseMethod = "readPeonBundle";
+    const bundle = await f.call(result);
+    expect(f.calls.at(-1)?.method).toBe("readPeonBundle");
+    for (const out of [inspect, bundle]) {
+      expect(out).toContain("no answer");
+      expect(out).toContain("nothing changed");
+      expect(out).toContain("repeat this exact call");
+      expect(out).not.toMatch(/turn failed|call send|call result/u);
+    }
   });
   it("distinguishes a missing endpoint from typed bundle refusals", async () => {
     await delivery();

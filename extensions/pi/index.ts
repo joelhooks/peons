@@ -374,7 +374,7 @@ export default function peons(pi: ExtensionAPI) {
   if (desk !== undefined && Schema.is(PeonRequest.fields.desk)(desk) && enabled(CONFIG_PATH, desk)) {
     boxes.push("peon_box");
     pi.registerTool({
-      description: "Small public coding job in a full-tools box with open internet. No secrets. run: repo, base SHA, brief, optional checks, model (opus default), memory (4g default). send: text (identical text replays). result: pass returned turn to guard against stale replies; checkout defaults to cwd, lane to jobId. close: landedHead or discard:true.",
+      description: "Small public coding job in a full-tools box with open internet. No secrets. run: repo, base SHA, brief, optional checks, model (opus default), memory (4g default). send: text (identical text replays). result: pass returned turn to guard against stale replies; lane defaults to jobId. close: landedHead on main or discard:true. result/close: checkout defaults to cwd.",
       execute: async (_id: string, params: unknown, _signal: AbortSignal | undefined, _update: unknown, ctx: { readonly cwd: string }) => await executeBox(params, ctx.cwd, desk, liveOptions("peon_box")),
       label: "Peon box", name: "peon_box",
       parameters: Type.Object({
