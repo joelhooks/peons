@@ -90,7 +90,7 @@ const unlanded = async (detail: string, evidence = "") => {
 };
 it("recognizes only the stale main ref", async () => {
   const out = await unlanded('1 refs are not ancestors of landedHead: "refs/heads/main".', " Unlanded refs: refs/heads/main.");
-  for (const part of ["#1001", "refs/heads/main", "discard: true", "confirm"]) {expect(out).toContain(part);}
+  for (const part of ["#1001", "only refs/heads/main", "usually", "discard: true", "confirm"]) {expect(out).toContain(part);}
 });
 it.each(['2 refs are not ancestors of landedHead: "refs/heads/main", "refs/heads/private".', '11 refs are not ancestors of landedHead: "refs/heads/main", private.', "Unlanded paths: private/ReplicaPending."])("protects other work without echoing details: %s", async (reason) => {
   const out = await unlanded(reason);

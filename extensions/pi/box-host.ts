@@ -45,7 +45,7 @@ const unlanded = (reason: string) => {
   const main = '1 refs are not ancestors of landedHead: "refs/heads/main"';
   const details = diagnostic.split("Unlanded refs: ").at(1);
   if ((message === main || message === `${main}.`) && !diagnostic.includes("Unlanded paths:") && (details === undefined || details.startsWith("refs/heads/main. Retry destroyPeon"))) {
-    return refused("refs/heads/main is the box's copy of main from the start (#1001)", "confirm the box commit is on main and keep the bundle, then call close with discard: true");
+    return refused("only refs/heads/main in the box isn't part of the landed commit; usually that's its copy of main from the start (#1001)", "confirm the box commit is on main and keep the bundle, then call close with discard: true");
   }
   return refused("the box has work outside the landed commit", "call send to inspect the refs and changed files before closing");
 };
@@ -69,9 +69,14 @@ const destroyFailure = (status: number, info: typeof Failure.Type) => {
   return null;
 };
 
+const isRead = (method: Method) => method === "inspectPeon" || method === "readPeonBundle";
+const unanswered = (method: Method) => refused(`no answer from ${method}; nothing changed`, retry, "BoxConnectionLost");
+const unavailable = new Set([502, 503, 504, 524]);
+
 const failure = (method: Method, status: number, body: unknown) => {
   if (status === 403) {return refused(`this desk lacks box rights for ${method} (403)`, `ask for the capability grant, then ${retry}`);}
   const info = Schema.is(Failure)(body) ? body : {};
+  if (isRead(method) && (unavailable.has(status) || unavailable.has(info.httpStatus ?? status))) {return unanswered(method);}
   if (method === "destroyPeon") {
     const issue = destroyFailure(status, info);
     if (issue) {return issue;}
@@ -99,6 +104,7 @@ const request = async (options: LiveOptions, method: Method, input: object) => {
     if (response.ok && body === null) {throw new Error("missing response");}
     return { body, response };
   } catch {
+    if (isRead(method)) {throw unanswered(method);}
     if (method === "destroyPeon") {throw refused("destroyPeon lost its reply; the box may have been closed", retry, "BoxConnectionLost");}
     throw refused(`${method} lost its reply; it may have started`, inspect, "BoxConnectionLost");
   }
