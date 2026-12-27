@@ -62,7 +62,7 @@ A run in a model call may not acknowledge `peon_abort` within 15 seconds and may
 
 #### Cheap read-only gathering
 
-`opus` selects 5.6 for thinks and 5.5 for checkouts. Pin a think with `claude-opus-5-5` or `claude-opus-5-6`. Coding boxes accept `opus` or `claude-opus-5-5`, not 5.6 yet. Both versions cost the same.
+`opus` means Opus 5.6 for thinks and checkouts. Pin either with `claude-opus-5-5` or `claude-opus-5-6`; both exact names work for both. Checkouts accept Opus or `sol`; drovr is Opus only. Both versions cost the same.
 
 New `{profile}` routes that select Opus run at `high` or `xhigh`, including checkout defaults and workflow steps. Levels below `high` rise to `high`; `max` becomes `xhigh`. Templates keep their pins. Retrying a run or swarm returns its original profile. Running an existing workflow reuses its frozen plan, even at `medium`; define a new version to apply the rule.
 

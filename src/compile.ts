@@ -148,12 +148,6 @@ const opusOnly = new Set<string>([
   "badass-courses/drovr",
 ]);
 
-// Mischief apps/workspace-bridge/src/protocol.ts peonModelOf, not the broader gateway list.
-const unavailableOnBoxes = new Set<string>(["claude-opus-5-6"]);
-const boxRefusal = (model: string, repo: string, tool: string) =>
-  unavailableOnBoxes.has(gatewayAlias(model))
-    ? modelRefused(tool, `the coding boxes don't have ${model} yet`, workspaceModels(repo), `call ${tool} with a workType profile and model: "opus"`)
-    : undefined;
 const workspaceAccepts = (repo: string, model: string) =>
   isOpus(model) || (!opusOnly.has(repo.toLowerCase()) && (model === "sol" || model === "gpt-6.1-sol"));
 
@@ -161,8 +155,6 @@ const workspaceModels = (repo: string) => opusOnly.has(repo.toLowerCase()) ? `on
 
 const checkoutProfile = (resolved: Resolved, profile: typeof Profile.Type, mapped: string, repo: string, options: ModelSelection) => {
   // An exact Opus pin must not fall through to the plain opus default.
-  const refusal = boxRefusal(mapped, repo, options.tool);
-  if (refusal) {return refusal;}
   const accepted = workspaceAccepts(repo, mapped);
   if (!accepted && options.model !== undefined) {
     return modelRefused(options.tool, `the workspace does not accept ${mapped} for checkout ${repo}`, workspaceModels(repo), `call ${options.tool} with model: "opus", or drop model`);
@@ -174,10 +166,6 @@ const checkoutProfile = (resolved: Resolved, profile: typeof Profile.Type, mappe
 const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { checkout, model, tool }: ModelSelection): Prompt | undefined => {
   const { spec } = loaded;
   const named = nameOf(spec.template, spec.version);
-  if (checkout !== undefined) {
-    const refusal = boxRefusal(spec.profile.model, checkout.repo, tool);
-    if (refusal) {return refusal;}
-  }
   if (isDeepSeek(gatewayAlias(spec.profile.model))) {
     return modelRefused(tool, `template ${named} (kind ${spec.kind}) pins ${spec.profile.model}; DeepSeek only runs read-only gathering profiles, not templates`, "a template pinned to a non-DeepSeek model", `call ${tool} with a template pinned to a non-DeepSeek model, or use a read-only profile with docs to gather evidence`);
   }

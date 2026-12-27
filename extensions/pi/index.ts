@@ -33,7 +33,7 @@ const Input = {
 };
 
 const RouteModel = Type.Optional(Type.Union([Type.Literal("sol"), Type.Literal("luna"), Type.Literal("opus"), Type.Literal("claude-opus-5-5"), Type.Literal("claude-opus-5-6"), Type.Literal("deepseek")], {
-  description: 'Override a workType profile. opus means 5.6 for thinks, 5.5 for checkouts. Checkouts accept Opus 5.5 or sol (drovr: Opus only). Template pins never change. Use "deepseek" only for read-only gathering, with evidence in docs.',
+  description: 'Override a workType profile. opus means Opus 5.6 for thinks and checkouts. The exact 5.5 and 5.6 names work for both. Checkouts accept Opus or sol (drovr: Opus only). Template pins never change. Use "deepseek" only for read-only gathering, with evidence in docs.',
 }));
 
 const ResearchTools = Type.Optional(Type.Array(Type.String({ enum: [...RESEARCH_TOOLS] }), {
