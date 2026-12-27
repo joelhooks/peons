@@ -1,7 +1,7 @@
 import { lstat, mkdir, writeFile } from "node:fs/promises";
 import nodePath from "node:path";
 
-const ensureDir = async (dir: string): Promise<string> => {
+export const ensureDir = async (dir: string): Promise<string> => {
   await mkdir(dir, { mode: 0o700 }).catch((error: unknown) => {
     if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) {throw error;}
   });

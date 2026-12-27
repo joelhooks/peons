@@ -13,6 +13,7 @@ import { Type } from "typebox";
 
 import { PeonRequest, RESEARCH_TOOLS } from "../../src/contract.ts";
 import { Prompt, prompt } from "../../src/compile.ts";
+import { enabled, executeBox } from "./box.ts";
 import { loadCatalog } from "./catalog.ts";
 import type { Catalog } from "./catalog.ts";
 import { leasedSigner, liveWatchHost, makeLiveConnection } from "./live-host.ts";
@@ -368,11 +369,28 @@ export default function peons(pi: ExtensionAPI) {
     parameters: Type.Object({ runId: Type.Optional(Type.String({ description: "Required for v1; omit for v2 (attempt ids are content-derived)" })), workflow: Type.String({ description: "The path workflow_define returned" }), ...Input }),
   });
 
+  const desk = deskOf(process.env);
+  const boxes: string[] = [];
+  if (desk !== undefined && Schema.is(PeonRequest.fields.desk)(desk) && enabled(CONFIG_PATH, desk)) {
+    boxes.push("peon_box");
+    pi.registerTool({
+      description: "Small public coding job in a full-tools box with open internet. No secrets. run: repo, base SHA, brief, optional checks, model (opus default), memory (4g default). send: text (identical text replays). result: pass returned turn to guard against stale replies; checkout defaults to cwd, lane to jobId. close: landedHead or discard:true.",
+      execute: async (_id: string, params: unknown, _signal: AbortSignal | undefined, _update: unknown, ctx: { readonly cwd: string }) => await executeBox(params, ctx.cwd, desk, liveOptions("peon_box")),
+      label: "Peon box", name: "peon_box",
+      parameters: Type.Object({
+        action: Type.String({ enum: ["run", "send", "result", "close"] }),
+        base: Type.Optional(Type.String()), brief: Type.Optional(Type.String()), checkout: Type.Optional(Type.String()), checks: Type.Optional(Type.Array(Type.String())),
+        discard: Type.Optional(Type.Literal(true)), jobId: Type.String({ pattern: "^[a-z0-9][a-z0-9-]{0,22}$" }), landedHead: Type.Optional(Type.String()), lane: Type.Optional(Type.String()),
+        memory: Type.Optional(Type.String({ enum: ["4g", "12g"] })), model: Type.Optional(Type.String({ enum: ["opus", "sol"] })),
+        repo: Type.Optional(Type.String()), text: Type.Optional(Type.String()), turn: Type.Optional(Type.String()),
+      }),
+    });
+  }
   const watches = registerWatchTools(pi, liveOptions, () => deskName(process.env));
   pi.on("session_start", () => {
     const active: readonly string[] = pi.getActiveTools();
     const on = new Set<string>(active);
-    const inactive = [...PEON_TOOLS, ...watches].filter((name) => !on.has(name));
+    const inactive = [...PEON_TOOLS, ...watches, ...boxes].filter((name) => !on.has(name));
     if (inactive.length > 0) {
       pi.setActiveTools([...active, ...inactive]);
     }

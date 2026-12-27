@@ -66,8 +66,23 @@ const research = async (config: unknown) => {
   extension(pi);
   const raw = await executes.get("peon_run")?.("call", { brief: "Find the current Node.js release.", workType: "research" }, undefined, undefined, { cwd: dir });
   const { content, isError } = Schema.decodeUnknownSync(Out)(raw);
-  return { isError, sent, text: content.map(({ text }) => text).join("\n") };
+  return { isError, names: [...executes.keys()], sent, text: content.map(({ text }) => text).join("\n") };
 };
+
+it("registers only the opted-in desk's box tool; the old fleet decoder ignores the new key", async () => {
+  const config = { boxDesks: [DESK], mischiefHost: HOST, researchTools: "on" };
+  const previous = Schema.fromJsonString(Schema.Struct({
+    mischiefHost: Schema.optionalKey(Schema.String), paused: Schema.optionalKey(Schema.String), researchTools: Schema.optionalKey(Schema.Literals(["on", "off"])),
+  }));
+  expect(Schema.decodeSync(previous)(JSON.stringify(config))).toEqual({ mischiefHost: HOST, researchTools: "on" });
+  const plain = await research({ mischiefHost: HOST });
+  const foreign = await research({ ...config, boxDesks: ["other/desk"] });
+  const enabled = await research(config);
+  expect(plain.names).not.toContain("peon_box");
+  expect(foreign.names).toEqual(plain.names);
+  expect(enabled.names.toSorted()).toEqual([...plain.names, "peon_box"].toSorted());
+  expect(enabled.isError).toBe(false);
+});
 
 describe("the researchTools switch", () => {
   it('grants the tools, with no docs, when researchTools is "on"', async () => {
