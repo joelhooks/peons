@@ -35,19 +35,46 @@ const hints: readonly (readonly [RegExp, string, string])[] = [
   [/BoxCapacity|CapacityFull/iu, "there is no room for another box", `wait for capacity, then ${retry}`],
   [/PromptFailed|timed out|time limit/iu, "the turn failed or hit its time limit", newTurn],
   [/different spawn|different input|different text|was destroyed/iu, "this jobId was already used", "repeat the original input or call run with a fresh jobId"],
-  [/Custody|Mismatch|WorkspaceUnlanded/iu, "custody or landing proof did not verify", "check the landed commit and ask the operator to verify the archive before repeating close"],
+  [/Custody|Mismatch/iu, "custody or landing proof did not verify", "check the landed commit and ask the operator to verify the archive before repeating close"],
 ];
 
+const unlanded = (reason: string) => {
+  // Match the entire ancestry diagnostic, never a ref embedded in a path or a longer list.
+  const diagnostic = reason.replace(/^Box [a-z0-9-]+ destroy returned HTTP 409 \(WorkspaceUnlanded\)\. /u, "");
+  const [message] = diagnostic.split(" Supply a verified landedHead");
+  const main = '1 refs are not ancestors of landedHead: "refs/heads/main"';
+  const details = diagnostic.split("Unlanded refs: ").at(1);
+  if ((message === main || message === `${main}.`) && !diagnostic.includes("Unlanded paths:") && (details === undefined || details.startsWith("refs/heads/main. Retry destroyPeon"))) {
+    return refused("refs/heads/main is the box's copy of main from the start (#1001)", "confirm the box commit is on main and keep the bundle, then call close with discard: true");
+  }
+  return refused("the box has work outside the landed commit", "call send to inspect the refs and changed files before closing");
+};
+
 export const fault = (reason: string, fallback: Prompt) => {
+  if (reason.includes("WorkspaceUnlanded")) {return unlanded(reason);}
   const hint = hints.find(([pattern]) => pattern.test(reason));
   return hint === undefined ? fallback : refused(hint[1], hint[2]);
+};
+
+const destroyFailure = (status: number, info: typeof Failure.Type) => {
+  if (info.code === "WorkspaceUnlanded" || info.managerCode === "WorkspaceUnlanded") {
+    return unlanded(info.reason ?? "");
+  }
+  if (info.code === "ReplicaPending" || info.managerCode === "ReplicaPending") {
+    return refused("the session copy is not verified yet", "repeat close after nightly verification", "ReplicaPending");
+  }
+  if (status === 504 || status === 524) {
+    return refused("the box may have been closed", retry, "BoxConnectionLost");
+  }
+  return null;
 };
 
 const failure = (method: Method, status: number, body: unknown) => {
   if (status === 403) {return refused(`this desk lacks box rights for ${method} (403)`, `ask for the capability grant, then ${retry}`);}
   const info = Schema.is(Failure)(body) ? body : {};
-  if (method === "destroyPeon" && (info.code === "ReplicaPending" || info.managerCode === "ReplicaPending")) {
-    return refused("the session copy is not verified yet", "repeat close after nightly verification", "ReplicaPending");
+  if (method === "destroyPeon") {
+    const issue = destroyFailure(status, info);
+    if (issue) {return issue;}
   }
   if (method === "promptPeon" && info.code === "IdleSuspendPending") {
     const wait = info.retryAt === undefined ? "once suspension finishes" : `in about ${Math.max(1, Math.ceil((info.retryAt - Date.now()) / 1000))} seconds`;
@@ -72,6 +99,7 @@ const request = async (options: LiveOptions, method: Method, input: object) => {
     if (response.ok && body === null) {throw new Error("missing response");}
     return { body, response };
   } catch {
+    if (method === "destroyPeon") {throw refused("destroyPeon lost its reply; the box may have been closed", retry, "BoxConnectionLost");}
     throw refused(`${method} lost its reply; it may have started`, inspect, "BoxConnectionLost");
   }
 };

@@ -57,13 +57,16 @@ describe("a public coding box", () => {
     finish();
     const revised = await call({ ...result, checkout: source, lane: "review", turn: message.turn });
     expect(revised).toContain('packet_intake({"lane":"review"');
+    git(source, "fetch", file, `refs/heads/box/${jobId}`);
+    git(source, "merge", "--ff-only", head);
     const close = { action: "close", landedHead: head };
     expect(await call(close)).toContain("Not yet");
     state.replica = true;
     expect(await call(close)).toContain("Closed");
     expect(await call(close)).toContain("Closed");
-    expect(calls.at(-1)?.body).toMatchObject({ landedHead: head });
-    expect(calls.at(-3)).toEqual(calls.at(-1));
+    const destroys = calls.filter(({ method }) => method === "destroyPeon");
+    expect(destroys[0]?.body).toMatchObject({ landedHead: head });
+    expect(destroys).toEqual([destroys[0], destroys[0]]);
     expect(boxes.size).toBe(1);
     expect(turns.size).toBe(2);
   });
@@ -71,7 +74,7 @@ describe("a public coding box", () => {
   it("delivers the requested turn despite a later close or suspend fault", async () => {
     await delivery();
     const { turn } = f.message;
-    await f.call({ action: "close", landedHead: f.head });
+    await f.call({ action: "close", checkout: f.work, landedHead: f.head });
     const done = await f.call({ ...result, turn });
     expect(done).toContain("packet_intake(");
     expect(done).toContain("nightly session copy");

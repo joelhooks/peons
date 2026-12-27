@@ -11,5 +11,6 @@ git bundle create ~/packet.bundle <original-base-sha>..box/${jobId}
 git bundle verify ~/packet.bundle
 Then run long checks as time allows. If you change anything, repeat the commit and bundle steps.
 
+Report the box branch tip as head. The desk checks that main contains it before closing.
 Last message: at most 25 lines with changes, checks (including skips), faults and uncertainties. End with exactly one JSON line, no fence, using full lowercase IDs and one of pass, fail or skip per outcome:
 {"turn":"${turn}","base":"<original-base-sha>","head":"<commit-sha>","bundleSha256":"<sha256 of ~/packet.bundle>","checks":[{"name":"<check>","outcome":"pass"}]}`;

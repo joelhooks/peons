@@ -12,7 +12,7 @@ import { bodyText, jsonResponse, urlText } from "./support.ts";
 export const jobId = "clock";
 export const repo = "joelhooks/peons";
 export const bundleOf = (bytes: Buffer) => ({ bytes: bytes.toString("base64"), sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length });
-export const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", ...args], {
+export const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "maintenance.auto=false", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", ...args], {
   cwd, encoding: "utf-8", env: { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH }, stdio: "pipe",
 }).trim();
 
@@ -39,7 +39,7 @@ export const checkout = async () => {
 };
 
 const usage = { cacheRead: 0, cacheWrite: 0, input: 100, output: 50, total: 150 };
-const Request = Schema.fromJsonString(Schema.Struct({ peonId: Schema.String, requestId: Schema.optionalKey(Schema.String), text: Schema.optionalKey(Schema.String) }));
+const Request = Schema.fromJsonString(Schema.Struct({ discardWorkspace: Schema.optionalKey(Schema.Literal(true)), landedHead: Schema.optionalKey(Schema.String), peonId: Schema.String, requestId: Schema.optionalKey(Schema.String), text: Schema.optionalKey(Schema.String) }));
 const denied = (code: string) => ({ _tag: "PeonRefused", code, reason: code });
 export const fixture = async () => {
   const files = await checkout();
@@ -83,11 +83,24 @@ export const fixture = async () => {
     if (turns.get(requestId)?.includes("fail me") === true) {return Response.json(denied("PromptFailed"), { status: 422 });}
     return null;
   };
+  const destroy = (discard: boolean, landedHead: string | undefined) => {
+    // Destroy bypasses Boxes.request receipts. A refusal leaves a fault but no replay receipt.
+    if (!state.replica) {
+      state.fault = "Box destroy returned HTTP 409 (ReplicaPending). internal details";
+      return Response.json(denied("ReplicaPending"), { status: 422 });
+    }
+    if (!discard && landedHead !== head) {
+      return Response.json({ ...denied("WorkspaceUnlanded"), reason: "Git could not verify the landed commit and workspace history." }, { status: 422 });
+    }
+    state.alive = false;
+    if (state.lost === "after") {throw new Error("lost");}
+    return null;
+  };
   const respond: typeof fetch = async (input, init) => {
     const method = new URL(urlText(input)).pathname.slice(1);
     const body = bodyText(init);
     calls.push({ body: JSON.parse(body), method });
-    const { peonId, requestId = "", text = "" } = Schema.decodeSync(Request)(body);
+    const { discardWorkspace, landedHead, peonId, requestId = "", text = "" } = Schema.decodeSync(Request)(body);
     if (state.refusal && state.refuseMethod === method) {return state.refusal.clone();}
     if (method === "spawnPeon") {
       boxes.add(peonId);
@@ -101,12 +114,8 @@ export const fixture = async () => {
       if (failure) {return failure;}
     }
     if (method === "destroyPeon") {
-      // Destroy bypasses Boxes.request receipts. A refusal leaves a fault but no replay receipt.
-      if (!state.replica) {
-        state.fault = "Box destroy returned HTTP 409 (ReplicaPending). internal details";
-        return await jsonResponse(denied("ReplicaPending"), 422);
-      }
-      state.alive = false;
+      const failure = destroy(discardWorkspace === true, landedHead);
+      if (failure) {return failure;}
     }
     if (method === "readPeonBundle") {return await jsonResponse(state.bundle);}
     const index = { owner: "did:web:example.invalid", peonId, template, updatedAt: 1 };
