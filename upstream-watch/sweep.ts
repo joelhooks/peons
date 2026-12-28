@@ -308,7 +308,7 @@ const sweep = async (): Promise<number> => {
       const note: RepoEntry["note"] = route === null ? "none" : held.has(name) ? "held" : decision.wake && route.desk !== DESK ? "wake" : "quiet";
       const entry: RepoEntry = { ...base, ...fields, breaksUs: decision.breaks, judged: "peon", note };
       sectionRepos.push(entry);
-      // Actionable: a desk owns it, the judge says it's worth taking, and it touches something we run.
+      // Actionable: a desk owns it, the judge says it's worth taking, and it touches something we run or the route wants ideas.
       if (route !== null && items.length > 0) {
         const added = addItems(takes, { at: nowIso, desk: route.desk, items, repo: name, sweepId: sectionId });
         log(`take items for ${name}: ${added.map((i) => i.id).join(", ")}`);
