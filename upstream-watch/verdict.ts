@@ -80,6 +80,7 @@ export const reviewRange = (input: {
   files: readonly { name: string; shown: boolean }[];
   takePaths: readonly string[] | undefined;
   truncated: boolean;
+  ideas?: boolean;
   canWake: boolean;
   isNewRepo: boolean;
 }) => {
@@ -90,7 +91,7 @@ export const reviewRange = (input: {
   if (takePaths !== undefined && matching.length === 0 && !input.truncated) {
     return { decision, fields: { affects: "No.", changed, fyi: true, headline, take: "For your information only.", takeScore: 0 }, items: [] };
   }
-  const actionable = takeScore >= 2 && !/^no\b/iu.test(affects.trim());
+  const actionable = takeScore >= 2 && (input.ideas === true || !/^no\b/iu.test(affects.trim()));
   const candidates = verdict.takes.length > 0 ? verdict.takes : [{ title: take, why: headline }];
   const items = actionable ? candidates : [];
   const fields = { affects, changed, headline, take, takeScore };

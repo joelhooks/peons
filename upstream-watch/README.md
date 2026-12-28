@@ -14,7 +14,7 @@ Once a day, with no agent session alive, we read what the watched GitHub orgs sh
    - The evidence marks upstream text as untrusted data between explicit markers, with its backtick fences defused.
    - The judge answers: what changed, what's worth taking (up to three concrete `takes`), and whether it affects something we run.
    - A judge that keeps failing gets 3 tries across sweeps. Then the repo moves on unjudged, flagged "stuck since …" on the page.
-3. **Checkpoints.** Judged repos become pending items in `state.json` (`settle.ts`), so no later failure re-judges anything. Worth-taking findings on a repo a desk owns, that touch something we run, become take items with stable ids (`hex-1`, `hex-2`, …) in `takes.json`.
+3. **Checkpoints.** Judged repos become pending items in `state.json` (`settle.ts`), so no later failure re-judges anything. Worth-taking findings on a repo a desk owns become take items if they touch something we run, or if the route has `ideas: true`. Each gets a stable id (`hex-1`, `hex-2`, …) in `takes.json`.
 4. **Publishes** every sweep section not yet live, plus an Open list at the top, then checks for HTTP 200 with this render on it.
    - The page shows each take item's status (open, in progress, taken, declined), who reported it, when, and a load link.
    - A sweep where nothing moved adds no section; it updates the "last checked" line.

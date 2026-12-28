@@ -1,5 +1,9 @@
 {
   "$comment": "What the upstream sweep watches. Add an org or an owner/repo on one line; the next sweep starts it with a seven-day lookback. Owner routes live in owners.json.",
   "orgs": ["anomalyco"],
-  "repos": []
+  "repos": [
+    "earendil-works/pi",
+    "benvinegar/pi-roam-projects",
+    "wow-agents/pi-roam-directory"
+  ]
 }
