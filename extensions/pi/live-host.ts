@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { Effect, Result, Schema } from "effect";
 
 import { Prompt, prompt } from "../../src/compile.ts";
+import { deskOf } from "../../host-watch/cli.ts";
 import { looksLikeCredential } from "../../host-watch/core.ts";
 import { RunRecord, RunReport } from "../../src/run-report.ts";
 import { AnswerRefused, HostFailure, PlanRefused, ReplyRefused, UnknownRun } from "./host.ts";
@@ -124,7 +125,24 @@ const refusalDetails = (name: string, body: unknown, token: string) => {
   return { code, preview, reported: new Set([tag, code, error]) };
 };
 
+export const deskRequired = () => prompt({
+  accepted: "a registered Rat King desk name (project/row)",
+  debug: DEBUG,
+  did: "called a Mischief tool",
+  fix: "ask a desk to run the job, or start this session through Muster with a name of its own",
+  tag: "DeskUnset",
+  why: "this session has no desk name (project/row), so it can't start or read peons; nothing was started",
+});
+
+export const missingDeskRefusal = (status: number, body: unknown) => {
+  if (status !== 401) {return false;}
+  const decoded = decodeHttpRefusal(body);
+  return decoded._tag === "Some" && [decoded.value.error, decoded.value.message, decoded.value.reason].some((field) =>
+    typeof field === "string" && field.startsWith("fleet admission requires a project and row in the Rat King Pi DID template"));
+};
+
 const authRefused = (name: string, status: number, body: unknown, token: string) => {
+  if (missingDeskRefusal(status, body)) {return new HostFailure({ message: deskRequired().message });}
   const { preview, reported } = refusalDetails(name, body, token);
   const { message: text } = failure(`called Mischief ${name}`, `the worker refused the call (HTTP ${status})${preview === "" ? "" : `: ${preview}`}`, refusalHint(reported));
   return new HostFailure({ message: text, ...(status === 403 && reported.has("NotGranted") ? { notGranted: true } : {}) });
@@ -162,7 +180,8 @@ const serverFailure = (name: string, response: Response, body: unknown, token: s
   // Watch reads are read-only and mutations are idempotent (Mischief watches/capabilities.ts).
   const watch = name.endsWith("Watch") || name === "listWatches";
   if (admission) {
-    return failure(did, `Mischief temporarily couldn't check callers against Rat King (HTTP 503: ${code}). Nothing was started or changed by this call`, `wait ${delay ?? "a few minutes"}, then ${retry(name)}`);
+    const { message } = failure(did, `Mischief temporarily couldn't check callers against Rat King (HTTP 503: ${code}). Nothing was started or changed by this call`, `wait ${delay ?? "a few minutes"}, then ${retry(name)}`);
+    return new HostFailure({ admissionUnavailable: true, message });
   }
   const safe = watch || name === "inspectRun" || name === "readRun" || name === "submitPlan";
   const fix = delay === null ? "check Mischief worker health and retry the same call" : `wait ${delay}, then ${safe ? "it's safe to " : ""}${retry(name)}`;
@@ -303,10 +322,18 @@ export interface FleetConfig {
 export const identitySecretOf = (desk: string | undefined): string | undefined =>
   desk === undefined || desk === "" || desk === "off" ? undefined : `rat_king_fleet_agent_${desk.replaceAll("/", ".")}_identity`;
 
+// The resolver checks listed callers first, including legacy pi- names. Only the
+// current automatic form has exactly 20 lowercase hexadecimal characters.
+const unnamedSession = (desk: string | undefined) =>
+  desk === undefined || desk === "off" || /^pi-[0-9a-f]{20}$/u.test(desk);
+
 const liveEnvWithoutPause = (env: Readonly<Record<string, string | undefined>>, tool: string, config: FleetConfig): LiveEnv | Prompt => {
   const envHost = env.MISCHIEF_HOST;
   const endpoint = envHost === undefined || envHost === "" ? config.mischiefHost : envHost;
-  const secretName = env.PEONS_IDENTITY_SECRET === undefined || env.PEONS_IDENTITY_SECRET === "" ? identitySecretOf(env.PEONS_DESK ?? env.RATKING_NAME) : env.PEONS_IDENTITY_SECRET;
+  const desk = deskOf(env);
+  const explicit = env.PEONS_IDENTITY_SECRET === "" ? undefined : env.PEONS_IDENTITY_SECRET;
+  if (explicit === undefined && endpoint !== undefined && endpoint !== "" && unnamedSession(desk)) {return deskRequired();}
+  const secretName = explicit ?? identitySecretOf(desk);
   const missing = [...(endpoint === undefined || endpoint === "" ? ["MISCHIEF_HOST"] : []), ...(secretName === undefined || secretName === "" ? ["PEONS_IDENTITY_SECRET"] : [])];
   const accepted = "MISCHIEF_HOST=<the Mischief worker origin, like http://host:port/> (or mischiefHost in ~/.config/peons/config.json) and PEONS_IDENTITY_SECRET=<the agent-secrets name of this desk's Rat King identity> (or RATKING_NAME, which names it by fleet convention)";
   if (missing.length > 0 || endpoint === undefined || secretName === undefined)
@@ -328,14 +355,20 @@ export const liveEnv = (env: Readonly<Record<string, string | undefined>>, tool:
 
 // Cache the connection and its signer together, not the selection. A resolved
 // worker change must never send the new worker's grants to the previous one.
-export const makeLiveConnection = ({ fetch, signerFor }: { readonly fetch: LiveOptions["fetch"]; readonly signerFor: (name: string) => LiveOptions["signer"] }) => {
+export const makeLiveConnection = ({ fetch, signerFor, success }: { readonly success?: () => void; readonly fetch: LiveOptions["fetch"]; readonly signerFor: (name: string) => LiveOptions["signer"] }) => {
+  // Runs, watches and boxes share this transport, even when one tool makes several requests.
+  const observedFetch: typeof fetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (response.ok) {success?.();}
+    return response;
+  };
   let latest: { readonly env: LiveEnv; readonly options: LiveOptions; readonly host: RunHostPort } | undefined;
   return ({ env, tool, config }: { readonly env: Readonly<Record<string, string | undefined>>; readonly tool: string; readonly config: FleetConfig }) => {
     const resolved = liveEnv(env, tool, config);
     if (resolved instanceof Prompt) {return resolved;}
     const { audience, endpoint, secretName } = resolved;
     if (latest?.env.endpoint === endpoint && latest.env.secretName === secretName && latest.env.audience === audience) {return latest;}
-    const options = { audience, endpoint, fetch, signer: signerFor(secretName) };
+    const options = { audience, endpoint, fetch: observedFetch, signer: signerFor(secretName) };
     latest = { env: resolved, host: liveRunHost(options), options };
     return latest;
   };

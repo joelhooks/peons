@@ -43,12 +43,13 @@ export type Exec = (file: string, args: readonly string[], env: NodeJS.ProcessEn
 export interface ReporterDeps {
   readonly env: NodeJS.ProcessEnv;
   readonly bin?: string;
+  readonly clock?: () => number;
   readonly exec?: Exec;
   readonly log?: (line: string) => void;
 }
 
 export interface Reporter {
-  readonly file: (issue: Issue) => void;
+  readonly file: (issue: Issue, admissionUnavailable?: boolean) => void;
   // Resolves once every report started so far has finished; tests wait on it, tools never do.
   readonly settled: () => Promise<void>;
   // A new session: forget what was filed and whether the CLI failure was logged.
@@ -112,7 +113,10 @@ export const argvOf = (issue: Issue, as: string | undefined, withFor: boolean): 
   ...(withFor ? [flag("for", issue.subject)] : []),
 ];
 
-export const makeReporter = (deps: ReporterDeps): Reporter => {
+export const makeReporter = (deps: ReporterDeps): Reporter & { readonly success: () => void } => {
+  const clock = deps.clock ?? Date.now;
+  let admissionSince: number | undefined;
+  const success = () => {admissionSince = undefined;};
   const bin = deps.bin ?? "fleet-issue";
   const exec = deps.exec ?? execCli;
   const log = deps.log ?? logToState;
@@ -156,9 +160,15 @@ export const makeReporter = (deps: ReporterDeps): Reporter => {
     pending.delete(sent);
   };
   return {
-    file: (issue) => {
+    file: (issue, admissionUnavailable) => {
       try {
-        const key = throttleKey(issue);
+        // One outage across capabilities and both codes. Waiting consumes no throttle slot.
+        if (admissionUnavailable === true) {
+          const now = clock();
+          admissionSince ??= now;
+          if (now - admissionSince < 15 * 60_000) {return;}
+        }
+        const key = admissionUnavailable === true ? "fleet-admission" : throttleKey(issue);
         if (seen.has(key)) {return;}
         if (seen.size >= SESSION_CAP) {
           if (!capLogged) {
@@ -168,12 +178,15 @@ export const makeReporter = (deps: ReporterDeps): Reporter => {
           return;
         }
         seen.add(key);
-        void track(issue);
+        void track(admissionUnavailable === true && admissionSince !== undefined
+          ? { ...issue, doing: `Unavailable since ${new Date(admissionSince).toISOString()}; ${issue.doing}` }
+          : issue);
       } catch {
         logOnce("fleet-issue report could not start");
       }
     },
     reset: () => {
+      success();
       seen = new Set();
       logged = false;
       capLogged = false;
@@ -182,6 +195,7 @@ export const makeReporter = (deps: ReporterDeps): Reporter => {
     settled: async () => {
       await Promise.allSettled(pending);
     },
+    success,
   };
 };
 
@@ -242,8 +256,8 @@ export interface Observers {
 
 export const observersFor = (reporter: Reporter, tool: string): Observers => ({
   failure: (failure, capability, runId) => {
-    if (failure.message.startsWith("MischiefPaused:") || (capability === "abortRun" && failure.timedOut === true)) {return;}
-    reporter.file(issueOfFailure(failure, capability, tool, runId));
+    if (failure.message.startsWith("DeskUnset:") || failure.message.startsWith("MischiefPaused:") || (capability === "abortRun" && failure.timedOut === true)) {return;}
+    reporter.file(issueOfFailure(failure, capability, tool, runId), failure.admissionUnavailable);
   },
   report: (report) => {
     for (const issue of issuesOfReport(report, tool)) {reporter.file(issue);}

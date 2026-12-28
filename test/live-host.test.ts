@@ -2,6 +2,7 @@ import { Effect, Exit, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
 import { leasedSigner, liveEnv, liveRunHost, liveWatchHost, makeLiveConnection } from "../extensions/pi/live-host.ts";
+import { makeReporter, observersFor, reportingHost } from "../extensions/pi/fleet-issue.ts";
 import { mischiefRunId, Prompt } from "../src/compile.ts";
 import { CatalogEntry } from "../src/contract.ts";
 import { RoutingTable } from "../src/routing.ts";
@@ -46,6 +47,84 @@ const inspectFailure = async (response: Response) => {
 };
 
 describe("live run host", () => {
+  it.each(["pi-01234567-89ab-7cde-8abc-01234", "pi-01234567"])("allows a listed legacy name %s", (name) => {
+    expect(liveEnv({ MISCHIEF_HOST: "http://m.example/", RATKING_NAME: name }, "peon_status")).toMatchObject({ secretName: `rat_king_fleet_agent_${name}_identity` });
+  });
+
+  it("refuses automatic session names before leasing and translates the matching 401 without filing", async () => {
+    const config = { mischiefHost: "http://m.example/" };
+    const env = { RATKING_NAME: "pi-0123456789abcdef0123" };
+    const { text } = await identity();
+    const names: string[] = [];
+    const connect = makeLiveConnection({
+      fetch: async () => await jsonResponse({ code: "FleetAdmissionRefused", error: "fleet admission requires a project and row in the Rat King Pi DID template. Use a registered fleet identity and retry with a fresh signed request." }, 401),
+      signerFor: (name) => {names.push(name); return leasedSigner(name, () => Effect.succeed(text));},
+    });
+    const refusal = connect({ config, env, tool: "peon_swarm" });
+    if (!(refusal instanceof Prompt)) {throw new Error("automatic name reached signer");}
+    expect(refusal.message).toMatch(/no desk name \(project\/row\).*nothing was started/iu);
+    expect(refusal.fix).toMatch(/ask a desk.*Muster/u);
+    expect(connect({ config, env, tool: "watch_list" })).toBeInstanceOf(Prompt);
+    expect(connect({ config, env: {}, tool: "watch_list" })).toEqual(refusal);
+    expect(connect({ config, env: { ...env, PEONS_DESK: "" }, tool: "peon_status" })).toEqual(refusal);
+    expect(names).toEqual([]);
+    for (const name of ["switchboard", "example-owner", "pi-tools/desk"]) {
+      expect(connect({ config, env: { ...env, PEONS_DESK: name }, tool: "peon_run" })).not.toBeInstanceOf(Prompt);
+    }
+    const explicit = connect({ config, env: { ...env, PEONS_IDENTITY_SECRET: "fixture" }, tool: "peon_run" });
+    if (explicit instanceof Prompt) {throw explicit;}
+    expect(names.at(-1)).toBe("fixture");
+    const filed: string[] = [];
+    const reporter = makeReporter({ env: {}, exec: async (bin) => {filed.push(bin); return await Promise.resolve({ code: 0, out: "" });} });
+    const tools = toolsWith(reportingHost(explicit.host, observersFor(reporter, "peon_swarm")));
+    const out = await Effect.runPromise(tools.peon_swarm({ briefs: ["check"], workType: "scan" }));
+    expect(out.text).toBe(refusal.message);
+    await reporter.settled();
+    expect(filed).toEqual([]);
+  });
+
+  it("waits 15 minutes across admission codes and capabilities, resets on success or session start, and files ordinary 503s immediately", async () => {
+    let now = 0;
+    const calls: string[] = [];
+    const reporter = makeReporter({ clock: () => now, env: {}, exec: async (_, args) => {
+      if (args[0] === "report") {calls.push(args.join(" "));}
+      return await Promise.resolve({ code: 0, out: "" });
+    } });
+    const { text } = await identity();
+    const directory = "FleetDirectoryUnconfirmed";
+    const unavailable = "FleetAdmissionUnavailable";
+    let code = directory;
+    const connect = makeLiveConnection({
+      fetch: async () => code === "ok" ? await jsonResponse(report) : await jsonResponse({ code }, 503),
+      signerFor: () => leasedSigner("fixture", () => Effect.succeed(text)),
+      success: reporter.success,
+    });
+    const connection = connect({ config: { mischiefHost: "http://m.example/" }, env: { RATKING_NAME: DESK }, tool: "peon_status" });
+    if (connection instanceof Prompt) {throw connection;}
+    const call = async (time: number, response: string, read = false) => {
+      now = time;
+      code = response;
+      const host = reportingHost(connection.host, observersFor(reporter, read ? "peon_read" : "peon_status"));
+      await (read ? Effect.runPromiseExit(host.read("x")) : Effect.runPromiseExit(host.inspect("x")));
+      await reporter.settled();
+    };
+    await call(0, directory);
+    await call(900_000, "ok");
+    await call(910_000, unavailable);
+    expect(calls).toEqual([]);
+    reporter.reset();
+    await call(2_000_000, directory);
+    await call(500_000, unavailable);
+    await call(2_899_999, directory);
+    expect(calls).toEqual([]);
+    await call(2_900_000, unavailable, true);
+    await call(3_000_000, directory);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain(new Date(2_000_000).toISOString());
+    await call(3_100_000, "Busy");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain("HTTP 503): Busy");
+  });
   it("refuses planned pauses before signing or fetching, for runs and watches", () => {
     const reason = `${"planned maintenance ".repeat(20)}unique-pause-tail`;
     let signed = 0;
@@ -390,7 +469,7 @@ describe("live run host", () => {
   });
 
   it("refuses with a 4-line prompt when MISCHIEF_HOST or PEONS_IDENTITY_SECRET is missing or malformed", () => {
-    for (const env of [{}, { MISCHIEF_HOST: "http://m.example/" }, { PEONS_IDENTITY_SECRET: "n" }, { MISCHIEF_HOST: "http://user:pw@m.example/path", PEONS_IDENTITY_SECRET: "n" }]) {
+    for (const env of [{}, { PEONS_IDENTITY_SECRET: "n" }, { MISCHIEF_HOST: "http://user:pw@m.example/path", PEONS_IDENTITY_SECRET: "n" }]) {
       const out = liveEnv(env, "peon_run");
       expect(out).toBeInstanceOf(Prompt);
       expect(out instanceof Prompt && out.message.split("\n").map((line) => line.split(":")[0])).toEqual(["HostUnset", "Accepted", "Fix", "Debug"]);

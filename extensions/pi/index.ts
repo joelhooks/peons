@@ -16,7 +16,7 @@ import { Prompt, prompt } from "../../src/compile.ts";
 import { enabled, executeBox } from "./box.ts";
 import { loadCatalog } from "./catalog.ts";
 import type { Catalog } from "./catalog.ts";
-import { leasedSigner, liveWatchHost, makeLiveConnection } from "./live-host.ts";
+import { deskRequired, leasedSigner, liveWatchHost, makeLiveConnection } from "./live-host.ts";
 import type { FleetConfig, LiveOptions } from "./live-host.ts";
 import { makeReporter } from "./fleet-issue.ts";
 import { DEEPSEEK_SWARM_MAX, SWARM_MAX, makeTools } from "./tools.ts";
@@ -103,9 +103,10 @@ const fleetConfig: Effect.Effect<FleetConfig, Prompt> = files.read(CONFIG_PATH).
 
 const deskName = (env: NodeJS.ProcessEnv): Effect.Effect<string, Prompt> => {
   const name = deskOf(env);
-  return name !== undefined && Schema.is(PeonRequest.fields.desk)(name)
+  if (name === undefined) {return Effect.fail(deskRequired());}
+  return Schema.is(PeonRequest.fields.desk)(name)
     ? Effect.succeed(name)
-    : Effect.fail(prompt({ accepted: "PEONS_DESK=<this desk's Rat King name, like agent-graph/desk>", debug: DEBUG, did: "called a peons tool that addresses a desk", fix: "export PEONS_DESK in the desk's environment, /reload, then call the tool again", tag: "DeskUnset", why: name === undefined ? "neither PEONS_DESK nor RATKING_NAME is set" : "PEONS_DESK is not a Rat King desk name" }));
+    : Effect.fail(prompt({ accepted: "PEONS_DESK=<this desk's Rat King name, like agent-graph/desk>", debug: DEBUG, did: "called a peons tool that addresses a desk", fix: "export PEONS_DESK in the desk's environment, /reload, then call the tool again", tag: "DeskUnset", why: "PEONS_DESK is not a Rat King desk name" }));
 };
 
 const WATCH_TOOLS = ["watch_arm", "watch_list", "watch_status", "watch_cancel", "watch_complete"] as const;
@@ -238,9 +239,9 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
 
 export default function peons(pi: ExtensionAPI) {
   let catalog: Promise<Catalog> | null = null;
-  const connect = makeLiveConnection({ fetch, signerFor: leasedSigner });
   // Files what breaks in peon runs as this desk. Optional: without the CLI, nothing changes.
   const reporter = makeReporter({ env: process.env });
+  const connect = makeLiveConnection({ fetch, signerFor: leasedSigner, success: reporter.success });
   pi.on("session_start", reporter.reset);
   const connection = (tool: string, configForCall?: FleetConfig) => Effect.gen(function* connectionGen() {
     const config = configForCall ?? (yield* fleetConfig);

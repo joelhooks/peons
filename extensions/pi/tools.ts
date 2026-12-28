@@ -134,6 +134,7 @@ const submitChecked = (host: RunHostPort, compiled: Compiled, request: Addressed
 export const submitOnce = (...args: Parameters<typeof submitChecked>) => submitChecked(...args).pipe(Effect.map(({ result }) => result));
 
 const hostFailure = (tool: string) => (failure: { readonly message: string }) =>
+  failure.message.startsWith("DeskUnset:") ? Effect.succeed<ToolOutput>({ data: { tag: "DeskUnset" }, isError: true, text: failure.message }) :
   Effect.succeed<ToolOutput>({ data: { tag: "HostFailure" }, isError: true, text: failure.message.startsWith("HostFailure:") ? failure.message : `HostFailure: you called ${tool}, and it failed because ${failure.message}\nAccepted: a reachable Mischief worker\nFix: retry the same call\nDebug: ${DEBUG}` });
 
 const finish = (tool: string) => (effect: Effect.Effect<ToolOutput, Prompt | { readonly _tag: "HostFailure"; readonly message: string }>) =>
@@ -750,6 +751,7 @@ export const makeTools = (deps: ToolDeps) => {
           if (Result.isFailure(outcome)) {
             const index = results.length;
             const failed = yield* hostFailure("peon_swarm")(outcome.failure);
+            if (failed.text.startsWith("DeskUnset:")) {return failed;}
             const context = `swarm ${swarmId} stopped on job ${index} (${planned[index]}); confirmed ${submitted} of ${ready.length} submitted this call`;
             const text = failed.text.replace("HostFailure: ", `HostFailure: ${context}. `).replace("\nDebug:", ". The same call resumes without starting anything twice.\nDebug:");
             return { data: { index, runId: planned[index], submitted, swarmId, tag: "HostFailure" }, isError: true, text };
