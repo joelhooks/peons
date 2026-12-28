@@ -2,7 +2,7 @@ import { Effect, Schema } from "effect";
 
 import type { Prompt } from "../../src/compile.ts";
 import { prompt } from "../../src/compile.ts";
-import { serviceToken } from "./live-host.ts";
+import { deskRequired, missingDeskRefusal, serviceToken } from "./live-host.ts";
 import type { LiveOptions } from "./live-host.ts";
 
 export const refused = (why: string, fix: string, tag = "BoxRefused") => prompt({
@@ -74,6 +74,7 @@ const unanswered = (method: Method) => refused(`no answer from ${method}; nothin
 const unavailable = new Set([502, 503, 504, 524]);
 
 const failure = (method: Method, status: number, body: unknown) => {
+  if (missingDeskRefusal(status, body)) {return deskRequired();}
   if (status === 403) {return refused(`this desk lacks box rights for ${method} (403)`, `ask for the capability grant, then ${retry}`);}
   const info = Schema.is(Failure)(body) ? body : {};
   if (isRead(method) && (unavailable.has(status) || unavailable.has(info.httpStatus ?? status))) {return unanswered(method);}

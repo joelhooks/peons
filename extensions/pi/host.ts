@@ -18,6 +18,7 @@ export class AnswerRefused extends Schema.TaggedError<AnswerRefused, { readonly 
 
 // A transport or protocol failure, already phrased as a 4-line prompt.
 export class HostFailure extends Schema.TaggedError<HostFailure, { readonly brand: unique symbol }>()("HostFailure", {
+  admissionUnavailable: Schema.optionalKey(Schema.Boolean),
   message: Schema.String,
   // The worker knows this caller but does not grant it this capability.
   notGranted: Schema.optionalKey(Schema.Boolean),

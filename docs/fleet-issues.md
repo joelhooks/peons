@@ -13,8 +13,11 @@ The fleet issue board (`fleet-issue --help`, board at brain.joelclaw.com/issues/
 
 `--error` is the exact error: the prompt's first line for a host failure, and Mischief's `failures[0].reason` for a failed run (or `run <status> at <state>`). `--doing` is `<tool> peon:<runId>`.
 
+For HTTP 503 with `FleetDirectoryUnconfirmed` or `FleetAdmissionUnavailable`, the caller gets retry instructions immediately. The desk files once per session only if either code recurs at least 15 minutes after the first, with no successful Mischief call in between. The report includes the first failure time in `--doing`. No timer runs.
+
 These are **not** filed, because they are the desk's own to fix:
 
+- an automatic Pi session name without a desk, including a matching HTTP 401. Ask a desk to run the job or start a named session through Muster.
 - every prompt refusal (`ParamsRefused`, `RouteRefused`, `ModelRefused`, `SwarmRefused`, `UnknownRun`, `HostUnset`, `DeskUnset` and the rest). They never reach the host port.
 - a submit 422 (`PlanRefused`). It is almost always a reused `runId`, and the tool's `peon.refused` record already says what to fix.
 - `aborted` (a deliberate stop) and `envelope-exceeded` (the desk's own budget).
