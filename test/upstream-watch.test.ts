@@ -122,6 +122,17 @@ describe("mergeable upstream paths", () => {
     expect(result.decision.wake).toBe(false);
     expect(review(["ios/App.swift"]).decision.wake).toBe(true);
   });
+  it("turns ideas from Pi Roam into items although we don't run it, only for its own paths and never waking", () => {
+    const pi = owners.routes.find((r) => r.match === "earendil-works/pi");
+    const roam = (name: string, ideas: boolean) => reviewRange({
+      canWake: pi?.canWake === true, files: [{ name, shown: true }], ideas, isNewRepo: false, takePaths: pi?.takePaths, truncated: false,
+      verdict: { affects: "No. We don't run it.", breakingFiles: [name], breaksUs: true, changed: "Adds", headline: "Headline", take: "Take it", takeScore: 2, takes: [{ title: "Copy tabs", why: "Better planning" }] },
+    });
+    expect(roam("apps/roam/web.tsx", pi?.ideas === true).items).toEqual([{ title: "Copy tabs", why: "Better planning" }]);
+    expect(roam("apps/roam/web.tsx", pi?.ideas === true).decision.wake).toBe(false);
+    expect(roam("packages/coding-agent/cli.ts", pi?.ideas === true).items).toEqual([]);
+    expect(roam("apps/roam/web.tsx", false).items).toEqual([]);
+  });
   it("mixes an informational Hex range with an unrestricted repo in one sweep", () => {
     const takes = emptyTakes();
     const unrestricted = owners.routes.find((r) => r.match === "anomalyco/transcribe.cpp");

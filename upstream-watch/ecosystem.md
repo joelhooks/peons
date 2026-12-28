@@ -20,4 +20,8 @@ This is context for the peon that judges each upstream repo. Every line says whe
 - **nightmail, crypt.** Mail tooling; compare with Postshiba, the mail provider drovr sends through.
 - **phonecall.** Compare with the joelclaw voice agent and `call-joel`.
 
-Everything else in the org, we don't run. Judge those only on whether there is an idea, pattern or library worth taking.
+## RATcode and Pi Roam
+
+- **RATcode** is Joel's fork of T3 Code: a web, desktop and phone app for running coding agents, with projects, threads, planning and remote hosts. We don't run Pi Roam, and it's a different codebase, but it solves the same problems, so its features and patterns are worth taking as ideas. Say which RATcode feature an idea would improve. Owner: the T3 Code desk.
+
+Everything else we watch, we don't run. Judge those only on whether there is an idea, pattern or library worth taking.

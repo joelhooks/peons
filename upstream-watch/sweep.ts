@@ -80,6 +80,8 @@ interface Route {
   readonly desk: string;
   readonly canWake?: boolean;
   readonly takePaths?: readonly string[];
+  // We don't run this repo; its ideas are what the desk wants.
+  readonly ideas?: boolean;
   readonly note?: string;
 }
 interface Owners {
@@ -302,7 +304,7 @@ const sweep = async (): Promise<number> => {
     };
     if (verdict !== null) {
       state.judgeTrouble = trouble(state.judgeTrouble, name, nowIso, null);
-      const { decision, fields, items } = reviewRange({ canWake: route?.canWake === true, files: m.files, isNewRepo: m.isNewRepo, takePaths: route?.takePaths, truncated: m.filesIncomplete ?? m.truncated, verdict });
+      const { decision, fields, items } = reviewRange({ canWake: route?.canWake === true, files: m.files, ideas: route?.ideas === true, isNewRepo: m.isNewRepo, takePaths: route?.takePaths, truncated: m.filesIncomplete ?? m.truncated, verdict });
       const note: RepoEntry["note"] = route === null ? "none" : held.has(name) ? "held" : decision.wake && route.desk !== DESK ? "wake" : "quiet";
       const entry: RepoEntry = { ...base, ...fields, breaksUs: decision.breaks, judged: "peon", note };
       sectionRepos.push(entry);
