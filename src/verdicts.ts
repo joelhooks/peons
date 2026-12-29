@@ -10,7 +10,11 @@ export const Evidence = Schema.Struct({
 });
 
 export const ChangeReviewVerdict = Schema.Struct({
-  blockers: Schema.Array(Schema.Struct({ claim: NonEmpty, evidence: Schema.NonEmptyArray(Evidence) })),
+  blockers: Schema.Array(Schema.Struct({
+    claim: NonEmpty,
+    evidence: Schema.NonEmptyArray(Evidence),
+    repro: Schema.optionalKey(Schema.Struct({ expected: NonEmpty, given: NonEmpty, happens: NonEmpty })),
+  })),
   checked: Schema.Array(NonEmpty),
   findings: Schema.Array(Schema.Struct({ claim: NonEmpty, evidence: Schema.Array(Evidence) })),
   schema: Schema.Literal("peons.verdict.change-review.v1"),

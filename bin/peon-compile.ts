@@ -1,7 +1,7 @@
 // peon-compile: decode a PeonRequest, load its think template, and print the submitPlan body, or
 // the refusal record and exit 4. Refusing here costs nothing.
 //
-//   node bin/peon-compile.ts templates/change-review/v1 request.json > body.json
+//   node bin/peon-compile.ts templates/change-review/v3 request.json > body.json
 import { readFileSync } from "node:fs";
 
 import { Schema } from "effect";

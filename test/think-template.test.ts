@@ -32,6 +32,13 @@ const tagOf = (result: ReturnType<typeof compile>) => (isRefused(result) ? resul
 const PeonStepPlan = Schema.Struct({ machine: Schema.Struct({ states: Schema.Struct({ peon: Schema.Struct({ meta: Schema.Struct({ step: Schema.Record(Schema.String, Schema.String) }) }) }) }) });
 
 describe("think templates", () => {
+  it.each([[2, "UnknownInput"], [3, "compiled"]] as const)("checks previous against review v%i", (version, expected) => {
+    const template = "change-review";
+    const loaded = loadTemplate(new URL(`../templates/change-review/v${version}`, import.meta.url).pathname);
+    const input = request({ previous: "Empty list: fixed, test passed", subject: "diff" }, { target: { kind: "template", template, version } });
+    expect(tagOf(compile(loaded, input))).toBe(expected);
+  });
+
   it("load, verify every file hash, and name a stable digest", () => {
     for (const loaded of [review, investigation]) {
       expect(loaded.digest).toMatch(/^[a-f0-9]{64}$/u);
