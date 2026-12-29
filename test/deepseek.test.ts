@@ -48,7 +48,7 @@ it.each([
 });
 
 it.each([
-  { peon: "change-review@1" },
+  { peon: "change-review@2" },
   { peon: "dead-code-judge@1" },
   { workType: "review" },
   { workType: "investigation_review" },
@@ -159,7 +159,7 @@ it("applies the same DeepSeek policy when freezing v1 steps and v2 leaves", asyn
   expect(override.steps[0]).toMatchObject({ task: { seed: { frozen: { steps: { work: { profile: { model: "deepseek", thinking: "low" } } } }, plan: { defaults: { agent: { model: "deepseek", thinking: "low" } } } } } });
 
   const v1Refused = defineWorkflow({ ...v1, steps: [{ ...step, model: "deepseek", workType: "review" }] }, catalog);
-  const v2Refused = defineComposition({ ...v2, steps: [{ ...leaf, model: "deepseek", template: "change-review@1" }] }, catalog);
+  const v2Refused = defineComposition({ ...v2, steps: [{ ...leaf, model: "deepseek", template: "change-review@2" }] }, catalog);
   for (const refused of [v1Refused, v2Refused]) {
     if (!(refused instanceof Prompt)) {throw new Error("DeepSeek was accepted for a judge");}
     expect(refused.tag).toBe("ModelRefused");

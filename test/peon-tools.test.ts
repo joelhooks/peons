@@ -82,8 +82,8 @@ const ownTools = () => {
 
 describe("peon research tools", () => {
   it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
-    // Changed from 315a59fa… only by routing.json table version 2 -> 3.
-    const before = "4d3f567f0c061a0c77115cc5847388d2f2083f645642269b50efe65f7692912a";
+    // Table v4 includes the new review and investigation pins.
+    const before = "34e3b66e7de4038e6a95db73521d0342bcc96a69c873e547cc99c896ff2807d7";
     expect(await plansHash(peonTools)).toBe(before);
     expect(await plansHash(peonTools, ["web_fetch"])).toBe(before);
     expect(await plansHash(peonTools, [])).toBe(before);
@@ -104,10 +104,10 @@ describe("peon research tools", () => {
     expectGrants(submissions[0]?.plan, expected);
   });
 
-  const codingCases = ["bugfix", "refactor"].flatMap((workType) => [
-    { expected: { model: "sol", thinking: "medium" }, repo: undefined, workType },
-    { expected: { model: "sol", thinking: "medium" }, repo: "example/docs", workType },
-    { expected: { model: "opus", thinking: "high" }, repo: "badass-courses/drovr", workType },
+  const codingCases = ["work", "bugfix", "refactor", "ui", "feature"].flatMap((workType) => [
+    { expected: { model: "claude-opus-5-6", thinking: "high" }, repo: undefined, workType },
+    { expected: { model: "claude-opus-5-6", thinking: "high" }, repo: "example/docs", workType },
+    { expected: { model: "claude-opus-5-6", thinking: "high" }, repo: "badass-courses/drovr", workType },
   ]);
   it.each(codingCases)("runs $workType with checkout $repo on $expected.model $expected.thinking", async ({ expected, repo, workType }) => {
     const { submissions, tools } = fixture();
@@ -117,7 +117,7 @@ describe("peon research tools", () => {
     const plan = submissions[0]?.plan;
     expect(plan?.defaults.agent).toMatchObject(expected);
     expect(plan?.envelope.models).toEqual([expected.model]);
-    expect(plan?.goal).toContain(`peon ${workType} (route table v3)`);
+    expect(plan?.goal).toContain(`peon ${workType} (route table v4)`);
   });
 
   it.each(["gather", "scan", "research", "skim"])("retries only default grants on the same %s ID and starts once", async (workType) => {
@@ -142,7 +142,7 @@ describe("peon research tools", () => {
   });
 
   const ownJobs = [
-    { brief: "Review.", docs: { subject: "diff" }, peon: "change-review@1" },
+    { brief: "Review.", docs: { subject: "diff" }, peon: "change-review@2" },
     { brief: "Find callers.", model: "sol", workType: "bugfix" },
   ];
   it.each(ownJobs)("never strips or misreports tools owned by $brief", async (input) => {
@@ -242,7 +242,7 @@ describe("peon research tools", () => {
       const submission = submissions.find((entry) => entry.runId === mischiefRunId(DESK, runId));
       expectGrants(submission?.plan, names);
     }
-    const judge = await run(tools.peon_run({ brief: "Review the diff.", docs: { subject: "diff" }, peon: "change-review@1" }));
+    const judge = await run(tools.peon_run({ brief: "Review the diff.", docs: { subject: "diff" }, peon: "change-review@2" }));
     expect(judge.isError, judge.text).toBe(false);
     expectGrants(submissions.at(-1)?.plan, []);
   });

@@ -357,7 +357,7 @@ describe("fleet-issue: optional, throttled, as the desk", () => {
   });
 });
 
-// change-review@1-shaped judge (the fix-review@1 fixture, kind judge): a verdict with a top-level
+// change-review@2-shaped judge (the fix-review@1 fixture, kind judge): a verdict with a top-level
 // friction key decodes and quote-checks exactly as the same verdict without it.
 const reviewRun = { brief: "Review it.", docs: { subject: "diff --git a/x b/x\n+fence" }, runId: "req-review", workType: "review" };
 const reviewVerdict = (quote: string, friction: boolean) => JSON.stringify({

@@ -42,6 +42,7 @@ export const ThinkTemplate = Schema.Struct({
 export type ThinkTemplate = typeof ThinkTemplate.Type;
 
 export interface LoadedTemplate {
+  readonly replacedBy?: string;
   readonly catalogRequires?: readonly string[];
   readonly spec: ThinkTemplate;
   readonly digest: string;

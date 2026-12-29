@@ -137,6 +137,7 @@ const deepSeekRoute = (resolved: Resolved, { checkout, tool, workType }: ModelSe
 };
 
 interface TemplateModel {
+  readonly replacedBy?: string;
   readonly spec: Pick<LoadedTemplate["spec"], "kind" | "template" | "version"> & {
     readonly profile: { readonly model: string; readonly thinking?: string };
   };
@@ -166,6 +167,10 @@ const checkoutProfile = (resolved: Resolved, profile: typeof Profile.Type, mappe
 const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { checkout, model, tool }: ModelSelection): Prompt | undefined => {
   const { spec } = loaded;
   const named = nameOf(spec.template, spec.version);
+  if (loaded.replacedBy !== undefined) {
+    const field = tool === "workflow_define" ? "template" : "peon";
+    return prompt({ accepted: loaded.replacedBy, debug: "see catalog.json", did: `called ${tool} with ${named}`, fix: `repeat ${tool} with ${field}: "${loaded.replacedBy}"`, tag: "TemplateRetired", why: `${named} is retired and cannot start new runs` });
+  }
   if (isDeepSeek(gatewayAlias(spec.profile.model))) {
     return modelRefused(tool, `template ${named} (kind ${spec.kind}) pins ${spec.profile.model}; DeepSeek only runs read-only gathering profiles, not templates`, "a template pinned to a non-DeepSeek model", `call ${tool} with a template pinned to a non-DeepSeek model, or use a read-only profile with docs to gather evidence`);
   }
@@ -491,7 +496,7 @@ export const findThink = (think: readonly LoadedTemplate[], wanted: string): Loa
   return newest;
 };
 
-export const thinkNames = (think: readonly LoadedTemplate[]) => think.map(({ spec }) => nameOf(spec.template, spec.version)).toSorted();
+export const thinkNames = (think: readonly LoadedTemplate[]) => think.filter(({ replacedBy }) => replacedBy === undefined).map(({ spec }) => nameOf(spec.template, spec.version)).toSorted();
 
 export const templateRefOf = (loaded: LoadedTemplate): typeof TemplateRef.Type => ({ digest: loaded.digest, template: loaded.spec.template, version: loaded.spec.version });
 export const profileOf = (loaded: LoadedTemplate): typeof Profile.Type => ({ model: loaded.spec.profile.model, thinking: loaded.spec.profile.thinking });

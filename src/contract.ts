@@ -182,6 +182,7 @@ export const CatalogEntry = Schema.Struct({
   output: NonEmpty,
   owner: DeskName,
   refusals: Schema.Array(NonEmpty),
+  replacedBy: Schema.optionalKey(PeonAt),
   requires: Requires,
   summary: NonEmpty,
   template: Slug,

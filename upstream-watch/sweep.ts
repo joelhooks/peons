@@ -3,7 +3,7 @@
 //   node upstream-watch/sweep.ts [--lookback-days 7] [--held <owner/repo,...>] [--no-mail] [--no-publish] [--only <owner/repo,...>]
 //
 // 1. read what moved per repo since its bookmark (GitHub, read-only, ShitRat app token);
-// 2. one Sol peon per moved repo answers: what changed, should we take it, does it affect us;
+// 2. one Opus peon by default per moved repo answers: what changed, should we take it, does it affect us;
 // 3. checkpoint: judged repos become pending items in state.json, so no later failure re-judges;
 // 4. publish pending sweep sections on the Brain paper and verify HTTP 200;
 // 5. deliver notes: owning desks (quiet unless verdict.ts validates a break on a repo we run) and
@@ -27,7 +27,7 @@ import { LOCK_BUSY, acquireLock, releaseLock } from "./lock.ts";
 import { deliverQueued, ratkingRunner } from "./mail.ts";
 import { pacific } from "./page.ts";
 import type { RepoEntry, Unreadable } from "./page.ts";
-import { connectPeons } from "./peons.ts";
+import { connectPeons, watchModel } from "./peons.ts";
 import { PAGE_PATH, PAGE_URL, WIKI, normalizeDigest, publish, renderFrom, writeAtomic } from "./publish.ts";
 import type { Peons } from "./peons.ts";
 import { addSection, hasPending, migrate, queueQuiet, readCursorOf, sectionIdFor, settle, trouble } from "./settle.ts";
@@ -41,7 +41,13 @@ const HERE = import.meta.dirname;
 const STATE = process.env.UPSTREAM_WATCH_STATE ?? nodePath.join(homedir(), ".local", "state", "upstream-watch");
 process.env.PEONS_DESK ??= "peons/desk";
 const DESK = process.env.PEONS_DESK;
-const MODEL = process.env.UPSTREAM_WATCH_MODEL === "opus" ? "opus" : "sol";
+const MODEL = (() => {
+  try {return watchModel(process.env.UPSTREAM_WATCH_MODEL);}
+  catch (error) {
+    console.error(String(error));
+    process.exit(codeOf("config"));
+  }
+})();
 const PEON_CONCURRENCY = 8;
 const PEON_TIMEOUT_MS = 30 * 60_000;
 // The unit's TimeoutStartSec is 4h: stop starting peons after this.

@@ -378,7 +378,7 @@ const CHECKOUT_SHAPE = '{ repo: "<owner/repo>", sha: "<40 lowercase hex>" }';
 const bareBaseOf = (tool: string, given: { readonly base?: unknown; readonly checkout?: unknown }) =>
   given.base === undefined || given.checkout !== undefined
     ? Effect.void
-    : Effect.fail(prompt({ accepted: "base together with checkout { repo, sha }, or the code passed as docs without base", debug: DEBUG, did: `called ${tool} with base and no checkout`, fix: `pass the code the peon must read as docs (for change-review@1 the diff as subject), or add checkout { repo: "<owner/repo>", sha: "<40 hex>" } with PEONS_CHECKOUT=on, then call ${tool} again without a bare base`, tag: "ParamsRefused", why: "base names a commit but mounts no files, so the peon would see only the brief and docs and review nothing" }));
+    : Effect.fail(prompt({ accepted: "base together with checkout { repo, sha }, or the code passed as docs without base", debug: DEBUG, did: `called ${tool} with base and no checkout`, fix: `pass the code the peon must read as docs (for change-review@2 the diff as subject), or add checkout { repo: "<owner/repo>", sha: "<40 hex>" } with PEONS_CHECKOUT=on, then call ${tool} again without a bare base`, tag: "ParamsRefused", why: "base names a commit but mounts no files, so the peon would see only the brief and docs and review nothing" }));
 
 const checkoutOf = (tool: string, checkout: { readonly repo: string; readonly sha: string }, enabled: boolean) => {
   if (!enabled) {return Effect.fail(prompt({ accepted: "a job without checkout while PEONS_CHECKOUT is off", debug: DEBUG, did: `called ${tool} with checkout ${checkout.repo}@${checkout.sha}`, fix: `drop checkout, or export PEONS_CHECKOUT=on once the Mischief host runs MISCHIEF_WORKSPACE=on, /reload, and call ${tool} again`, tag: "ParamsRefused", why: "checkout runs each peon in a read-only container on the Mischief host, and this desk has PEONS_CHECKOUT off" }));}
@@ -495,6 +495,7 @@ const readResult = ({ name, doc, step, report, bytes, text, path }: { name: stri
 
 const listing = (entry: { readonly runnable: boolean; readonly digest: string | null; readonly cellReady: boolean }): string => {
   if (entry.runnable) {return `runnable, digest ${entry.digest?.slice(0, 12) ?? "?"}`;}
+  if (entry.digest !== null) {return "retired";}
   return entry.cellReady ? "no template yet" : "not cell-ready";
 };
 
@@ -634,7 +635,7 @@ export const makeTools = (deps: ToolDeps) => {
       const { loaded, resolved: routed } = targeted;
       const refusedName = loaded?.spec.template ?? routed?.concept.replaceAll("_", "-") ?? "unrouted";
       const resolved = selectModel(routed, loaded, { ...given, tool });
-      if (resolved instanceof Prompt) {return refusedAs(refusedName, routeOf(routed), resolved);}
+      if (resolved instanceof Prompt) {return { ...refusedAs(refusedName, routeOf(routed), resolved), retired: resolved.tag === "TemplateRetired" };}
       if (checkout !== undefined) {yield* checkoutOf(tool, checkout, deps.checkout === true);}
       const compiled = compileRun({ ...request, ...checkoutFields }, resolved, loaded, grantsOf(given));
       if (compiled instanceof Prompt) {return refusedAs(refusedName, routeOf(resolved), compiled);}
@@ -672,7 +673,15 @@ export const makeTools = (deps: ToolDeps) => {
       yield* checkEvidence("peon_run", given);
       const desk = yield* deps.desk;
       const prepared = yield* runOf("peon_run", given, desk, (content) => `auto-${sha256(canonical(content)).slice(0, 24)}`);
-      if ("refused" in prepared) {return prepared.refused;}
+      if ("refused" in prepared) {
+        if ("retired" in prepared && prepared.retired && given.runId !== undefined) {
+          const host = yield* hostFor("peon_run");
+          const id = mischiefRunId(desk, given.runId);
+          const existing = yield* host.inspect(id).pipe(Effect.catchTag("UnknownRun", () => Effect.succeed(null)));
+          if (existing !== null) {return output(fromRunReport(existing, { desk, runId: given.runId }), { mischiefRunId: id });}
+        }
+        return prepared.refused;
+      }
       const host = yield* hostFor("peon_run");
       const { result, note } = yield* prepared.submit(host);
       const { runId } = prepared.compiled;
