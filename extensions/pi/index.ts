@@ -42,7 +42,7 @@ const ResearchTools = Type.Optional(Type.Array(Type.String({ enum: [...RESEARCH_
 }));
 
 const RunJob = Type.Object({
-  peon: Type.Optional(Type.String({ description: "A runnable catalog template, like change-review@1" })),
+  peon: Type.Optional(Type.String({ description: "A runnable catalog template, like change-review@2" })),
   workType: Type.Optional(Type.String({ description: "A work-type concept, like research or bugfix" })),
   ...Input,
   base: Type.Optional(Type.Object({ repo: Type.String(), sha: Type.String() })),
@@ -291,7 +291,7 @@ export default function peons(pi: ExtensionAPI) {
   });
   pi.registerTool({
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true, readOnlyHint: false },
-    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. DeepSeek may read anything but secrets, customer data included; it never writes or judges customer text, and a stronger model checks what it finds before anyone acts. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@1, Sol) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. A server body refusal affects only that job; caller or host failures stop submission. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${TOOL_ACCESS}`,
+    description: `Start up to ${SWARM_MAX} peons per call, or ${DEEPSEEK_SWARM_MAX} if every job resolves to OpenCode Go DeepSeek (workType: "skim" or model: "deepseek" on a read-only profile). At about 300 provider requests/min, 500 jobs take minutes. DeepSeek only gathers, locates, extracts or summarizes; never use it for review or verdicts. DeepSeek may read anything but secrets, customer data included; it never writes or judges customer text, and a stronger model checks what it finds before anyone acts. Bare briefs default to research (Luna). For reviews or verdicts use workType: "review" (change-review@2, Opus 5.6 high) or a judge template. Pass briefs, jobs shaped like peon_run, or both, with shared defaults; job fields win. All jobs are checked before any submit. A server body refusal affects only that job; caller or host failures stop submission. Retry with the same swarmId and jobs to resume without starting jobs twice. Watch with peon_status({ swarmId }). ${TOOL_ACCESS}`,
     execute: execute("peon_swarm"),
     label: "Peon swarm",
     name: "peon_swarm",
@@ -302,7 +302,7 @@ export default function peons(pi: ExtensionAPI) {
       docs: Input.docs,
       jobs: Type.Optional(Type.Array(RunJob)),
       model: RouteModel,
-      peon: Type.Optional(Type.String({ description: "Shared target: a runnable catalog template, like change-review@1" })),
+      peon: Type.Optional(Type.String({ description: "Shared target: a runnable catalog template, like change-review@2" })),
       scope: Type.Optional(Type.Array(Type.String())),
       swarmId: Type.Optional(Type.String({ description: "Lowercase id, like drovr-dead-code-a. Default: a digest of the jobs" })),
       tools: ResearchTools,

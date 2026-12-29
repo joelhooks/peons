@@ -42,6 +42,12 @@ const files: Files = {
     }),
 };
 
+export const watchModel = (value?: string): "opus" | "sol" => {
+  if (value === undefined || value === "opus") {return "opus";}
+  if (value === "sol") {return value;}
+  throw new Error("Invalid UPSTREAM_WATCH_MODEL: set opus or sol, or unset it for Opus 5.6.");
+};
+
 export interface Peons {
   run: (job: { runId: string; brief: string; docs: Record<string, string>; model: "sol" | "opus" }) => Promise<ToolOutput>;
   status: (runId: string) => Promise<ToolOutput>;

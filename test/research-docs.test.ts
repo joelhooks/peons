@@ -168,7 +168,7 @@ describe("a run Mischief would withhold tools from", () => {
   it.each([
     { given: withDocs, name: "caller docs" },
     { given: event, name: "an event" },
-    { given: { ...withDocs, docs: { subject: "diff" }, peon: "change-review@1", workType: undefined }, name: "a template" },
+    { given: { ...withDocs, docs: { subject: "diff" }, peon: "change-review@2", workType: undefined }, name: "a template" },
   ])("refuses tools named with $name before any host call, and says how to split the work", async ({ given }) => {
     const { fake, submissions, tools } = setup();
     const { workType, ...rest } = given;

@@ -36,7 +36,7 @@ describe("runtime placement", () => {
 const fixture = async (source: "catalog" | "template") => {
   const root = mkdtempSync(nodePath.join(tmpdir(), "peons-placement-"));
   onTestFinished(() => { rmSync(root, { force: true, recursive: true }); });
-  const templateDir = "templates/investigation/v1";
+  const templateDir = "templates/investigation/v2";
   for (const path of ["catalog.json", "routing.json", templateDir]) {
     cpSync(nodePath.join(ROOT, path), nodePath.join(root, path), { recursive: true });
   }
@@ -58,7 +58,7 @@ const fixture = async (source: "catalog" | "template") => {
 };
 
 const brief = "Test placement";
-const job = { brief, docs: { evidence: "test" }, peon: "investigation@1" };
+const job = { brief, docs: { evidence: "test" }, peon: "investigation@2" };
 
 describe("capability guard before Mischief", () => {
   it.each(["catalog", "template"] as const)("lists a %s requirement and refuses before talking to the host", async (source) => {
@@ -66,7 +66,7 @@ describe("capability guard before Mischief", () => {
     const listing = await Effect.runPromise(tools.peon_catalog({}));
     const { entries } = Schema.decodeUnknownSync(Schema.Struct({ entries: Schema.Array(Schema.Struct({ requires: Requires, template: Schema.String })) }))(listing.data);
     expect(entries.find(({ template }) => template === "investigation")?.requires).toEqual(["macos"]);
-    expect(listing.text).toMatch(/investigation@1[^\n]*requires macos/u);
+    expect(listing.text).toMatch(/investigation@2[^\n]*requires macos/u);
     const result = await Effect.runPromise(tools.peon_run(job));
     expect(result).toMatchObject({ data: { result: { tag: "NoRuntimeFor", type: "peon.refused" } }, isError: true });
     expect(result.text).toContain('a runtime declaring ["macos"]');

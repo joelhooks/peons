@@ -1,6 +1,6 @@
 {
   "schema": "agent-graph.routing.v0.1",
-  "version": 3,
+  "version": 4,
   "scheme": {
     "id": "worktype-v1",
     "version": 3,
@@ -79,43 +79,43 @@
     "work": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.2-sol",
-          "thinking": "medium"
+          "model": "claude-bridge/claude-opus-5-6",
+          "thinking": "high"
         }
       },
       "status": "provisional",
-      "why": "Fleet default for reasoning, implementation, planning and review.",
-      "source": "fleet prompt, Models section"
+      "why": "Owner decision 2026-12-28: routes move off Sol. Opus 5.6 high is the fleet default for reasoning, investigation and critical work.",
+      "source": "agent-graph/desk 2026-12-28"
     },
     "bugfix": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.2-sol",
-          "thinking": "medium"
+          "model": "claude-bridge/claude-opus-5-6",
+          "thinking": "high"
         }
       },
       "status": "provisional",
-      "why": "Mischief doesn't serve Sonnet; same profile as work until outcomes are measured.",
-      "source": "agent-graph/desk 2026-12-25"
+      "why": "Owner decision 2026-12-28: routes move off Sol. Opus 5.6 high until Mischief serves Astra; then Astra medium, like the fleet's worker routes.",
+      "source": "agent-graph/desk 2026-12-28"
     },
     "refactor": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.2-sol",
-          "thinking": "medium"
+          "model": "claude-bridge/claude-opus-5-6",
+          "thinking": "high"
         }
       },
       "status": "provisional",
-      "why": "Mischief doesn't serve Sonnet; same profile as work until outcomes are measured.",
-      "source": "agent-graph/desk 2026-12-25"
+      "why": "Owner decision 2026-12-28: routes move off Sol. Opus 5.6 high until Mischief serves Astra; then Astra medium, like the fleet's worker routes.",
+      "source": "agent-graph/desk 2026-12-28"
     },
     "investigation": {
       "specialist": {
-        "peon": "investigation@1"
+        "peon": "investigation@2"
       },
       "status": "provisional",
-      "why": "Catalog v1 investigation template, cell-ready, Sol high; replaces the 10-10 Sonnet profile until outcomes are measured.",
-      "source": "peons catalog.json 96363c3"
+      "why": "investigation@2 pins Opus 5.6 high for investigation.",
+      "source": "agent-graph/desk 2026-12-28"
     },
     "research": {
       "specialist": {
@@ -164,32 +164,32 @@
     "ui": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.2-sol",
-          "thinking": "medium"
+          "model": "claude-bridge/claude-opus-5-6",
+          "thinking": "high"
         }
       },
       "status": "provisional",
-      "why": "UI and front-end stay on Opus 5.5 or Sol; Sol is the fleet default of the two.",
-      "source": "Joel 2026-10-10, fleet prompt Models section"
+      "why": "Owner decision 2026-12-28: routes move off Sol. Opus 5.6 high until Mischief serves Astra; then Astra medium, like the fleet's worker routes.",
+      "source": "agent-graph/desk 2026-12-28"
     },
     "feature": {
       "specialist": {
         "profile": {
-          "model": "openai-codex/gpt-6.2-sol",
-          "thinking": "medium"
+          "model": "claude-bridge/claude-opus-5-6",
+          "thinking": "high"
         }
       },
       "status": "provisional",
-      "why": "Feature builds stay on Opus 5.5 or Sol; Sol is the fleet default of the two.",
-      "source": "Joel 2026-10-10, fleet prompt Models section"
+      "why": "Owner decision 2026-12-28: routes move off Sol. Opus 5.6 high until Mischief serves Astra; then Astra medium, like the fleet's worker routes.",
+      "source": "agent-graph/desk 2026-12-28"
     },
     "review": {
       "specialist": {
-        "peon": "change-review@1"
+        "peon": "change-review@2"
       },
       "status": "provisional",
-      "why": "Catalog v1 change-review judge template, cell-ready, Sol high.",
-      "source": "peons catalog.json 96363c3"
+      "why": "change-review@2 pins Opus 5.6 high for review.",
+      "source": "agent-graph/desk 2026-12-28"
     }
   }
 }

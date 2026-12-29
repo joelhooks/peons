@@ -5,6 +5,7 @@ import { loadCatalog } from "../extensions/pi/catalog.ts";
 import { GATEWAY_MODELS, Prompt, canonical, findThink, sha256 } from "../src/compile.ts";
 import { RouteRefused, resolveRoute } from "../src/routing.ts";
 import type { MischiefSubmission } from "../src/compile.ts";
+import { OPUS_MODELS } from "../src/think-template.ts";
 import { defineWorkflow } from "../src/workflow.ts";
 import { defineComposition } from "../src/workflow-v2.ts";
 import { DESK, ROOT, catalog } from "./support.ts";
@@ -77,8 +78,14 @@ describe("workflow gateway models", () => {
     });
   }
 
-  it("every work type in the real routing table defines only worker-served models", async () => {
+  it("real routes use served models without Sol and runnable judges use Opus", async () => {
     const real = await Effect.runPromise(loadCatalog(ROOT));
+    for (const { spec, replacedBy } of real.think) {
+      if (spec.kind === "judge" && replacedBy === undefined) {
+        expect(OPUS_MODELS, spec.template).toContain(spec.profile.model);
+        expect(real.entries).toContainEqual(expect.objectContaining({ kind: "judge", model: spec.profile.model, template: spec.template, version: spec.version }));
+      }
+    }
     for (const workType of Object.keys(real.routing.scheme.concepts)) {
       const raw = definition("v1");
       const route = resolveRoute(real.routing, workType);
@@ -90,7 +97,11 @@ describe("workflow gateway models", () => {
       expect(defined, `${workType}: ${defined instanceof Prompt ? defined.message : ""}`).not.toBeInstanceOf(Prompt);
       if (defined instanceof Prompt) {throw defined;}
       const models = [defined.plan.defaults?.agent?.model, ...defined.plan.envelope.models, ...Object.values(defined.steps).map(({ profile }) => profile.model), ...Object.values(defined.plan.machine.states).flatMap((state) => "meta" in state && state.meta !== undefined && "step" in state.meta && state.meta.step.kind === "think" ? [state.meta.step.agent?.model] : [])];
-      for (const model of models) {expect(GATEWAY_MODELS, workType).toContain(model);}
+      for (const model of models) {
+        expect(GATEWAY_MODELS, workType).toContain(model);
+        expect(model, workType).not.toMatch(/sol/iu);
+        if (workType === "review" || workType === "investigation") {expect(model).toBe("opus");}
+      }
     }
   });
 

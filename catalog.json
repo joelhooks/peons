@@ -3,6 +3,60 @@
   "entries": [
     {
       "template": "investigation",
+      "version": 2,
+      "kind": "read",
+      "summary": "Answer a bounded technical, operational, or research question from authorized sources and return a cited, structured report. Support a counts-only mode that keeps measured and unmeasured findings separate.",
+      "owner": "pi-durable/desk",
+      "input": "A question or typed queue item, pinned or authorized sources, scope and privacy rules, and the required report schema. A queued question must be resumable.",
+      "output": "A typed, evidence-linked report or JSON receipt. In counts-only mode, include counts and keep measured, unmeasured, and unavailable fields distinct; include no customer data.",
+      "verify": "Check citations against the specified source revision, validate the artifact schema and counts, and ensure conclusions do not exceed the evidence.",
+      "needs": [
+        "model-only",
+        "read-only"
+      ],
+      "model": "opus",
+      "thinking": "high",
+      "refusals": [
+        "Refuse unclear scope or unauthorized sources.",
+        "Report missing or conflicting evidence rather than guessing.",
+        "Refuse raw customer data in counts-only output or claims unsupported by inspected sources."
+      ],
+      "cellReady": true,
+      "evidence": {
+        "count": 112,
+        "repoCount": 22,
+        "source": "peon-swarm-2 rank 1 (slices reader 0,reader 1,reader 2,reader 4,reader 5,reader 6,reader 7,reader 9,front-desk repeat-job evidence: about 1/day)"
+      }
+    },
+    {
+      "template": "change-review",
+      "version": 2,
+      "kind": "judge",
+      "summary": "Review an exact, pinned diff, candidate, or artifact against its brief and criteria; return a verdict with evidence-backed blockers and separate non-blocking findings.",
+      "owner": "pi-durable/desk",
+      "input": "Exact candidate and base/head identity, intended behavior, review rubric, relevant evidence, and any prior findings.",
+      "output": "A typed GO/HOLD or equivalent verdict, with evidence-linked blockers, nits, reproductions, and coverage limitations.",
+      "verify": "Recheck the subject hashes and cited locations; rerun supplied repros or named tests when an isolated runner is available.",
+      "needs": [
+        "model-only",
+        "read-only"
+      ],
+      "model": "opus",
+      "thinking": "high",
+      "refusals": [
+        "Refuse if the candidate, base, or evidence hashes do not match.",
+        "Refuse approval when required evidence is missing or stale.",
+        "Do not edit, merge, deploy, or treat skipped checks as proof."
+      ],
+      "cellReady": true,
+      "evidence": {
+        "count": 98,
+        "repoCount": 17,
+        "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
+      }
+    },
+    {
+      "template": "investigation",
       "version": 1,
       "kind": "read",
       "summary": "Answer a bounded technical, operational, or research question from authorized sources and return a cited, structured report. Support a counts-only mode that keeps measured and unmeasured findings separate.",
@@ -26,7 +80,8 @@
         "count": 112,
         "repoCount": 22,
         "source": "peon-swarm-2 rank 1 (slices reader 0,reader 1,reader 2,reader 4,reader 5,reader 6,reader 7,reader 9,front-desk repeat-job evidence: about 1/day)"
-      }
+      },
+      "replacedBy": "investigation@2"
     },
     {
       "template": "change-review",
@@ -53,7 +108,8 @@
         "count": 98,
         "repoCount": 17,
         "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
-      }
+      },
+      "replacedBy": "change-review@2"
     },
     {
       "template": "security-audit",

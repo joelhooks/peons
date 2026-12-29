@@ -10,7 +10,7 @@ Once a day, with no agent session alive, we read what the watched GitHub orgs sh
    - Tags when the head moved or the stored tag list is incomplete.
    - GitHub access is read-only: a ShitRat app token, contents:read and metadata:read, held in memory only. Joel's `gh` token is never used.
    - A repo that can't be read keeps its bookmark and is listed on the page, marked "stuck since" after 3 failures in a row.
-2. **Judges** each moved repo with one Sol peon on Mischief (`research` route; `UPSTREAM_WATCH_MODEL=opus` for Opus, never Luna).
+2. **Judges** each moved repo with one Opus 5.6 peon on Mischief (`research` route with a model override; `UPSTREAM_WATCH_MODEL` accepts `opus` by default or `sol` explicitly, and rejects other values).
    - The evidence marks upstream text as untrusted data between explicit markers, with its backtick fences defused.
    - The judge answers: what changed, what's worth taking (up to three concrete `takes`), and whether it affects something we run.
    - A judge that keeps failing gets 3 tries across sweeps. Then the repo moves on unjudged, flagged "stuck since …" on the page.
