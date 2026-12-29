@@ -231,7 +231,7 @@ describe("peon tools", () => {
 
   it("refuses a bare base without checkout, since it mounts no files, and submits nothing", async () => {
     const fake = fakeHost();
-    const out = await run(toolsWith(fake.host).peon_run({ base: { repo: "/home/x/repo", sha: "4df42ae" }, brief: "review this", docs: { criteria: "c", subject: "s" }, peon: "change-review@2" }));
+    const out = await run(toolsWith(fake.host).peon_run({ base: { repo: "/home/x/repo", sha: "4df42ae" }, brief: "review this", docs: { criteria: "c", subject: "s" }, peon: "change-review@3" }));
     expect(out.isError).toBe(true);
     expect(out.text.split("\n")[0]).toMatch(/^ParamsRefused: .*mounts no files/u);
     expect(out.text).toContain("checkout");

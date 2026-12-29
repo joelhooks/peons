@@ -27,6 +27,25 @@ const withTempDir = (test: (cwd: string) => Promise<void>) => async () => {
 const review = (quote: string) => ({ blockers: [{ claim: "Needs a fence", evidence: [{ quote, source: "subject" }] }], checked: ["diff"], findings: [{ claim: "Good name", evidence: [] }], schema: "peons.verdict.change-review.v1", unverified: ["host", "reload"], verdict: "block" });
 
 describe("peon_read", () => {
+  it("shows steps under the matching blocker and tells the owner to run them", async () => {
+    const { docs, fake, id, tools } = await start();
+    const evidence = [{ quote: "sort()", source: "subject" }];
+    const repro = { expected: "2,10", given: "sort [10,2]", happens: "10,2" };
+    const blockers = [{ claim: "Mutates input", evidence }, { claim: "Sorts as text", evidence, repro }];
+    fake.patch(id, { docs: { ...docs, artifact: canonical({ ...review("sort()"), blockers }) }, status: "done" });
+    const out = await run(tools.peon_read({ runId: "scan" }));
+    expect(out.text).toContain("Owner: run the steps before treating a failure as a blocker.");
+    expect(out.text).toContain("1. Mutates input\n2. Sorts as text\n   Given: sort [10,2]\n   Happens: 10,2\n   Expected: 2,10");
+  });
+
+  it("shows the decisive checks instead of requesting another review", async () => {
+    const { docs, fake, id, tools } = await start();
+    const artifact = { ...review("sort()"), blockers: [], unverified: ["Run sort tests: pass accepts, failure blocks"], verdict: "needs-evidence" };
+    fake.patch(id, { docs: { ...docs, artifact }, status: "done" });
+    const out = await run(tools.peon_read({ runId: "scan" }));
+    expect(out.text).toContain("Run the named checks and decide. No new review.\n- Run sort tests: pass accepts, failure blocks");
+  });
+
   it("reads the frozen output by default and a named doc on request; status only hints at it", async () => {
     const { docs, fake, id, tools } = await start();
     const text = "an artifact 🐀\n";

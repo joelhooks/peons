@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
 
+import { decodeVerdict } from "../src/run-report.ts";
 import { verifyQuotes } from "../src/verdicts.ts";
 
 const docs = { brief: "Is it safe?", evidence: "Tests 47 passed | 2 skipped (49)" };
+
+it.each(["given", "happens", "expected"])("rejects empty repro.%s", (key) => {
+  const schema = "peons.verdict.change-review.v1";
+  const repro = { expected: "2,10", given: "sort [10,2]", happens: "10,2", [key]: "" };
+  const blockers = [{ claim: "Sorts as text", evidence: [{ quote: "sort()", source: "subject" }], repro }];
+  expect(decodeVerdict(schema, { blockers, checked: [], findings: [], schema, unverified: [], verdict: "block" }).ok).toBe(false);
+});
 
 describe("verdict quotes", () => {
   it("pass when every quote is an exact substring of the doc it names", () => {

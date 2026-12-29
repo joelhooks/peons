@@ -82,8 +82,8 @@ const ownTools = () => {
 
 describe("peon research tools", () => {
   it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
-    // Table v4 includes the new review and investigation pins.
-    const before = "34e3b66e7de4038e6a95db73521d0342bcc96a69c873e547cc99c896ff2807d7";
+    // Table v5 routes review to change-review@3.
+    const before = "1b5a3bbf243a908e8185f68f94c6bb50b19133abb6b374ac4a1709ca95cee240";
     expect(await plansHash(peonTools)).toBe(before);
     expect(await plansHash(peonTools, ["web_fetch"])).toBe(before);
     expect(await plansHash(peonTools, [])).toBe(before);
@@ -117,7 +117,7 @@ describe("peon research tools", () => {
     const plan = submissions[0]?.plan;
     expect(plan?.defaults.agent).toMatchObject(expected);
     expect(plan?.envelope.models).toEqual([expected.model]);
-    expect(plan?.goal).toContain(`peon ${workType} (route table v4)`);
+    expect(plan?.goal).toContain(`peon ${workType} (route table v5)`);
   });
 
   it.each(["gather", "scan", "research", "skim"])("retries only default grants on the same %s ID and starts once", async (workType) => {
@@ -142,7 +142,7 @@ describe("peon research tools", () => {
   });
 
   const ownJobs = [
-    { brief: "Review.", docs: { subject: "diff" }, peon: "change-review@2" },
+    { brief: "Review.", docs: { subject: "diff" }, peon: "change-review@3" },
     { brief: "Find callers.", model: "sol", workType: "bugfix" },
   ];
   it.each(ownJobs)("never strips or misreports tools owned by $brief", async (input) => {
@@ -242,7 +242,7 @@ describe("peon research tools", () => {
       const submission = submissions.find((entry) => entry.runId === mischiefRunId(DESK, runId));
       expectGrants(submission?.plan, names);
     }
-    const judge = await run(tools.peon_run({ brief: "Review the diff.", docs: { subject: "diff" }, peon: "change-review@2" }));
+    const judge = await run(tools.peon_run({ brief: "Review the diff.", docs: { subject: "diff" }, peon: "change-review@3" }));
     expect(judge.isError, judge.text).toBe(false);
     expectGrants(submissions.at(-1)?.plan, []);
   });

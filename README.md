@@ -30,7 +30,7 @@ pnpm install
 pnpm test
 node bin/digest.ts templates/arrows-svg/v1          # the template's digest
 node bin/arrow.ts generate job.json --out runs/x     # one paid Quiver call
-node bin/peon-compile.ts templates/change-review/v2 request.json > body.json   # a think peon's submitPlan body, or its refusal
+node bin/peon-compile.ts templates/change-review/v3 request.json > body.json   # a think peon's submitPlan body, or its refusal
 ```
 
 Think peons (`change-review`, `investigation`) are one Mischief think each: the template's rules are seeded as a doc, the caller's docs are checked against the template's declared inputs, and the verdict comes back as one JSON doc. `compile` refuses before anything is spent (`MissingInput`, `UnknownInput`, `InputTooLarge`, `EventNotAccepted`, `TemplateMismatch`). The catalog of generic peons is `catalog.json`.
@@ -62,7 +62,9 @@ A run in a model call may not acknowledge `peon_abort` within 15 seconds and may
 
 #### Cheap read-only gathering
 
-The `review` and `investigation` routes use `change-review@2` and `investigation@2` (Opus 5.6 high). Version 1 is retired: read existing runs or replay by explicit run ID. Previously defined workflows keep their frozen plans. `work`, `bugfix`, `refactor`, `ui` and `feature` pin Opus 5.6 high by default.
+The `review` and `investigation` routes use `change-review@3` and `investigation@2` (Opus 5.6 high). Review versions 1 and 2 and investigation version 1 are retired: read existing runs or replay by explicit run ID. Previously defined workflows keep their frozen plans. `work`, `bugfix`, `refactor`, `ui` and `feature` pin Opus 5.6 high by default.
+
+For review, pass the pinned change as `docs.subject`. Check quoted violations and run proposed steps before blocking. If the failure doesn't reproduce, treat it as a finding. For `needs-evidence`, run the named checks and decide without another review. For a second and final round, include the first blockers and your results in `docs.previous` and identify what changed. Proven faults still block.
 
 `opus` means Opus 5.6 for thinks and checkouts. Pin either with `claude-opus-5-5` or `claude-opus-5-6`; both exact names work for both. Checkouts accept Opus or `sol`; drovr is Opus only. Both versions cost the same.
 

@@ -1,0 +1,49 @@
+{
+  "schema": "peons.think-template.v1",
+  "template": "change-review",
+  "version": 3,
+  "kind": "judge",
+  "owner": "pi-durable/desk",
+  "profile": {
+    "model": "opus",
+    "thinking": "high"
+  },
+  "warmup": [
+    {
+      "doc": "rules",
+      "path": "warmup.md",
+      "sha256": "2d80f15be6b50c5c92c3eee7d617cfca261b1f78df71e9f6c9f2dca37b93c75b"
+    }
+  ],
+  "prompt": {
+    "path": "prompt.md",
+    "sha256": "717d1e1ee06b2b741f7c81cc691d89342aae09b3571ed6c79abfa19629e08bdf"
+  },
+  "inputs": [
+    {
+      "doc": "criteria",
+      "required": false,
+      "maxBytes": 120000
+    },
+    {
+      "doc": "subject",
+      "required": true,
+      "maxBytes": 400000
+    },
+    {
+      "doc": "evidence",
+      "required": false,
+      "maxBytes": 200000
+    },
+    {
+      "doc": "previous",
+      "required": false,
+      "maxBytes": 120000
+    }
+  ],
+  "output": {
+    "doc": "review",
+    "verdict": "peons.verdict.change-review.v1"
+  },
+  "maxSteps": 4
+}

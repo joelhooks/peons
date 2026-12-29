@@ -378,7 +378,7 @@ const CHECKOUT_SHAPE = '{ repo: "<owner/repo>", sha: "<40 lowercase hex>" }';
 const bareBaseOf = (tool: string, given: { readonly base?: unknown; readonly checkout?: unknown }) =>
   given.base === undefined || given.checkout !== undefined
     ? Effect.void
-    : Effect.fail(prompt({ accepted: "base together with checkout { repo, sha }, or the code passed as docs without base", debug: DEBUG, did: `called ${tool} with base and no checkout`, fix: `pass the code the peon must read as docs (for change-review@2 the diff as subject), or add checkout { repo: "<owner/repo>", sha: "<40 hex>" } with PEONS_CHECKOUT=on, then call ${tool} again without a bare base`, tag: "ParamsRefused", why: "base names a commit but mounts no files, so the peon would see only the brief and docs and review nothing" }));
+    : Effect.fail(prompt({ accepted: "base together with checkout { repo, sha }, or the code passed as docs without base", debug: DEBUG, did: `called ${tool} with base and no checkout`, fix: `pass the code the peon must read as docs (for change-review@3 the diff as subject), or add checkout { repo: "<owner/repo>", sha: "<40 hex>" } with PEONS_CHECKOUT=on, then call ${tool} again without a bare base`, tag: "ParamsRefused", why: "base names a commit but mounts no files, so the peon would see only the brief and docs and review nothing" }));
 
 const checkoutOf = (tool: string, checkout: { readonly repo: string; readonly sha: string }, enabled: boolean) => {
   if (!enabled) {return Effect.fail(prompt({ accepted: "a job without checkout while PEONS_CHECKOUT is off", debug: DEBUG, did: `called ${tool} with checkout ${checkout.repo}@${checkout.sha}`, fix: `drop checkout, or export PEONS_CHECKOUT=on once the Mischief host runs MISCHIEF_WORKSPACE=on, /reload, and call ${tool} again`, tag: "ParamsRefused", why: "checkout runs each peon in a read-only container on the Mischief host, and this desk has PEONS_CHECKOUT off" }));}
@@ -444,7 +444,18 @@ const verdictSections = (value: Verdict): { claims: readonly string[]; counts: s
   switch (value.schema) {
     case "peons.verdict.change-review.v1": {
       return {
-        claims: [`Verdict: ${value.verdict}`, "Blockers:", ...value.blockers.map(({ claim }, index) => /^\s*\d+[.)]\s/u.test(claim) ? claim : `${index + 1}. ${claim}`), "Findings:", ...value.findings.map(({ claim }) => `- ${claim}`)],
+        claims: [
+          `Verdict: ${value.verdict}`,
+          ...(value.verdict === "needs-evidence" ? ["Run the named checks and decide. No new review.", ...value.unverified.map((check) => `- ${check}`)] : []),
+          ...(value.blockers.some(({ repro }) => repro !== undefined) ? ["Owner: run the steps before treating a failure as a blocker."] : []),
+          "Blockers:",
+          ...value.blockers.flatMap(({ claim, repro }, index) => {
+            const title = /^\s*\d+[.)]\s/u.test(claim) ? claim : `${index + 1}. ${claim}`;
+            return repro === undefined ? [title] : [title, `   Given: ${repro.given}`, `   Happens: ${repro.happens}`, `   Expected: ${repro.expected}`];
+          }),
+          "Findings:",
+          ...value.findings.map(({ claim }) => `- ${claim}`),
+        ],
         counts: `Checked: ${value.checked.length} · Unverified: ${value.unverified.length}`,
       };
     }

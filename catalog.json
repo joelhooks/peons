@@ -30,6 +30,33 @@
     },
     {
       "template": "change-review",
+      "version": 3,
+      "kind": "judge",
+      "summary": "Review an exact, pinned diff, candidate, or artifact against its brief and criteria; return a verdict with evidence-backed blockers and separate non-blocking findings.",
+      "owner": "pi-durable/desk",
+      "input": "Pinned change (subject), brief, optional criteria and evidence. For round two, include first-round blockers and owner results as previous.",
+      "output": "A verdict with runnable steps or quoted violations for blockers, separate findings and decisive checks for open points.",
+      "verify": "Check quotes and run proposed steps before blocking. Decide open points using the named checks without another review.",
+      "needs": [
+        "model-only",
+        "read-only"
+      ],
+      "model": "opus",
+      "thinking": "high",
+      "refusals": [
+        "Refuse if the candidate, base, or evidence hashes do not match.",
+        "Refuse approval when required evidence is missing or stale.",
+        "Do not edit, merge, deploy, or treat skipped checks as proof."
+      ],
+      "cellReady": true,
+      "evidence": {
+        "count": 98,
+        "repoCount": 17,
+        "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
+      }
+    },
+    {
+      "template": "change-review",
       "version": 2,
       "kind": "judge",
       "summary": "Review an exact, pinned diff, candidate, or artifact against its brief and criteria; return a verdict with evidence-backed blockers and separate non-blocking findings.",
@@ -53,7 +80,8 @@
         "count": 98,
         "repoCount": 17,
         "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
-      }
+      },
+      "replacedBy": "change-review@3"
     },
     {
       "template": "investigation",
@@ -109,7 +137,7 @@
         "repoCount": 17,
         "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
       },
-      "replacedBy": "change-review@2"
+      "replacedBy": "change-review@3"
     },
     {
       "template": "security-audit",
