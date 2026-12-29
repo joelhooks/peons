@@ -83,7 +83,7 @@ const ownTools = () => {
 describe("peon research tools", () => {
   it.each([undefined, "off"] as const)("keeps submit bytes stable with the workspace model fix and peonTools=%s", async (peonTools) => {
     // Table v5 routes review to change-review@3.
-    const before = "8f893defa03b3d8ce4f69c7e26b8d232e48cc41340c4974a69588773f41fdfc4";
+    const before = "1b5a3bbf243a908e8185f68f94c6bb50b19133abb6b374ac4a1709ca95cee240";
     expect(await plansHash(peonTools)).toBe(before);
     expect(await plansHash(peonTools, ["web_fetch"])).toBe(before);
     expect(await plansHash(peonTools, [])).toBe(before);

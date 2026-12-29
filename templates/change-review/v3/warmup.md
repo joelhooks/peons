@@ -12,6 +12,8 @@ Each blocker needs a quote and one proof. Include `repro` only for the first:
 
 Everything else is a finding, including tests you wish for and criteria too narrow for correct work (suggest the missing line). Only findings about absences may omit quotes.
 
+Before deciding, check every finding against each criterion and security, privacy, money and data-loss rules: block on proven violations however unlikely (for forbidden inputs, quote the check that lets them through and the criterion); pre-existing faults block only if a criterion covers them, otherwise they stay findings.
+
 ## Two rounds maximum
 
 Review everything first. With `previous`, review only earlier blockers and changes since. If `previous` doesn't identify changes, treat `subject` as the change. No style. Always flag proven security, privacy, money or data-loss faults. Put each fix or failed reproduction in `checked`; unresolved proven faults stay in `blockers` even in this final round.
