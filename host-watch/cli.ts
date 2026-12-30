@@ -531,9 +531,9 @@ const lookup = async ({ host, tick }: Context, item: Awaiting, delivery: Deliver
 
 const lostAlarm = async ({ host, def, tick }: Context, state: State, item: Awaiting, why: string) => {
   const error = `${item.key} fired ${item.firedAt}: ${why}; delivery unconfirmed`;
-  const next = { ...state, deliveryLoss: error, lastSendError: error };
+  const next = item.mail.notice === undefined ? { ...state, deliveryLoss: error, lastSendError: error } : state;
   await tick.record(next);
-  await log(host, def.id, { delivery: item.key, error, event: "deliveryLimit", id: item.id });
+  await log(host, def.id, { delivery: item.key, error, event: "deliveryLimit", id: item.id, notice: item.mail.notice });
   return next;
 };
 
@@ -642,7 +642,7 @@ const reconcile = async (ctx: Context, start: State) => {
     } else if (action === "giveUp") {
       const rest = without(state, item);
       // Other routes of this fire can age out on later ticks. Don't reset a newer fire.
-      const reset = def.kind === "repeat" && (state.lastFireAt === null || Date.parse(state.lastFireAt) <= Date.parse(item.firedAt));
+      const reset = item.mail.notice === undefined && def.kind === "repeat" && (state.lastFireAt === null || Date.parse(state.lastFireAt) <= Date.parse(item.firedAt));
       state = await lostAlarm(ctx, reset ? { ...rest, lastOutcome: null } : rest, item, "gave up after 24 hours");
     } else if (action === "defer") {
       state = await deferRetry(ctx, state, item, outcome, replaced);
@@ -654,21 +654,44 @@ const reconcile = async (ctx: Context, start: State) => {
   return state;
 };
 
+const handoff = async (ctx: Context, after: State, delivery: Delivery, mail: Mail, firedAt: string) => {
+  const { host, def, tick } = ctx;
+  tick.stopIfAborted();
+  const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail, def.owner), {
+    env: cleanEnv(process.env), signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000,
+  });
+  const state = await recordSend(ctx, after, {
+    ambiguous: false, attempts: 0, deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, nextAttemptAt: 0,
+  }, result);
+  return { ok: !sendFailed(result), state };
+};
+
+// The saved head is pending until its removal and any receipt land together.
+// Never borrow expiry's slot or get in front of a fire from the same check.
+const deliverNotice = async (ctx: Context, state: State) => {
+  const { def } = ctx;
+  const [head, ...pendingNotices] = state.pendingNotices ?? [];
+  if (head === undefined || !hasRoom(def, state, head.mail)) {return state;}
+  const { firedAt, mail } = head;
+  const [delivery] = deliveries(def, mail);
+  if (delivery === undefined) {return state;}
+  const sent = await handoff(ctx, { ...state, pendingNotices }, delivery, mail, firedAt);
+  return sent.state;
+};
+
 /** A failed route joins awaiting just like a queued send. Keep handing off the others. */
-const deliverPending = async (host: Host, def: Definition, start: State, tick: Tick) => {
+const deliverPending = async (ctx: Context, start: State, includeNotice: boolean) => {
+  const { host, def, tick } = ctx;
   let state = start;
   let ok = true;
-  const env = cleanEnv(process.env);
   for (const delivery of start.pending === null ? [] : remaining(def, start.pending)) {
     if (state.pending === null) {break;}
-    tick.stopIfAborted();
     const { mail, firedAt = new Date(host.now()).toISOString() } = state.pending;
-    const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail, def.owner), { env, signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000 });
-    state = await recordSend({ def, host, tick }, delivered(state, delivery.key), {
-      ambiguous: false, attempts: 0, deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, nextAttemptAt: 0,
-    }, result);
-    if (sendFailed(result)) {ok = false;}
+    const sent = await handoff(ctx, delivered(state, delivery.key), delivery, mail, firedAt);
+    ({ state } = sent);
+    if (!sent.ok) {ok = false;}
   }
+  if (includeNotice) {state = await deliverNotice(ctx, state);}
   state = settle(def, state, host.now());
   await tick.save(state);
   return { ok, state };
@@ -753,7 +776,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     if (next.kind === "wait") {return "awaiting";}
     if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id, { fromOwnTick: true }); return deliveredThisTick ? finished(state) : "stopped";}
     if (next.kind === "deliver") {
-      const done = await deliverPending(host, def, state, tick);
+      const done = await deliverPending({ def, host, tick }, state, !deliveredThisTick);
       ({ state } = done);
       if (!done.ok) {return "sendFailed";}
       if (state.pending !== null) {return "awaiting";}
@@ -781,7 +804,8 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     state = decided.mail === null ? decided.state : queue(decided.state, decided.mail, host.now());
     await tick.save(state);
     if (decided.mail === null) {
-      await log(host, def.id, { event: "checked", mailed: false, ...(result === null ? {} : { exitCode: result.exitCode, timedOut: result.timedOut }) });
+      await log(host, def.id, { checkFailure: state.checkFailure, event: "checked", mailed: false, ...(result === null ? {} : { exitCode: result.exitCode, timedOut: result.timedOut }) });
+      await deliverNotice({ def, host, tick }, state);
       return "checked";
     }
   }
@@ -919,7 +943,7 @@ export const showArmDelivery = (def: Definition) => {
   return quietLabel(def) + (warn ? "\nWarning: mail waits until the recipient's next turn; drop quiet if the desk has to act." : "");
 };
 export const showEntry = ({ definition: def, state }: Entry) =>
-  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${quietLabel(def)}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
+  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${quietLabel(def)}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${state.checkFailure === undefined ? "" : ` · check failing since ${state.checkFailure.since}, ${state.checkFailure.count} in a row`}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
 export const showBrief = (each: Brief) => `${each.id} · owner ${each.owner} · ${each.label}${each.next === null ? "" : ` · next ${each.next}`}`;
 export const showListing = ({ watches, others }: Listing) => [
   ...watches.map(showEntry),
