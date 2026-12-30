@@ -114,7 +114,7 @@ export interface State {
   readonly awaiting?: readonly Awaiting[];
   readonly checkFailure?: CheckFailure | undefined;
   readonly lastWarningAt?: string;
-  readonly pendingNotices?: readonly { readonly firedAt: string; readonly mail: Mail }[];
+  readonly pendingNotice?: Mail | undefined;
   /** A later successful send cannot clear a lost alarm. */
   readonly deliveryLoss?: string;
   readonly lastSendError: string | null;
@@ -444,8 +444,7 @@ const isDate = (value: unknown) => isString(value) && Number.isFinite(Date.parse
 const isCheckFailure = (value: unknown) => isFields(value) && oneOf(["crash", "ssh", "mixed"])(value.kind) && isDate(value.since)
   && optional(value, "crashes", (n) => isNumber(n) && Number.isInteger(n) && n >= 0 && n <= 3)
   && isPositive(value.count) && Number.isSafeInteger(value.count) && isBoolean(value.told);
-const isPendingNotices = (value: unknown) => Array.isArray(value) && value.length <= FIRE_SLOTS && value.every((entry: unknown) =>
-  isFields(entry) && isDate(entry.firedAt) && isMail(entry.mail) && entry.mail.notice !== undefined);
+const isNotice = (value: unknown) => isMail(value) && value.notice !== undefined;
 const isAwaiting = (raw: unknown) => Array.isArray(raw) && raw.length <= FIRE_SLOTS + 1 && raw.every((item: unknown) =>
   isFields(item) && isString(item.key) && isMail(item.mail) && isDate(item.firedAt) && isDate(item.deliverBy)
   && (item.id === null || isReceiptId(item.id)) && isBoolean(item.ambiguous) && optional(item, "firstDropped", isBoolean) && optional(item, "lastError", isString)
@@ -503,7 +502,7 @@ const hasSchedule = (raw: Readonly<Record<string, unknown>>) =>
 export const isDefinition = (raw: unknown): raw is Definition => isFields(raw) && hasNames(raw) && hasSettings(raw) && hasSchedule(raw);
 
 const hasValidHealth = (raw: Fields) => optional(raw, "checkFailure", isCheckFailure)
-  && optional(raw, "lastWarningAt", isDate) && optional(raw, "pendingNotices", isPendingNotices);
+  && optional(raw, "lastWarningAt", isDate) && optional(raw, "pendingNotice", isNotice);
 
 export const isState = (raw: unknown): raw is State =>
   isFields(raw) && oneOf(["active", "done", "expired", "cancelled"])(raw.status) && isNumber(raw.ticks) && isNumber(raw.fires)
@@ -586,8 +585,25 @@ export const deliveries = (def: Definition, mail: Mail): readonly Delivery[] => 
 
 // Under the tick lock, only this pending mail can create new routes. A replacement
 // consumes its own slot, so this reservation survives partial sends and restarts.
-export const hasRoom = (def: Definition, state: State, mail: Mail) =>
-  (state.awaiting?.length ?? 0) + deliveries(def, mail).length <= FIRE_SLOTS + (mail.kind === "expired" && mail.notice === undefined ? 1 : 0);
+export const alarms = (state: State) => (state.awaiting ?? []).filter((item) => item.mail.notice === undefined);
+
+export const hasRoom = (def: Definition, state: State, mail: Mail) => {
+  const used = mail.notice === undefined ? alarms(state).length : (state.awaiting?.length ?? 0);
+  const expiry = mail.kind === "expired" && mail.notice === undefined;
+  return used + deliveries(def, mail).length <= FIRE_SLOTS + (expiry ? 1 : 0);
+};
+
+// Only notices yield their slots. The saved reservation must also fit the old validator.
+export const reserve = (def: Definition, state: State, mail: Mail): State => {
+  const waiting = state.awaiting ?? [];
+  if (waiting.length + deliveries(def, mail).length <= FIRE_SLOTS) {return state;}
+  const kept = alarms(state);
+  return kept.length === waiting.length ? state : { ...state, awaiting: kept };
+};
+
+export const endNotices = (state: State): State => ({
+  ...state, ...(state.awaiting === undefined ? {} : { awaiting: alarms(state) }), pendingNotice: undefined,
+});
 
 export const remaining = (def: Definition, pending: Pending) => deliveries(def, pending.mail).filter((delivery) => !pending.delivered.includes(delivery.key));
 
@@ -602,18 +618,18 @@ export const queue = (state: State, mail: Mail, now?: number): State => ({
 export const delivered = (state: State, key: string): State =>
   state.pending === null ? state : { ...state, pending: { ...state.pending, delivered: [...state.pending.delivered, key] } };
 
-// A terminal mail stays pending (all routes skipped) until every outbox id settles.
+// A terminal mail stays pending until every alarm outbox id settles.
 // Repeats advance their fire cursor on handoff, independent of late delivery.
-const draining = (def: Definition, state: State) => ((state.awaiting?.length ?? 0) > 0 || (state.pendingNotices?.length ?? 0) > 0)
+const draining = (def: Definition, state: State) => alarms(state).length > 0
   && (def.kind === "once" || state.pending?.mail.kind === "expired");
 
 /** Apply the logical fire once, never again on a late receipt. */
 export const settle = (def: Definition, state: State, now: number): State => {
   if (state.pending === null || remaining(def, state.pending).length > 0 || draining(def, state)) {return state;}
   const at = new Date(now).toISOString();
-  if (state.pending.mail.kind === "expired") {return { ...state, endedAt: at, lastSendError: state.deliveryLoss ?? null, pending: null, status: "expired" };}
+  if (state.pending.mail.kind === "expired") {return endNotices({ ...state, endedAt: at, lastSendError: state.deliveryLoss ?? null, pending: null, status: "expired" });}
   const next: State = { ...state, fires: state.fires + 1, lastFireAt: state.pending.firedAt ?? at, lastOutcome: "match", lastSendError: state.deliveryLoss ?? null, pending: null };
-  return def.kind === "once" ? { ...next, endedAt: at, status: "done" } : next;
+  return def.kind === "once" ? endNotices({ ...next, endedAt: at, status: "done" }) : next;
 };
 
 /** Pending handoffs go first. Only terminal watches wait for outbox delivery. */
@@ -628,7 +644,7 @@ export const plan = (def: Definition, state: State, now: number, host: string): 
   if (state.status !== "active") {return { kind: "stop" };}
   // A fire mail still pending at expiry is delivered first, then the expiry mail follows.
   if (state.pending !== null) {
-    if ((state.pendingNotices?.length ?? 0) === 0 && draining(def, state) && remaining(def, state.pending).length === 0) {return { kind: "wait" };}
+    if (state.pendingNotice === undefined && draining(def, state) && remaining(def, state.pending).length === 0) {return { kind: "wait" };}
     return { kind: "deliver" };
   }
   if (def.expiresAt !== undefined && now >= Date.parse(def.expiresAt)) {return { kind: "expire", mail: expiryMail(def, state, host, new Date(now).toISOString()) };}
@@ -651,12 +667,11 @@ const failureNotice = (def: Definition, failure: CheckFailure, result: CheckResu
   kind: "expired", notice: "failing", summary: `Watch check failing: ${def.label}`.slice(0, 280),
 });
 
-// Persist the transition and its mail together. If the outbox stays full
-// through repeated outages, coalesce one pair so transitions still alternate.
-const enqueueNotice = (state: State, mail: Mail, firedAt: string): State => {
-  const pending = state.pendingNotices ?? [];
-  const kept = pending.length < FIRE_SLOTS ? pending : pending.slice(0, -2);
-  return { ...state, pendingNotices: [...kept, { firedAt, mail }] };
+// One unsent transition. Start cooldown only when a warning gets a slot.
+export const noticeHandedOff = (state: State, at: string): State => {
+  const clear = { ...state, pendingNotice: undefined };
+  if (state.pendingNotice?.notice !== "failing" || state.checkFailure === undefined) {return clear;}
+  return { ...clear, checkFailure: { ...state.checkFailure, told: true }, lastWarningAt: at };
 };
 
 const WARNING_INTERVAL_MS = 24 * 60 * 60_000;
@@ -673,23 +688,28 @@ const nextFailure = (previous: CheckFailure | undefined, kind: "crash" | "ssh", 
   };
 };
 
+const warningFailed = (state: State) => state.awaiting?.some((item) =>
+  item.mail.notice === "failing" && item.id === null && item.firstDropped === true && !item.ambiguous);
+
 const checkHealth = (def: Definition, state: State, result: CheckResult, host: string, at: string): State => {
   const previous = state.checkFailure;
   const kind = failureKind(result, def);
   if (kind === undefined) {
     if (previous === undefined) {return state;}
     const clear = { ...state, checkFailure: undefined };
-    return previous.told ? enqueueNotice(clear, {
+    if (warningFailed(state) === true) {return endNotices(clear);}
+    if (!previous.told) {return state.pendingNotice?.notice === "failing" ? { ...clear, pendingNotice: undefined } : clear;}
+    return { ...clear, pendingNotice: {
       body: `${def.label}: the watch can see again. Its check has been answering since ${at}.`,
       kind: "expired", notice: "recovered", summary: `Watch check recovered: ${def.label}`.slice(0, 280),
-    }, at) : clear;
+    } };
   }
   const failure = nextFailure(previous, kind, at);
   const now = Date.parse(at);
   const due = failure.crashes === 3 || now - Date.parse(failure.since) >= WARNING_INTERVAL_MS;
   const cooling = state.lastWarningAt !== undefined && now - Date.parse(state.lastWarningAt) < WARNING_INTERVAL_MS;
   if (failure.told || !due || cooling) {return { ...state, checkFailure: failure };}
-  return enqueueNotice({ ...state, checkFailure: { ...failure, told: true }, lastWarningAt: at }, failureNotice(def, failure, result, host, at), at);
+  return { ...state, checkFailure: failure, pendingNotice: failureNotice(def, failure, result, host, at) };
 };
 
 /** After the check: should this tick mail, and with what? */

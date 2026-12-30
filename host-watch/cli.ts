@@ -21,9 +21,9 @@ import nodePath from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
-  KILL_GRACE_SECONDS, LOOKUP_SECONDS, MAX_LOOKUPS, backoffMs, deliveries, deliveryReceipt, hasRoom, retryPlan, sendReceipt,
-  NotAllowedError, PRIVILEGED, RefusedError, armRequestFrom, checkArgv, decide, define, delivered, envFile, initialState, isDefinition, isState,
-  mayActAs, migrateState, plan, queue, randomId, remaining, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
+  KILL_GRACE_SECONDS, LOOKUP_SECONDS, MAX_LOOKUPS, alarms, backoffMs, deliveries, deliveryReceipt, hasRoom, retryPlan, sendReceipt,
+  NotAllowedError, PRIVILEGED, RefusedError, armRequestFrom, checkArgv, decide, define, delivered, endNotices, envFile, initialState, isDefinition, isState,
+  mayActAs, migrateState, noticeHandedOff, plan, queue, randomId, remaining, reserve, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
 } from "./core.ts";
 import type { ArmRequest, Awaiting, CheckResult, Definition, Delivery, Mail, State } from "./core.ts";
 
@@ -517,7 +517,7 @@ const stopIfLost = (id: string, held: Held, caller?: AbortSignal) => {
 
 const lookupArgv = (ratking: string, id: string, signer: string) => [ratking, "delivery", id, "--as", signer, "--json"];
 
-interface Context { readonly host: Host; readonly def: Definition; readonly tick: Tick }
+interface Context { readonly host: Host; readonly def: Definition; readonly tick: Tick; replaced: boolean; lookups: number }
 
 const lookup = async ({ host, tick }: Context, item: Awaiting, delivery: Delivery) => {
   if (item.id === null) {return "uncertain";}
@@ -606,20 +606,25 @@ const deferRetry = async (ctx: Context, state: State, item: Awaiting, outcome: R
 };
 
 const reconcile = async (ctx: Context, start: State) => {
-  const { host, def, tick } = ctx;
   let state = start;
-  let replaced = false;
-  // Rotate before work so a restart or a slow route can't starve the tail.
-  const awaiting = start.awaiting ?? [];
+  // Rotate only alarms, exactly as if there were no notices.
+  const awaiting = alarms(start);
   const batch = awaiting.slice(0, MAX_LOOKUPS);
   if (awaiting.length > MAX_LOOKUPS) {
-    state = { ...state, awaiting: [...awaiting.slice(MAX_LOOKUPS), ...batch] };
-    await tick.save(state);
+    const notices = start.awaiting?.filter((item) => item.mail.notice !== undefined) ?? [];
+    state = { ...state, awaiting: [...awaiting.slice(MAX_LOOKUPS), ...batch, ...notices] };
+    await ctx.tick.save(state);
   }
   // A failed handoff needs no lookup. Include a first retry even behind a full
   // batch, without jumping ahead of other replacements already due this tick.
   const first = awaiting.find((item) => item.lastError !== undefined && item.attempts === 0 && item.id === null && !item.ambiguous);
   if (first !== undefined && !batch.includes(first)) {batch.push(first);}
+  return await reconcileBatch(ctx, state, batch);
+};
+
+const reconcileBatch = async (ctx: Context, start: State, batch: readonly Awaiting[]) => {
+  const { host, def, tick } = ctx;
+  let state = start;
   for (const item of batch) {
     tick.stopIfAborted();
     const delivery = deliveries(def, item.mail).find((each) => each.key === item.key);
@@ -627,8 +632,9 @@ const reconcile = async (ctx: Context, start: State) => {
       state = await lostAlarm(ctx, without(state, item), item, "route no longer exists");
       continue;
     }
+    if (item.id !== null) {ctx.lookups += 1;}
     const outcome = await lookup(ctx, item, delivery);
-    const action = retryPlan(item, outcome, host.now(), replaced);
+    const action = retryPlan(item, outcome, host.now(), ctx.replaced);
     if (action === "landed") {
       state = without(state, item);
       await tick.record(state);
@@ -645,10 +651,10 @@ const reconcile = async (ctx: Context, start: State) => {
       const reset = item.mail.notice === undefined && def.kind === "repeat" && (state.lastFireAt === null || Date.parse(state.lastFireAt) <= Date.parse(item.firedAt));
       state = await lostAlarm(ctx, reset ? { ...rest, lastOutcome: null } : rest, item, "gave up after 24 hours");
     } else if (action === "defer") {
-      state = await deferRetry(ctx, state, item, outcome, replaced);
+      state = await deferRetry(ctx, state, item, outcome, ctx.replaced);
     } else {
       state = await resend(ctx, state, item, delivery, outcome === "failed");
-      replaced = true;
+      ctx.replaced = true;
     }
   }
   return state;
@@ -666,17 +672,33 @@ const handoff = async (ctx: Context, after: State, delivery: Delivery, mail: Mai
   return { ok: !sendFailed(result), state };
 };
 
-// The saved head is pending until its removal and any receipt land together.
-// Never borrow expiry's slot or get in front of a fire from the same check.
+// Only spend leftover lookups and the replacement after alarms, and never
+// retry a stale warning before learning that the check has recovered.
 const deliverNotice = async (ctx: Context, state: State) => {
-  const { def } = ctx;
-  const [head, ...pendingNotices] = state.pendingNotices ?? [];
-  if (head === undefined || !hasRoom(def, state, head.mail)) {return state;}
-  const { firedAt, mail } = head;
+  const { def, host, tick } = ctx;
+  const mail = state.pendingNotice;
+  const notices = state.awaiting?.filter((item) => item.mail.notice !== undefined) ?? [];
+  if (mail === undefined) {
+    return await reconcileBatch(ctx, state, notices.slice(0, MAX_LOOKUPS - ctx.lookups));
+  }
+  // A newer transition supersedes any outstanding notice.
+  const current = notices.length === 0 ? state : { ...state, awaiting: alarms(state) };
+  if (current !== state) {
+    await tick.save(current);
+    await log(host, def.id, { event: "noticeDropped", reason: "superseded" });
+  }
+  if (!hasRoom(def, current, mail)) {return current;}
   const [delivery] = deliveries(def, mail);
-  if (delivery === undefined) {return state;}
-  const sent = await handoff(ctx, { ...state, pendingNotices }, delivery, mail, firedAt);
+  if (delivery === undefined) {return current;}
+  const at = new Date(host.now()).toISOString();
+  const sent = await handoff(ctx, noticeHandedOff(current, at), delivery, mail, at);
   return sent.state;
+};
+
+const queueAlarm = async ({ host, def }: Context, state: State, mail: Mail) => {
+  const room = reserve(def, state, mail);
+  if (room !== state) {await log(host, def.id, { event: "noticeDropped", reason: "alarm needs slot" });}
+  return queue(room, mail, host.now());
 };
 
 /** A failed route joins awaiting just like a queued send. Keep handing off the others. */
@@ -691,7 +713,7 @@ const deliverPending = async (ctx: Context, start: State, includeNotice: boolean
     ({ state } = sent);
     if (!sent.ok) {ok = false;}
   }
-  if (includeNotice) {state = await deliverNotice(ctx, state);}
+  if (includeNotice && start.pending?.mail.kind === "fire") {state = await deliverNotice(ctx, state);}
   state = settle(def, state, host.now());
   await tick.save(state);
   return { ok, state };
@@ -768,7 +790,8 @@ const finished = (state: State): TickOutcome => (state.status === "expired" ? "e
 /** The tick's loop, under the lock. Pending mail always goes first; a tick that delivered mail does not also check. */
 const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOutcome> => {
   let state = (await loadState(host, def.id)) ?? initialState;
-  if (state.status === "active") {state = await reconcile({ def, host, tick }, state);}
+  const ctx = { def, host, lookups: 0, replaced: false, tick };
+  if (state.status === "active") {state = await reconcile(ctx, state);}
   let deliveredThisTick = false;
   for (let step = 0; step < 6; step += 1) {
     tick.stopIfAborted();
@@ -776,7 +799,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     if (next.kind === "wait") {return "awaiting";}
     if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id, { fromOwnTick: true }); return deliveredThisTick ? finished(state) : "stopped";}
     if (next.kind === "deliver") {
-      const done = await deliverPending({ def, host, tick }, state, !deliveredThisTick);
+      const done = await deliverPending(ctx, state, !deliveredThisTick);
       ({ state } = done);
       if (!done.ok) {return "sendFailed";}
       if (state.pending !== null) {return "awaiting";}
@@ -786,7 +809,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     }
     if (next.kind === "expire") {
       if (!hasRoom(def, state, next.mail)) {return "awaiting";}
-      state = queue(state, next.mail, host.now());
+      state = await queueAlarm(ctx, state, next.mail);
       await tick.save(state);
       continue;
     }
@@ -801,11 +824,11 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
       await log(host, def.id, { error, event: "fireDeferred" });
       return "checked";
     }
-    state = decided.mail === null ? decided.state : queue(decided.state, decided.mail, host.now());
+    state = decided.mail === null ? decided.state : await queueAlarm(ctx, decided.state, decided.mail);
     await tick.save(state);
     if (decided.mail === null) {
       await log(host, def.id, { checkFailure: state.checkFailure, event: "checked", mailed: false, ...(result === null ? {} : { exitCode: result.exitCode, timedOut: result.timedOut }) });
-      await deliverNotice({ def, host, tick }, state);
+      await deliverNotice(ctx, state);
       return "checked";
     }
   }
@@ -857,7 +880,7 @@ export const cancel = async (host: Host, id: string, caller: Caller, signal?: Ab
   const held = await lockForChange(host, def, "cancel", signal);
   try {
     const state = (await loadState(host, id)) ?? initialState;
-    const next: State = state.status === "active" ? { ...state, awaiting: [], endedAt: new Date(host.now()).toISOString(), status: "cancelled" } : state;
+    const next: State = state.status === "active" ? endNotices({ ...state, awaiting: [], endedAt: new Date(host.now()).toISOString(), status: "cancelled" }) : state;
     stopIfLost(id, held, signal);
     await saveState(host, id, next);
     await removeUnits(host, id);
@@ -943,7 +966,7 @@ export const showArmDelivery = (def: Definition) => {
   return quietLabel(def) + (warn ? "\nWarning: mail waits until the recipient's next turn; drop quiet if the desk has to act." : "");
 };
 export const showEntry = ({ definition: def, state }: Entry) =>
-  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${quietLabel(def)}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${state.checkFailure === undefined ? "" : ` · check failing since ${state.checkFailure.since}, ${state.checkFailure.count} in a row`}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
+  `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${quietLabel(def)}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${state.status !== "active" || state.checkFailure === undefined ? "" : ` · check failing since ${state.checkFailure.since}, ${state.checkFailure.count} in a row`}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
 export const showBrief = (each: Brief) => `${each.id} · owner ${each.owner} · ${each.label}${each.next === null ? "" : ` · next ${each.next}`}`;
 export const showListing = ({ watches, others }: Listing) => [
   ...watches.map(showEntry),
@@ -954,7 +977,7 @@ const awaitingLine = (item: Awaiting) => {
   if (item.id !== null) {return `${item.id} due by ${item.deliverBy}`;}
   if (item.ambiguous) {return "unreadable receipt, one uncertain replacement at most";}
   const retry = item.nextAttemptAt === 0 ? "retry deferred to next tick" : `retry no earlier than ${new Date(item.nextAttemptAt).toISOString()}`;
-  return item.lastError === undefined ? retry : `alarm stuck since ${item.firedAt} · last error: ${item.lastError} · ${retry}`;
+  return item.lastError === undefined ? retry : `${item.mail.notice === undefined ? "alarm" : "notice"} stuck since ${item.firedAt} · last error: ${item.lastError} · ${retry}`;
 };
 
 export const showStatus = (shown: Awaited<ReturnType<typeof status>>) => [
@@ -962,7 +985,8 @@ export const showStatus = (shown: Awaited<ReturnType<typeof status>>) => [
   `Condition: ${shown.definition.condition ?? "none (plain cadence)"}`,
   `Ticks: ${shown.state.ticks} · last check: ${shown.state.lastCheck === null ? "none yet" : `${shown.state.lastCheck.at} exit ${shown.state.lastCheck.exitCode ?? "signal"}${shown.state.lastCheck.timedOut ? " (timed out)" : ""} ${shown.state.lastCheck.matched ? "matched" : "no match"}`}`,
   `Last fire: ${shown.state.lastFireAt ?? "never"}${shown.state.pending === null ? "" : ` · a mail is pending (${shown.state.pending.delivered.length} handed off)`}${shown.state.lastSendError === null ? "" : ` · last send error: ${shown.state.lastSendError}`}`,
-  ...(shown.state.awaiting ?? []).map((item) => `Awaiting delivery: ${item.key} fired ${item.firedAt} · ${awaitingLine(item)}`),
+  ...(shown.state.pendingNotice === undefined ? [] : [`Check: ${shown.state.pendingNotice.notice} notice pending`]),
+  ...(shown.state.awaiting ?? []).map((item) => `Awaiting delivery: ${item.key} ${item.mail.notice === undefined ? "fired" : `${item.mail.notice} notice from`} ${item.firedAt} · ${awaitingLine(item)}`),
   `Timer: ${shown.timer.ActiveState ?? "unknown"} · next ${present(shown.timer.NextElapseUSecRealtime) ? shown.timer.NextElapseUSecRealtime : "none"} · last ${present(shown.timer.LastTriggerUSec) ? shown.timer.LastTriggerUSec : "never"}`,
   "Log:",
   ...shown.log,

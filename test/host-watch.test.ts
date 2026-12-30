@@ -463,6 +463,79 @@ describe("check health", () => {
     expect(await read()).not.toHaveProperty("deliveryLoss");
   });
 
+  it("evicts a queued warning rather than deferring a fire in the last slot", async () => {
+    const { f, id, read, runTick } = await setup({ to: ["one"] });
+    await fillSlots(f, id, FIRE_SLOTS - 1, "one");
+    f.checks.push(fail(141), fail(141), fail(141), ok());
+    await runTick(); await runTick(); await runTick(...queuedBatch(8), outboxSend("warning"));
+    expect(await runTick(...queuedBatch(1), outboxSend("real"))).toBe("fired");
+    const state = await read();
+    expect(state?.awaiting).toHaveLength(FIRE_SLOTS);
+    expect(state?.awaiting?.every((item) => item.mail.kind === "fire")).toBe(true);
+    expect(flag(sendsIn(f)[1] ?? [], "--to")).toBe("one");
+    const shown = await status(f.host, id, OP);
+    expect(showStatus(shown)).toContain("noticeDropped");
+    expect(showStatus(shown)).toContain("recovered notice pending");
+  });
+
+  it("settles once immediately even with queued warning and recovery", async () => {
+    const { f, runTick, read } = await setup({ kind: "once" });
+    f.checks.push(fail(141), fail(141), fail(141), ok());
+    await runTick(); await runTick(); await runTick(outboxSend());
+    expect(await runTick(admitted, outboxSend("quiet"))).toBe("fired");
+    expect(await read()).toMatchObject({ awaiting: [], fires: 1, lastFireAt: new Date(T0).toISOString(), status: "done" });
+  });
+
+  it("drops an unsent warning on an answer without a stale wake or recovery", async () => {
+    const { f, id, runTick } = await setup({ to: ["one"] });
+    await fillSlots(f, id, FIRE_SLOTS, "one");
+    f.checks.push(fail(141), fail(141), fail(141), fail(1));
+    await runTick(); await runTick(); await runTick();
+    expect(showStatus(await status(f.host, id, OP))).toContain("failing notice pending");
+    await runTick(lookupResult("delivered", "0"), ...queuedBatch(1).slice(0, 3));
+    expect(sendsIn(f)).toHaveLength(0);
+    expect(showStatus(await status(f.host, id, OP))).not.toContain("notice pending");
+  });
+
+  it("does not send a recovery when the warning handoff definitely failed", async () => {
+    const { f, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(141), fail(1));
+    await runTick(); await runTick(); await runTick(fail(3)); await runTick();
+    expect(sendsIn(f)).toHaveLength(1);
+  });
+
+  it("retries the fire before an earlier failed notice", async () => {
+    const { f, id, runTick, read } = await setup({ to: ["one"] });
+    f.checks.push(fail(141), fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick(fail(3));
+    const saved = await read();
+    const noticeRetry = saved?.awaiting?.[0];
+    const alarm = { ...noticeRetry, key: `${base.owner}>one`, mail: { body: "alarm", kind: "fire", summary: "alarm" } };
+    await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...saved, awaiting: [noticeRetry, alarm] }));
+    await runTick();
+    expect(sendsIn(f).map((args) => flag(args, "--to"))).toEqual([base.owner, "one"]);
+  });
+
+  it("drops waiting notices at expiry and hides the inactive streak", async () => {
+    const { f, id, runTick, read } = await setup({ timeoutSeconds: 60 });
+    f.checks.push(fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick(outboxSend());
+    f.clock.now += 60_000;
+    expect(await runTick()).toBe("expired");
+    expect(await read()).toMatchObject({ awaiting: [], status: "expired" });
+    expect(showStatus(await status(f.host, id, OP))).not.toContain("check failing since");
+  });
+
+  it("labels stuck notices separately and clears them on cancellation", async () => {
+    const { f, id, read, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick(fail(3));
+    expect(showStatus(await status(f.host, id, OP))).toContain("notice stuck since");
+    await cancel(f.host, id, OP);
+    expect(showStatus(await status(f.host, id, OP))).not.toContain("check failing since");
+    expect(await read()).toMatchObject({ awaiting: [], status: "cancelled" });
+  });
+
   it("gives the final slot to a real fire and saves recovery until room returns", async () => {
     const { f, id, read, runTick } = await setup({ kind: "once", to: ["one"] });
     await fillSlots(f, id, FIRE_SLOTS - 1, "one");
