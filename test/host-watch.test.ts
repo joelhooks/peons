@@ -360,7 +360,7 @@ describe("check health", () => {
     expect(flags(alert, "--cc")).toEqual([]);
     expect(alert).not.toContain("--quiet");
     expect(flag(alert, "--body")).toContain("Check exited 141. Output tail:\n```\nbroken pipe");
-    expect(await read()).toMatchObject({ fires: 0, lastFireAt: null, lastOutcome: null, status: "active" });
+    expect(await read()).toMatchObject({ fires: 0, lastFireAt: null, lastOutcome: "nomatch", status: "active" });
     const shown = await status(f.host, id, OP);
     for (const line of [showStatus(shown), showListing(await list(f.host, OP))]) {
       expect(line).toContain(`check failing since ${new Date(T0).toISOString()}, 4 in a row`);
@@ -400,7 +400,56 @@ describe("check health", () => {
     expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("over ssh for a day");
   });
 
-  it("retries owner mail without resetting dedupe or recording a lost fire", async () => {
+  it("fires again after a brief ssh outage", () => {
+    const online = tick(def({ condition: "c", host: "remote" }), [ok(), fail(255), ok()]);
+    expect(online.mailed).toEqual([true, false, true]);
+    expect(online.state.fires).toBe(2);
+  });
+
+  it("counts the entire mixed outage but requires consecutive crashes for an early wake", async () => {
+    const { f, runTick, read } = await setup({ host: "remote" });
+    const timeout = { ...ok(), timedOut: true };
+    f.checks.push(fail(255), timeout, fail(255), timeout, fail(255), timeout);
+    await runTick(); await runTick(); await runTick();
+    f.clock.now += DAY_MS - 1;
+    await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    f.clock.now += 1;
+    await runTick();
+    expect(await read()).toMatchObject({ checkFailure: { count: 6, since: new Date(T0).toISOString() } });
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain(`6 times in a row since ${new Date(T0).toISOString()}`);
+  });
+
+  it("wakes on the third consecutive crash inside a mixed outage", async () => {
+    const { f, runTick } = await setup({ host: "remote" });
+    f.checks.push(fail(126), fail(255), fail(141), fail(127), fail(141));
+    await runTick(); await runTick(); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    await runTick();
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("5 times in a row");
+  });
+
+  it("limits wakes across restarts, skips untold recoveries and alerts when the day ends", async () => {
+    const { f, runTick, read } = await setup();
+    const crash = async () => {
+      f.checks.push(fail(141), fail(141), fail(141));
+      await runTick(); await runTick(); await runTick();
+    };
+    await crash();
+    f.checks.push(fail(1)); await runTick();
+    f.clock.now += DAY_MS - 1;
+    await crash();
+    f.checks.push(fail(1)); await runTick();
+    await crash();
+    expect(await read()).toMatchObject({ checkFailure: { count: 3, told: false } });
+    expect(sendsIn(f)).toHaveLength(2);
+    f.clock.now += 1;
+    f.checks.push(fail(141), fail(141)); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(3);
+    expect(flag(sendsIn(f)[2] ?? [], "--body")).toContain("4 times in a row");
+  });
+
+  it("retries owner mail without recording a lost fire", async () => {
     const { f, runTick, read } = await setup();
     f.checks.push(ok(), fail(141), fail(141), fail(141), fail(141), ok());
     await runTick(); await runTick(); await runTick(); await runTick(outboxSend());
@@ -410,7 +459,7 @@ describe("check health", () => {
     expect(flag(sendsIn(f)[2] ?? [], "--body")).toContain("first copy was dropped");
     f.clock.now += DAY_MS;
     await runTick();
-    expect(await read()).toMatchObject({ fires: 1, lastOutcome: "match", lastSendError: null });
+    expect(await read()).toMatchObject({ fires: 2, lastOutcome: "match", lastSendError: null });
     expect(await read()).not.toHaveProperty("deliveryLoss");
   });
 

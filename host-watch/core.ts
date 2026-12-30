@@ -49,7 +49,9 @@ export interface CheckResult {
 }
 
 interface CheckFailure {
-  readonly kind: "crash" | "ssh";
+  readonly kind: "crash" | "ssh" | "mixed";
+  /** Three latches eligibility until the check answers, even during cooldown. */
+  readonly crashes?: number;
   readonly since: string;
   readonly count: number;
   readonly told: boolean;
@@ -111,6 +113,7 @@ export interface State {
   readonly pending: Pending | null;
   readonly awaiting?: readonly Awaiting[];
   readonly checkFailure?: CheckFailure | undefined;
+  readonly lastWarningAt?: string;
   readonly pendingNotices?: readonly { readonly firedAt: string; readonly mail: Mail }[];
   /** A later successful send cannot clear a lost alarm. */
   readonly deliveryLoss?: string;
@@ -438,7 +441,8 @@ const isPending = (value: unknown): value is Pending => isFields(value) && isMai
 const isPositive = (value: unknown) => isNumber(value) && value > 0;
 const isNames = (value: unknown): value is readonly string[] => isStrings(value) && value.every((name) => NAME.test(name));
 const isDate = (value: unknown) => isString(value) && Number.isFinite(Date.parse(value));
-const isCheckFailure = (value: unknown) => isFields(value) && oneOf(["crash", "ssh"])(value.kind) && isDate(value.since)
+const isCheckFailure = (value: unknown) => isFields(value) && oneOf(["crash", "ssh", "mixed"])(value.kind) && isDate(value.since)
+  && optional(value, "crashes", (n) => isNumber(n) && Number.isInteger(n) && n >= 0 && n <= 3)
   && isPositive(value.count) && Number.isSafeInteger(value.count) && isBoolean(value.told);
 const isPendingNotices = (value: unknown) => Array.isArray(value) && value.length <= FIRE_SLOTS && value.every((entry: unknown) =>
   isFields(entry) && isDate(entry.firedAt) && isMail(entry.mail) && entry.mail.notice !== undefined);
@@ -498,10 +502,13 @@ const hasSchedule = (raw: Readonly<Record<string, unknown>>) =>
   && (raw.intervalSeconds === undefined) !== (raw.onCalendar === undefined);
 export const isDefinition = (raw: unknown): raw is Definition => isFields(raw) && hasNames(raw) && hasSettings(raw) && hasSchedule(raw);
 
+const hasValidHealth = (raw: Fields) => optional(raw, "checkFailure", isCheckFailure)
+  && optional(raw, "lastWarningAt", isDate) && optional(raw, "pendingNotices", isPendingNotices);
+
 export const isState = (raw: unknown): raw is State =>
   isFields(raw) && oneOf(["active", "done", "expired", "cancelled"])(raw.status) && isNumber(raw.ticks) && isNumber(raw.fires)
   && (raw.lastOutcome === null || oneOf(["match", "nomatch"])(raw.lastOutcome)) && (raw.pending === null || isPending(raw.pending))
-  && optional(raw, "checkFailure", isCheckFailure) && optional(raw, "pendingNotices", isPendingNotices)
+  && hasValidHealth(raw)
   && optional(raw, "awaiting", isAwaiting) && optional(raw, "deliveryLoss", isString)
   && (raw.lastFireAt === null || isString(raw.lastFireAt)) && (raw.lastSendError === null || isString(raw.lastSendError))
   && (raw.endedAt === null || isString(raw.endedAt)) && (raw.lastCheck === null || isLastCheck(raw.lastCheck));
@@ -652,6 +659,20 @@ const enqueueNotice = (state: State, mail: Mail, firedAt: string): State => {
   return { ...state, pendingNotices: [...kept, { firedAt, mail }] };
 };
 
+const WARNING_INTERVAL_MS = 24 * 60 * 60_000;
+
+const nextFailure = (previous: CheckFailure | undefined, kind: "crash" | "ssh", at: string): CheckFailure => {
+  const prior = previous?.crashes ?? (previous?.kind === "crash" ? Math.min(previous.count, 3) : 0);
+  const consecutive = kind === "crash" ? prior + 1 : 0;
+  return {
+    count: (previous?.count ?? 0) + 1,
+    crashes: prior === 3 ? 3 : consecutive,
+    kind: previous === undefined || previous.kind === kind ? kind : "mixed",
+    since: previous?.since ?? at,
+    told: previous?.told ?? false,
+  };
+};
+
 const checkHealth = (def: Definition, state: State, result: CheckResult, host: string, at: string): State => {
   const previous = state.checkFailure;
   const kind = failureKind(result, def);
@@ -663,12 +684,12 @@ const checkHealth = (def: Definition, state: State, result: CheckResult, host: s
       kind: "expired", notice: "recovered", summary: `Watch check recovered: ${def.label}`.slice(0, 280),
     }, at) : clear;
   }
-  // Switching between ssh and crashes restarts the threshold, not the incident.
-  const streak = previous?.kind === kind ? previous : undefined;
-  const failure: CheckFailure = { count: (streak?.count ?? 0) + 1, kind, since: streak?.since ?? at, told: previous?.told ?? false };
-  const due = kind === "crash" ? failure.count >= 3 : Date.parse(at) - Date.parse(failure.since) >= 86_400_000;
-  if (failure.told || !due) {return { ...state, checkFailure: failure };}
-  return enqueueNotice({ ...state, checkFailure: { ...failure, told: true } }, failureNotice(def, failure, result, host, at), at);
+  const failure = nextFailure(previous, kind, at);
+  const now = Date.parse(at);
+  const due = failure.crashes === 3 || now - Date.parse(failure.since) >= WARNING_INTERVAL_MS;
+  const cooling = state.lastWarningAt !== undefined && now - Date.parse(state.lastWarningAt) < WARNING_INTERVAL_MS;
+  if (failure.told || !due || cooling) {return { ...state, checkFailure: failure };}
+  return enqueueNotice({ ...state, checkFailure: { ...failure, told: true }, lastWarningAt: at }, failureNotice(def, failure, result, host, at), at);
 };
 
 /** After the check: should this tick mail, and with what? */
@@ -681,7 +702,6 @@ export const decide = (def: Definition, state: State, result: CheckResult | null
     ticks: state.ticks + 1,
   };
   const checked = def.fire === "success" && result !== null ? checkHealth(def, recorded, result, host, at) : recorded;
-  if (checked.checkFailure !== undefined) {return { mail: null, state: checked };}
   if (!matched) {return { mail: null, state: { ...checked, lastOutcome: "nomatch" } };}
   const dedupes = def.dedupe && def.fire !== "always" && def.condition !== undefined;
   if (dedupes && checked.lastOutcome === "match") {return { mail: null, state: checked };}
