@@ -23,7 +23,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   KILL_GRACE_SECONDS, LOOKUP_SECONDS, MAX_LOOKUPS, alarms, backoffMs, deliveries, deliveryReceipt, hasRoom, retryPlan, sendReceipt,
   NotAllowedError, PRIVILEGED, RefusedError, armRequestFrom, checkArgv, decide, define, delivered, endNotices, envFile, initialState, isDefinition, isState,
-  mayActAs, migrateState, noticeHandedOff, plan, queue, randomId, remaining, reserve, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
+  mayActAs, migrateState, noticeHandedOff, noticeLost, plan, queue, randomId, remaining, reserve, SEND_TIMEOUT_SECONDS, serviceUnit, settle, startBudgetSeconds, timerUnit, unitName,
 } from "./core.ts";
 import type { ArmRequest, Awaiting, CheckResult, Definition, Delivery, Mail, State } from "./core.ts";
 
@@ -531,7 +531,7 @@ const lookup = async ({ host, tick }: Context, item: Awaiting, delivery: Deliver
 
 const lostAlarm = async ({ host, def, tick }: Context, state: State, item: Awaiting, why: string) => {
   const error = `${item.key} fired ${item.firedAt}: ${why}; delivery unconfirmed`;
-  const next = item.mail.notice === undefined ? { ...state, deliveryLoss: error, lastSendError: error } : state;
+  const next = item.mail.notice === undefined ? { ...state, deliveryLoss: error, lastSendError: error } : noticeLost(state, item);
   await tick.record(next);
   await log(host, def.id, { delivery: item.key, error, event: "deliveryLimit", id: item.id, notice: item.mail.notice });
   return next;
@@ -666,6 +666,8 @@ const handoff = async (ctx: Context, after: State, delivery: Delivery, mail: Mai
   const result = await host.exec(sendArgv(host.bins.ratking, delivery, mail, def.owner), {
     env: cleanEnv(process.env), signal: tick.signal, timeoutMs: SEND_TIMEOUT_SECONDS * 1000,
   });
+  // A completed once watch can send its quiet recovery, but cannot retain retries.
+  if (after.status === "done") {return { ok: !sendFailed(result), state: after };}
   const state = await recordSend(ctx, after, {
     ambiguous: false, attempts: 0, deliverBy: firedAt, firedAt, id: null, key: delivery.key, mail, nextAttemptAt: 0,
   }, result);
@@ -674,9 +676,8 @@ const handoff = async (ctx: Context, after: State, delivery: Delivery, mail: Mai
 
 // Only spend leftover lookups and the replacement after alarms, and never
 // retry a stale warning before learning that the check has recovered.
-const deliverNotice = async (ctx: Context, state: State) => {
+const deliverNotice = async (ctx: Context, state: State, mail = state.pendingNotice) => {
   const { def, host, tick } = ctx;
-  const mail = state.pendingNotice;
   const notices = state.awaiting?.filter((item) => item.mail.notice !== undefined) ?? [];
   if (mail === undefined) {
     return await reconcileBatch(ctx, state, notices.slice(0, MAX_LOOKUPS - ctx.lookups));
@@ -713,9 +714,10 @@ const deliverPending = async (ctx: Context, start: State, includeNotice: boolean
     ({ state } = sent);
     if (!sent.ok) {ok = false;}
   }
-  if (includeNotice && start.pending?.mail.kind === "fire") {state = await deliverNotice(ctx, state);}
+  const notice = state.pendingNotice;
   state = settle(def, state, host.now());
   await tick.save(state);
+  if (includeNotice && start.pending?.mail.kind === "fire") {state = await deliverNotice(ctx, state, notice);}
   return { ok, state };
 };
 

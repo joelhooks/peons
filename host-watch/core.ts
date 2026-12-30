@@ -593,12 +593,23 @@ export const hasRoom = (def: Definition, state: State, mail: Mail) => {
   return used + deliveries(def, mail).length <= FIRE_SLOTS + (expiry ? 1 : 0);
 };
 
+// A lost warning reopens only its own outage. Keep the daily cooldown.
+export const noticeLost = (state: State, item: Awaiting): State => {
+  const failure = state.checkFailure;
+  if (item.mail.notice !== "failing" || failure === undefined || item.firedAt !== state.lastWarningAt
+    || Date.parse(item.firedAt) < Date.parse(failure.since)) {return state;}
+  return { ...state, checkFailure: { ...failure, told: false } };
+};
+
 // Only notices yield their slots. The saved reservation must also fit the old validator.
 export const reserve = (def: Definition, state: State, mail: Mail): State => {
   const waiting = state.awaiting ?? [];
   if (waiting.length + deliveries(def, mail).length <= FIRE_SLOTS) {return state;}
   const kept = alarms(state);
-  return kept.length === waiting.length ? state : { ...state, awaiting: kept };
+  if (kept.length === waiting.length) {return state;}
+  let next = state;
+  for (const item of waiting) {next = noticeLost(next, item);}
+  return { ...next, awaiting: kept };
 };
 
 export const endNotices = (state: State): State => ({

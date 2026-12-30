@@ -463,6 +463,28 @@ describe("check health", () => {
     expect(await read()).not.toHaveProperty("deliveryLoss");
   });
 
+  it("warns again on the next failing check after the outbox gives up", async () => {
+    const { f, read, runTick } = await setup();
+    f.checks.push(...Array.from({ length: 5 }, () => fail(141)));
+    await runTick(); await runTick(); await runTick(outboxSend());
+    f.clock.now += DAY_MS;
+    await runTick(lookupResult("failed"));
+    expect(await read()).toMatchObject({ checkFailure: { told: false }, lastWarningAt: new Date(T0).toISOString() });
+    await runTick();
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(flag(sendsIn(f)[1] ?? [], "--body")).toContain("5 times in a row");
+  });
+
+  it("saves the settled fire before an interrupted recovery send", async () => {
+    const { f, read, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(141), ok(), fail(1));
+    await runTick(); await runTick(); await runTick();
+    await expect(runTick(admitted, new Error("interrupted recovery"))).rejects.toThrow("interrupted recovery");
+    expect(await read()).toMatchObject({ fires: 1, lastOutcome: "match", pending: null });
+    await runTick();
+    expect(await read()).toMatchObject({ fires: 1, lastOutcome: "nomatch", ticks: 5 });
+  });
+
   it("evicts a queued warning rather than deferring a fire in the last slot", async () => {
     const { f, id, read, runTick } = await setup({ to: ["one"] });
     await fillSlots(f, id, FIRE_SLOTS - 1, "one");
