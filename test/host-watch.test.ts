@@ -10,7 +10,7 @@ import nodePath from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, showStatus, status } from "../host-watch/cli.ts";
+import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, showListing, showStatus, status } from "../host-watch/cli.ts";
 import type { Caller, Exec, ExecResult, Host, Lock } from "../host-watch/cli.ts";
 import {
   FIRE_SLOTS, MAX_LOOKUPS, NotAllowedError, RefusedError, armRequestFrom, backoffMs, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
@@ -346,6 +346,243 @@ const fillSlots = async (f: Fake, id: string, count: number, to: string) => {
 };
 
 const notice = "Automatic alarm from your own watch. No reply needed: a reply would go to peons/desk, not to you or the watch.";
+
+describe("check health", () => {
+  it("persists mixed crashes, wakes only the owner once, then fires before quiet recovery", async () => {
+    const { f, id, read, runTick } = await setup({ cc: ["copy"], kind: "once", quiet: true, to: ["target"] });
+    f.checks.push(fail(126), fail(192), fail(141, "broken pipe"), fail(127), ok());
+    await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(1);
+    const alert = sendsIn(f)[0] ?? [];
+    expect(route(alert)).toBe(`${def().relay}>${base.owner}`);
+    expect(flags(alert, "--cc")).toEqual([]);
+    expect(alert).not.toContain("--quiet");
+    expect(flag(alert, "--body")).toContain("Check exited 141. Output tail:\n```\nbroken pipe");
+    expect(await read()).toMatchObject({ fires: 0, lastFireAt: null, lastOutcome: "nomatch", status: "active" });
+    const shown = await status(f.host, id, OP);
+    for (const line of [showStatus(shown), showListing(await list(f.host, OP))]) {
+      expect(line).toContain(`check failing since ${new Date(T0).toISOString()}, 4 in a row`);
+    }
+    expect(shown.log.filter((line) => line.includes('"checked"') && line.includes('"checkFailure"'))).toHaveLength(4);
+    expect(await runTick()).toBe("fired");
+    expect(sendsIn(f).map((args) => flag(args, "--to"))).toEqual([base.owner, "target", base.owner]);
+    expect(sendsIn(f)[2]).toContain("--quiet");
+    expect(await read()).toMatchObject({ fires: 1, status: "done" });
+  });
+
+  it.each([1, 2, 3, 5, 20, 128, 193, 255])("exit %i breaks a streak and recovers only once", async (code) => {
+    const { f, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(code), fail(129), { ...ok(), code: null }, { ...ok(), timedOut: true }, fail(code), fail(code));
+    await runTick(); await runTick(); await runTick(); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    await runTick(); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("timed out after 60s");
+  });
+
+  it.each(["failure", "always"] as const)("leaves %s alone", async (fire) => {
+    const { f, runTick, read } = await setup({ fire });
+    f.checks.push(fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(fire === "failure" ? 1 : 3);
+    expect(await read()).not.toHaveProperty("checkFailure");
+  });
+
+  it("requires a whole uninterrupted day of ssh failures", async () => {
+    const { f, runTick } = await setup({ host: "remote" });
+    f.checks.push(fail(255), fail(2), fail(255), fail(255), fail(255), fail(255));
+    await runTick(); f.clock.now += DAY_MS; await runTick(); await runTick(); await runTick();
+    f.clock.now += DAY_MS - 1; await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    f.clock.now += 1; await runTick();
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("over ssh for a day");
+  });
+
+  it("fires again after a brief ssh outage", () => {
+    const online = tick(def({ condition: "c", host: "remote" }), [ok(), fail(255), ok()]);
+    expect(online.mailed).toEqual([true, false, true]);
+    expect(online.state.fires).toBe(2);
+  });
+
+  it("counts the entire mixed outage but requires consecutive crashes for an early wake", async () => {
+    const { f, runTick, read } = await setup({ host: "remote" });
+    const timeout = { ...ok(), timedOut: true };
+    f.checks.push(fail(255), timeout, fail(255), timeout, fail(255), timeout);
+    await runTick(); await runTick(); await runTick();
+    f.clock.now += DAY_MS - 1;
+    await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    f.clock.now += 1;
+    await runTick();
+    expect(await read()).toMatchObject({ checkFailure: { count: 6, since: new Date(T0).toISOString() } });
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain(`6 times in a row since ${new Date(T0).toISOString()}`);
+  });
+
+  it("wakes on the third consecutive crash inside a mixed outage", async () => {
+    const { f, runTick } = await setup({ host: "remote" });
+    f.checks.push(fail(126), fail(255), fail(141), fail(127), fail(141));
+    await runTick(); await runTick(); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(0);
+    await runTick();
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("5 times in a row");
+  });
+
+  it("limits wakes across restarts, skips untold recoveries and alerts when the day ends", async () => {
+    const { f, runTick, read } = await setup();
+    const crash = async () => {
+      f.checks.push(fail(141), fail(141), fail(141));
+      await runTick(); await runTick(); await runTick();
+    };
+    await crash();
+    f.checks.push(fail(1)); await runTick();
+    f.clock.now += DAY_MS - 1;
+    await crash();
+    f.checks.push(fail(1)); await runTick();
+    await crash();
+    expect(await read()).toMatchObject({ checkFailure: { count: 3, told: false } });
+    expect(sendsIn(f)).toHaveLength(2);
+    f.clock.now += 1;
+    f.checks.push(fail(141), fail(141)); await runTick(); await runTick();
+    expect(sendsIn(f)).toHaveLength(3);
+    expect(flag(sendsIn(f)[2] ?? [], "--body")).toContain("4 times in a row");
+  });
+
+  it("retries owner mail without recording a lost fire", async () => {
+    const { f, runTick, read } = await setup();
+    f.checks.push(ok(), fail(141), fail(141), fail(141), fail(141), ok());
+    await runTick(); await runTick(); await runTick(); await runTick(outboxSend());
+    const queued = await read();
+    expect(queued?.awaiting).toHaveLength(1);
+    await runTick(lookupResult("failed"), fail(3));
+    expect(flag(sendsIn(f)[2] ?? [], "--body")).toContain("first copy was dropped");
+    f.clock.now += DAY_MS;
+    await runTick();
+    expect(await read()).toMatchObject({ fires: 2, lastOutcome: "match", lastSendError: null });
+    expect(await read()).not.toHaveProperty("deliveryLoss");
+  });
+
+  it("warns again on the next failing check after the outbox gives up", async () => {
+    const { f, read, runTick } = await setup();
+    f.checks.push(...Array.from({ length: 5 }, () => fail(141)));
+    await runTick(); await runTick(); await runTick(outboxSend());
+    f.clock.now += DAY_MS;
+    await runTick(lookupResult("failed"));
+    expect(await read()).toMatchObject({ checkFailure: { told: false }, lastWarningAt: new Date(T0).toISOString() });
+    await runTick();
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(flag(sendsIn(f)[1] ?? [], "--body")).toContain("5 times in a row");
+  });
+
+  it("saves the settled fire before an interrupted recovery send", async () => {
+    const { f, read, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(141), ok(), fail(1));
+    await runTick(); await runTick(); await runTick();
+    await expect(runTick(admitted, new Error("interrupted recovery"))).rejects.toThrow("interrupted recovery");
+    expect(await read()).toMatchObject({ fires: 1, lastOutcome: "match", pending: null });
+    await runTick();
+    expect(await read()).toMatchObject({ fires: 1, lastOutcome: "nomatch", ticks: 5 });
+  });
+
+  it("evicts a queued warning rather than deferring a fire in the last slot", async () => {
+    const { f, id, read, runTick } = await setup({ to: ["one"] });
+    await fillSlots(f, id, FIRE_SLOTS - 1, "one");
+    f.checks.push(fail(141), fail(141), fail(141), ok());
+    await runTick(); await runTick(); await runTick(...queuedBatch(8), outboxSend("warning"));
+    expect(await runTick(...queuedBatch(1), outboxSend("real"))).toBe("fired");
+    const state = await read();
+    expect(state?.awaiting).toHaveLength(FIRE_SLOTS);
+    expect(state?.awaiting?.every((item) => item.mail.kind === "fire")).toBe(true);
+    expect(flag(sendsIn(f)[1] ?? [], "--to")).toBe("one");
+    const shown = await status(f.host, id, OP);
+    expect(showStatus(shown)).toContain("noticeDropped");
+    expect(showStatus(shown)).toContain("recovered notice pending");
+  });
+
+  it("settles once immediately even with queued warning and recovery", async () => {
+    const { f, runTick, read } = await setup({ kind: "once" });
+    f.checks.push(fail(141), fail(141), fail(141), ok());
+    await runTick(); await runTick(); await runTick(outboxSend());
+    expect(await runTick(admitted, outboxSend("quiet"))).toBe("fired");
+    expect(await read()).toMatchObject({ awaiting: [], fires: 1, lastFireAt: new Date(T0).toISOString(), status: "done" });
+  });
+
+  it("drops an unsent warning on an answer without a stale wake or recovery", async () => {
+    const { f, id, runTick } = await setup({ to: ["one"] });
+    await fillSlots(f, id, FIRE_SLOTS, "one");
+    f.checks.push(fail(141), fail(141), fail(141), fail(1));
+    await runTick(); await runTick(); await runTick();
+    expect(showStatus(await status(f.host, id, OP))).toContain("failing notice pending");
+    await runTick(lookupResult("delivered", "0"), ...queuedBatch(1).slice(0, 3));
+    expect(sendsIn(f)).toHaveLength(0);
+    expect(showStatus(await status(f.host, id, OP))).not.toContain("notice pending");
+  });
+
+  it("does not send a recovery when the warning handoff definitely failed", async () => {
+    const { f, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(141), fail(1));
+    await runTick(); await runTick(); await runTick(fail(3)); await runTick();
+    expect(sendsIn(f)).toHaveLength(1);
+  });
+
+  it("retries the fire before an earlier failed notice", async () => {
+    const { f, id, runTick, read } = await setup({ to: ["one"] });
+    f.checks.push(fail(141), fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick(fail(3));
+    const saved = await read();
+    const noticeRetry = saved?.awaiting?.[0];
+    const alarm = { ...noticeRetry, key: `${base.owner}>one`, mail: { body: "alarm", kind: "fire", summary: "alarm" } };
+    await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...saved, awaiting: [noticeRetry, alarm] }));
+    await runTick();
+    expect(sendsIn(f).map((args) => flag(args, "--to"))).toEqual([base.owner, "one"]);
+  });
+
+  it("drops waiting notices at expiry and hides the inactive streak", async () => {
+    const { f, id, runTick, read } = await setup({ timeoutSeconds: 60 });
+    f.checks.push(fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick(outboxSend());
+    f.clock.now += 60_000;
+    expect(await runTick()).toBe("expired");
+    expect(await read()).toMatchObject({ awaiting: [], status: "expired" });
+    expect(showStatus(await status(f.host, id, OP))).not.toContain("check failing since");
+  });
+
+  it("labels stuck notices separately and clears them on cancellation", async () => {
+    const { f, id, read, runTick } = await setup();
+    f.checks.push(fail(141), fail(141), fail(141));
+    await runTick(); await runTick(); await runTick(fail(3));
+    expect(showStatus(await status(f.host, id, OP))).toContain("notice stuck since");
+    await cancel(f.host, id, OP);
+    expect(showStatus(await status(f.host, id, OP))).not.toContain("check failing since");
+    expect(await read()).toMatchObject({ awaiting: [], status: "cancelled" });
+  });
+
+  it("gives the final slot to a real fire and saves recovery until room returns", async () => {
+    const { f, id, read, runTick } = await setup({ kind: "once", to: ["one"] });
+    await fillSlots(f, id, FIRE_SLOTS - 1, "one");
+    f.checks.push(fail(141), fail(141), fail(141), ok());
+    await runTick(); await runTick(); await runTick(...queuedBatch(8), admitted);
+    expect(sendsIn(f)).toHaveLength(1);
+    await runTick(...queuedBatch(1), outboxSend());
+    expect(sendsIn(f)).toHaveLength(2);
+    expect(flag(sendsIn(f)[1] ?? [], "--to")).toBe("one");
+    const full = await read();
+    expect(full?.awaiting).toHaveLength(FIRE_SLOTS);
+    const next = full?.awaiting?.[0]?.id;
+    await runTick(lookupResult("delivered", next ?? ""), ...queuedBatch(0).slice(1), admitted);
+    expect(sendsIn(f)[2]).toContain("--quiet");
+  });
+
+  it("saves a missing cwd warning before handoff and resumes after interruption", async () => {
+    const { f, runTick, read } = await setup({ cwd: nodePath.join(await tempDir(), "missing") });
+    await runTick(); await runTick();
+    await expect(runTick(new Error("interrupted"))).rejects.toThrow("interrupted");
+    expect(JSON.stringify(await read())).toContain("does not exist");
+    await runTick();
+    expect(sendsIn(f)).toHaveLength(2);
+  });
+});
 
 describe("stuck sends", () => {
   it("retries exit 3 next tick, checks through backoff and distinguishes a second incident", async () => {
@@ -1177,6 +1414,22 @@ const mails = async (sent: string) => {
 describe("cli end to end", () => {
   const cli = nodePath.resolve("host-watch/cli.ts");
   const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive([process.execPath, cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+
+  it("runs real pipefail checks across runner restarts without systemd", async () => {
+    const { env, sent } = await cliSetup();
+    const id = "hw-pipe";
+    const request = { ...base, condition: "set -o pipefail; yes | head -n 1", id };
+    const armed = await runCli(["arm", "--request", JSON.stringify(request)], operator(env));
+    expect(armed.code).toBe(0);
+    const check = async () => {
+      const result = await runCli(["run", id], env);
+      expect(result.code).toBe(0);
+    };
+    await check(); await check(); await check(); await check();
+    const sentMail = await mails(sent);
+    expect(sentMail).toHaveLength(1);
+    expect(sentMail[0]).toContain("Check exited 141.");
+  });
 
   it("runs through a symlink to a checkout with spaces, from elsewhere, and refuses old or missing Node", async () => {
     const { env } = await cliSetup();
