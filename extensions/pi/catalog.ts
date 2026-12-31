@@ -18,7 +18,7 @@ import { loadTemplate } from "../../src/think-template.ts";
 import type { LoadedTemplate } from "../../src/think-template.ts";
 
 // Older sessions strictly decode the shared catalog.json. Keep retirement policy with the reader.
-const successors = new Map([
+export const successors: ReadonlyMap<string, string> = new Map([
   ["change-review@1", "change-review@3"],
   ["change-review@2", "change-review@3"],
   ["investigation@1", "investigation@2"],
@@ -56,7 +56,13 @@ export const templateDigest = (node: TemplateNode) => {
   return sha256(canonical(inputs));
 };
 
-const read = (path: string) => Effect.tryPromise({ catch: () => `${path} is unreadable`, try: async () => await readFile(path) });
+const read = (path: string, name = path) => Effect.tryPromise({
+  catch: (error) => {
+    const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
+    return code === undefined ? `${name} is unreadable` : `${name} is unreadable (${code})`;
+  },
+  try: async () => await readFile(path),
+});
 const list = (path: string) => Effect.tryPromise({ catch: () => `${path} is unreadable`, try: async () => await readdir(path) }).pipe(Effect.orElseSucceed((): string[] => []));
 
 const reason = (error: unknown) => {
@@ -89,8 +95,7 @@ const drift = (entry: CatalogEntry, loaded: LoadedTemplate) => {
 };
 
 const decodeFile = <S extends Schema.Top & { readonly DecodingServices: never }>(root: string, name: string, schema: S) =>
-  read(nodePath.join(root, name)).pipe(
-    Effect.mapError(() => `${name} is unreadable`),
+  read(nodePath.join(root, name), name).pipe(
     Effect.flatMap((raw) => {
       const decoded = Schema.decodeResult(Schema.fromJsonString(schema), { errors: "all", onExcessProperty: "error" })(raw.toString("utf-8"));
       return Result.isFailure(decoded) ? Effect.fail(`${name} does not decode: ${issuesOf(decoded.failure)}`) : Effect.succeed<S["Type"]>(decoded.success);

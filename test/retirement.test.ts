@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { expect, it } from "vitest";
 
-import { loadCatalog } from "../extensions/pi/catalog.ts";
+import { loadCatalog, successors } from "../extensions/pi/catalog.ts";
 import { HostFailure } from "../extensions/pi/host.ts";
 import { makeTools } from "../extensions/pi/tools.ts";
 import { canonical, decodeSubmission, mischiefRunId, nameOf, sha256, thinkNames } from "../src/compile.ts";
@@ -11,8 +11,10 @@ import { DESK, ROOT, fakeHost, memoryFiles, run } from "./support.ts";
 const catalog = await Effect.runPromise(loadCatalog(ROOT));
 it("every retired template names a runnable successor", () => {
   const runnable = thinkNames(catalog.think);
-  for (const { spec, replacedBy } of catalog.think) {
-    if (replacedBy !== undefined) {expect(runnable, nameOf(spec.template, spec.version)).toContain(replacedBy);}
+  const loaded = catalog.think.map(({ spec }) => nameOf(spec.template, spec.version));
+  for (const [retired, successor] of successors) {
+    expect(loaded).toContain(retired);
+    expect(runnable, retired).toContain(successor);
   }
 });
 
@@ -64,6 +66,7 @@ it("inspects a retired explicit ID once and never submits or masks host failure"
   const missing = await run(tools.peon_run(job));
   expect(missing.isError).toBe(true);
   expect(missing.text).toContain('peon: "change-review@3"');
+  expect(missing.text).toContain("see extensions/pi/catalog.ts");
   expect(fake.calls.inspect).toEqual([mischiefRunId(DESK, runId)]);
   expect(fake.calls.submit).toEqual([]);
   const offline = makeTools({ ...deps, host: Effect.succeed({ ...fake.host, inspect: () => Effect.fail(new HostFailure({ message: "offline" })) }) });

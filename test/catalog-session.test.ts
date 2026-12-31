@@ -88,8 +88,12 @@ it("reports the file and bounded reason to a waiting call, then retries", async 
   expect(await call()).toMatchObject({ isError: false });
 });
 
+const missing = catalog.loadCatalog(new URL("missing-catalog", import.meta.url).pathname);
+it("names an unreadable file and its error code without the checkout path", async () => {
+  expect(await Effect.runPromise(Effect.flip(missing))).toBe("routing.json is unreadable (ENOENT)");
+});
+
 it("survives a broken file even when nobody awaits startup, then reads the repair", async () => {
-  const missing = catalog.loadCatalog(new URL("missing-catalog", import.meta.url).pathname);
   const finished = Promise.withResolvers<boolean>();
   const load = vi.spyOn(catalog, "loadCatalog").mockReturnValueOnce(missing.pipe(Effect.ensuring(Effect.sync(() => {finished.resolve(true);}))));
   const call = start();
