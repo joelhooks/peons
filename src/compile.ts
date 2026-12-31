@@ -169,7 +169,7 @@ const pinnedModelRefusal = (loaded: TemplateModel, resolved: Resolved | null, { 
   const named = nameOf(spec.template, spec.version);
   if (loaded.replacedBy !== undefined) {
     const field = tool === "workflow_define" ? "template" : "peon";
-    return prompt({ accepted: loaded.replacedBy, debug: "see catalog.json", did: `called ${tool} with ${named}`, fix: `repeat ${tool} with ${field}: "${loaded.replacedBy}"`, tag: "TemplateRetired", why: `${named} is retired and cannot start new runs` });
+    return prompt({ accepted: loaded.replacedBy, debug: "see extensions/pi/catalog.ts", did: `called ${tool} with ${named}`, fix: `repeat ${tool} with ${field}: "${loaded.replacedBy}"`, tag: "TemplateRetired", why: `${named} is retired and cannot start new runs` });
   }
   if (isDeepSeek(gatewayAlias(spec.profile.model))) {
     return modelRefused(tool, `template ${named} (kind ${spec.kind}) pins ${spec.profile.model}; DeepSeek only runs read-only gathering profiles, not templates`, "a template pinned to a non-DeepSeek model", `call ${tool} with a template pinned to a non-DeepSeek model, or use a read-only profile with docs to gather evidence`);

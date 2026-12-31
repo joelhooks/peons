@@ -17,6 +17,13 @@ import { Pending, TemplateNode, frozen } from "../../src/template-node.ts";
 import { loadTemplate } from "../../src/think-template.ts";
 import type { LoadedTemplate } from "../../src/think-template.ts";
 
+// Older sessions strictly decode the shared catalog.json. Keep retirement policy with the reader.
+export const successors: ReadonlyMap<string, string> = new Map([
+  ["change-review@1", "change-review@3"],
+  ["change-review@2", "change-review@3"],
+  ["investigation@1", "investigation@2"],
+]);
+
 const isPending = Schema.is(Pending);
 
 // A template directory with no catalog entry: listed by name, version, digest and profile.
@@ -49,7 +56,13 @@ export const templateDigest = (node: TemplateNode) => {
   return sha256(canonical(inputs));
 };
 
-const read = (path: string) => Effect.tryPromise({ catch: () => `${path} is unreadable`, try: async () => await readFile(path) });
+const read = (path: string, name = path) => Effect.tryPromise({
+  catch: (error) => {
+    const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined;
+    return code === undefined ? `${name} is unreadable` : `${name} is unreadable (${code})`;
+  },
+  try: async () => await readFile(path),
+});
 const list = (path: string) => Effect.tryPromise({ catch: () => `${path} is unreadable`, try: async () => await readdir(path) }).pipe(Effect.orElseSucceed((): string[] => []));
 
 const reason = (error: unknown) => {
@@ -82,7 +95,7 @@ const drift = (entry: CatalogEntry, loaded: LoadedTemplate) => {
 };
 
 const decodeFile = <S extends Schema.Top & { readonly DecodingServices: never }>(root: string, name: string, schema: S) =>
-  read(nodePath.join(root, name)).pipe(
+  read(nodePath.join(root, name), name).pipe(
     Effect.flatMap((raw) => {
       const decoded = Schema.decodeResult(Schema.fromJsonString(schema), { errors: "all", onExcessProperty: "error" })(raw.toString("utf-8"));
       return Result.isFailure(decoded) ? Effect.fail(`${name} does not decode: ${issuesOf(decoded.failure)}`) : Effect.succeed<S["Type"]>(decoded.success);
@@ -107,7 +120,8 @@ export const loadCatalog = (root: string): Effect.Effect<Catalog, string> =>
       const loaded = yield* Effect.result(loadThink(dir));
       if (Result.isFailure(loaded)) {problems.push(loaded.failure);}
       else {
-        think.push({ ...loaded.success, ...(entry.requires === undefined ? {} : { catalogRequires: entry.requires }), ...(entry.replacedBy === undefined ? {} : { replacedBy: entry.replacedBy }) });
+        const replacedBy = successors.get(nameOf(entry.template, entry.version));
+        think.push({ ...loaded.success, ...(entry.requires === undefined ? {} : { catalogRequires: entry.requires }), ...(replacedBy === undefined ? {} : { replacedBy }) });
         problems.push(...drift(entry, loaded.success));
       }
     }
