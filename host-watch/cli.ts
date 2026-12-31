@@ -16,7 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import nodePath from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -62,6 +62,7 @@ export interface Host {
   /** PATH for checks and sends under systemd: mise shims first. */
   readonly path: string;
   readonly hostname: string;
+  readonly username: string;
   readonly now: () => number;
   readonly exec: Exec;
   readonly lock: Lock;
@@ -240,6 +241,8 @@ export const cleanEnv = (env: NodeJS.ProcessEnv, extra: Record<string, string> =
 };
 
 // ---------- files ----------
+
+export const shortHostname = (host: Host) => host.hostname.split(".")[0] ?? "localhost";
 
 const dirOf = (host: Host, id: string) => nodePath.join(host.root, id);
 const lockFile = (host: Host, id: string) => nodePath.join(dirOf(host, id), "lock");
@@ -725,19 +728,21 @@ const deliverPending = async (ctx: Context, start: State, includeNotice: boolean
 
 const comparable = (def: Definition) => ({ ...def, createdAt: "", expiresAt: def.expiresAt === undefined ? "" : "set" });
 
-export interface Armed { readonly definition: Definition; readonly created: boolean; readonly runner: string }
+export interface Armed { readonly definition: Definition; readonly created: boolean; readonly runner: string; readonly localNote?: string | undefined }
 
 export const arm = async (host: Host, request: ArmRequest, caller: Caller): Promise<Armed> => {
   authorize(caller, request.owner, "arm a watch");
   authorizeCc(caller, request.cc);
-  const def = define(request, host.now(), randomId(randomBytes(8)));
+  const def = define(request, host.now(), randomId(randomBytes(8)), host);
+  const localNote = request.host !== undefined && def.host === undefined
+    ? "The host is this machine. The check runs locally without ssh." : undefined;
   checkArgv(def, host.bins);
   const dir = dirOf(host, def.id);
   const existing = await loadDefinition(host, def.id);
   if (existing !== null) {
     const state = await loadState(host, def.id);
     if (state?.status === "active" && JSON.stringify(comparable(existing)) === JSON.stringify(comparable(def))) {
-      return { created: false, definition: existing, runner: "" };
+      return { created: false, definition: existing, localNote, runner: "" };
     }
     throw new RefusedError(`id ${def.id} already names a ${state?.status ?? "broken"} watch with a different definition`, "pick another id, or omit id for a fresh one");
   }
@@ -766,7 +771,7 @@ export const arm = async (host: Host, request: ArmRequest, caller: Caller): Prom
   await log(host, def.id, { event: "armed", runner: cli });
   // Housekeeping after the arm's own work is done; bounded, and it can never fail the arm.
   await sweepOrphanServices(host).catch(() => null);
-  return { created: true, definition: def, runner: cli };
+  return { created: true, definition: def, localNote, runner: cli };
 };
 
 // ---------- run one tick ----------
@@ -797,7 +802,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
   let deliveredThisTick = false;
   for (let step = 0; step < 6; step += 1) {
     tick.stopIfAborted();
-    const next = plan(def, state, host.now(), host.hostname);
+    const next = plan(def, state, host.now(), shortHostname(host));
     if (next.kind === "wait") {return "awaiting";}
     if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id, { fromOwnTick: true }); return deliveredThisTick ? finished(state) : "stopped";}
     if (next.kind === "deliver") {
@@ -819,7 +824,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     const result = await runCheck(host, def, tick.signal);
     // A check killed by our own shutdown or a lost lock is not an outcome.
     tick.stopIfAborted();
-    const decided = decide(def, state, result, host.hostname, host.now());
+    const decided = decide(def, state, result, shortHostname(host), host.now());
     if (decided.mail !== null && !hasRoom(def, decided.state, decided.mail)) {
       const error = "awaiting limit reached; fire deferred until a matching check has room";
       await tick.save({ ...decided.state, lastSendError: error });
@@ -963,9 +968,9 @@ export const status = async (host: Host, id: string, caller: Caller) => {
 
 const schedule = (def: Definition) => def.onCalendar === undefined ? `every ${def.intervalSeconds ?? "?"}s` : `at ${def.onCalendar}`;
 const quietLabel = (def: Definition) => def.quiet ? " · quiet: doesn't wake the recipient" : "";
-export const showArmDelivery = (def: Definition) => {
+export const showArmDelivery = ({ definition: def, localNote }: Armed) => {
   const warn = def.quiet && (def.fire === "failure" || def.to.includes(def.owner));
-  return quietLabel(def) + (warn ? "\nWarning: mail waits until the recipient's next turn; drop quiet if the desk has to act." : "");
+  return quietLabel(def) + (localNote === undefined ? "" : `\n${localNote}`) + (warn ? "\nWarning: mail waits until the recipient's next turn; drop quiet if the desk has to act." : "");
 };
 export const showEntry = ({ definition: def, state }: Entry) =>
   `${def.id} · ${state.status} · ${def.kind}/${def.fire} · ${schedule(def)} · ${def.label} · owner ${def.owner}${def.to.includes(def.owner) ? ` (self-mail signed by ${def.relay})` : ""} · to: ${def.to.join(", ")}${quietLabel(def)}${def.cc.length > 0 ? ` · cc: ${def.cc.join(", ")}` : ""}${def.host === undefined ? "" : ` · on ${def.host}`} · fired ${state.fires}${state.status !== "active" || state.checkFailure === undefined ? "" : ` · check failing since ${state.checkFailure.since}, ${state.checkFailure.count} in a row`}${def.expiresAt === undefined ? "" : ` · expires ${def.expiresAt}`}`;
@@ -1026,7 +1031,7 @@ export const liveHost = (env: NodeJS.ProcessEnv = process.env): Host => {
       systemctl: env.HOSTWATCH_SYSTEMCTL ?? which("systemctl", ["/usr/bin"], env),
     },
     exec: execLive,
-    hostname: hostname().split(".")[0] ?? "localhost",
+    hostname: hostname(),
     installBase: env.HOSTWATCH_INSTALL_BASE ?? nodePath.join(home, ".local", "share", "host-watch"),
     lock: flockLock(env.HOSTWATCH_FLOCK ?? which("flock", ["/usr/bin"], env)),
     now: Date.now,
@@ -1035,6 +1040,7 @@ export const liveHost = (env: NodeJS.ProcessEnv = process.env): Host => {
     sourceDir: import.meta.dirname,
     tmpDir: nodePath.join(home, ".cache", "host-watch", "tmp"),
     unitDir: env.HOSTWATCH_UNIT_DIR ?? nodePath.join(env.XDG_CONFIG_HOME ?? nodePath.join(home, ".config"), "systemd", "user"),
+    username: userInfo().username,
   };
 };
 
@@ -1076,7 +1082,7 @@ const armCommand = async (host: Host, args: readonly string[], env: NodeJS.Proce
   if (request === undefined && (args.includes("--request") || process.stdin.isTTY)) {throw badRequest();}
   const parsed = parseArmInput(request ?? await readStdin());
   const armed = await arm(host, armRequestFrom(parsed), caller);
-  print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed.definition)}`);
+  print(armed, `${armed.created ? "Armed" : "Already armed"} ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed)}`);
 };
 
 const runCommand = async (host: Host, id: string, print: Print) => {

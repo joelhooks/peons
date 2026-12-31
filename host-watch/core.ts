@@ -223,19 +223,36 @@ const recipients = (request: ArmRequest) => {
   return { cc, relay, to };
 };
 
-const check = (request: ArmRequest) => {
+interface LocalIdentity { readonly hostname: string; readonly username: string }
+
+const isLocal = (destination: string, local: LocalIdentity) => {
+  const at = destination.lastIndexOf("@");
+  if (at !== -1 && destination.slice(0, at) !== local.username) {return false;}
+  const name = destination.slice(at + 1).toLowerCase();
+  const full = local.hostname.toLowerCase();
+  return ["localhost", "127.0.0.1", "::1", full, full.split(".")[0]].includes(name);
+};
+
+const remoteHost = (host: string | undefined, local?: LocalIdentity) => {
+  // Resolve local destinations first: older runners cannot read ::1 in a saved definition.
+  const remote = host !== undefined && local !== undefined && isLocal(host, local) ? undefined : host;
+  if (remote !== undefined && (!HOST.test(remote) || remote.startsWith("-"))) {refuse(`host "${remote}" is not an ssh destination`, "pass a host alias or user@host");}
+  return remote;
+};
+
+const check = (request: ArmRequest, local?: LocalIdentity) => {
   const condition = request.condition?.trim();
   if (condition === "") {refuse("condition is empty", "omit condition for a plain cadence, or pass a shell command");}
   const { host } = request;
-  if (host !== undefined && (!HOST.test(host) || host.startsWith("-"))) {refuse(`host "${host}" is not an ssh destination`, "pass a host alias or user@host");}
+  const remote = remoteHost(host, local);
   if (host !== undefined && condition === undefined) {refuse("host given without a condition", "add a condition, or drop host");}
-  if (host !== undefined && request.cwd !== undefined) {refuse("cwd does not apply to a remote check", "drop cwd and cd inside the condition");}
+  if (remote !== undefined && request.cwd !== undefined) {refuse("cwd does not apply to a remote check", "drop cwd and cd inside the condition");}
   if (request.cwd !== undefined && !request.cwd.startsWith("/")) {refuse("cwd must be an absolute path", "pass an absolute cwd");}
   const fire = request.fire ?? "success";
   if (!FIRES.includes(fire)) {refuse(`fire "${fire}" is not one of ${FIRES.join(", ")}`, "pass fire: success, failure or always");}
   const checkTimeoutSeconds = positiveInt(request.checkTimeoutSeconds, "checkTimeoutSeconds") ?? 60;
   if (checkTimeoutSeconds > 3600) {refuse("checkTimeoutSeconds is over an hour", "keep a check under 3600 seconds");}
-  return { checkTimeoutSeconds, condition, fire, host };
+  return { checkTimeoutSeconds, condition, fire, host: remote };
 };
 
 // ---------- schedule ----------
@@ -374,11 +391,11 @@ const words = (request: ArmRequest, id: string) => {
 };
 
 /** Turn an arm request into a stored definition, or throw RefusedError with the next call. */
-export const define = (request: ArmRequest, now: number, fallbackId: string): Definition => {
+export const define = (request: ArmRequest, now: number, fallbackId: string, local?: LocalIdentity): Definition => {
   const id = request.id ?? fallbackId;
   if (!ID.test(id)) {refuse(`id "${id}" must match ${ID.source}`, "pick a lowercase id of 3–48 characters, or omit it");}
   scanned(request);
-  const { condition, host, ...checked } = check(request);
+  const { condition, host, ...checked } = check(request, local);
   return {
     ...recipients(request), ...checked, ...schedule(request, now), ...words(request, id),
     createdAt: new Date(now).toISOString(),
@@ -662,17 +679,29 @@ export const plan = (def: Definition, state: State, now: number, host: string): 
   return { kind: "check" };
 };
 
-const failureKind = ({ exitCode, timedOut }: CheckResult, def: Definition) => {
+// Keep the cause transient: installed runners share the same crash counter and state format.
+const SSH_REFUSAL = /^\S+@[^\s@]+: Permission denied \([^\r\n()]+\)\.$/mu;
+const HOST_KEY_FAILED = /^Host key verification failed\.$/mu;
+
+const failureKind = ({ exitCode, timedOut, output }: CheckResult, def: Definition) => {
   if (timedOut || exitCode === null || exitCode === 126 || exitCode === 127 || (exitCode >= 129 && exitCode <= 192)) {return "crash";}
-  return exitCode === 255 && def.host !== undefined ? "ssh" : undefined;
+  const remoteFailure = exitCode === 255 && def.host !== undefined;
+  if (remoteFailure && (HOST_KEY_FAILED.test(output) || SSH_REFUSAL.test(output))) {return "refused";}
+  return remoteFailure ? "ssh" : undefined;
 };
 
-const failureNotice = (def: Definition, failure: CheckFailure, result: CheckResult, host: string, at: string): Mail => ({
+const failureAdvice = (refused: boolean, output: string) => {
+  if (!refused) {return "Run the condition by hand. If it needs fixing, cancel this watch and arm it again with the fixed condition.";}
+  if (HOST_KEY_FAILED.test(output)) {return "ssh doesn't know this machine's key, or it has changed. Find out why before accepting it.";}
+  return "ssh refused the sign-in. Check the host name, leave host out for this machine, or have the key added.";
+};
+
+const failureNotice = (def: Definition, failure: CheckFailure, result: CheckResult, host: string, at: string, refused: boolean): Mail => ({
   body: [
     `${def.label}: the check has been failing instead of answering. It has failed ${failure.count} times in a row since ${failure.since}.`,
     ...(failure.kind === "ssh" ? ["The host hasn't answered over ssh for a day. That may be fine if this watch is waiting for that machine."] : []),
     checkEvidence(result, def),
-    "Run the condition by hand. If it needs fixing, cancel this watch and arm it again with the fixed condition.",
+    failureAdvice(refused, result.output),
     footer(def, host, at),
   ].join("\n\n"),
   kind: "expired", notice: "failing", summary: `Watch check failing: ${def.label}`.slice(0, 280),
@@ -715,12 +744,12 @@ const checkHealth = (def: Definition, state: State, result: CheckResult, host: s
       kind: "expired", notice: "recovered", summary: `Watch check recovered: ${def.label}`.slice(0, 280),
     } };
   }
-  const failure = nextFailure(previous, kind, at);
+  const failure = nextFailure(previous, kind === "refused" ? "crash" : kind, at);
   const now = Date.parse(at);
   const due = failure.crashes === 3 || now - Date.parse(failure.since) >= WARNING_INTERVAL_MS;
   const cooling = state.lastWarningAt !== undefined && now - Date.parse(state.lastWarningAt) < WARNING_INTERVAL_MS;
   if (failure.told || !due || cooling) {return { ...state, checkFailure: failure };}
-  return { ...state, checkFailure: failure, pendingNotice: failureNotice(def, failure, result, host, at) };
+  return { ...state, checkFailure: failure, pendingNotice: failureNotice(def, failure, result, host, at, kind === "refused") };
 };
 
 /** After the check: should this tick mail, and with what? */
