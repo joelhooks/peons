@@ -161,9 +161,9 @@ export const makeHostWatchTool = ({ cwd, host, self, until }: HostWatchDeps) => 
     }[migration];
     const asked = Math.ceil(live.receipt.intervalMs / 1000);
     const rounded = request.intervalSeconds === asked ? "" : `\nIts ${asked}s interval runs every ${request.intervalSeconds ?? 0}s here (calendar timers repeat evenly within an hour or a day).`;
-    return ok({ ...armed, fromUntil: input.fromUntil, migration }, `Armed host watch ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed.definition)}\n${receipt}${rounded}`);
+    return ok({ ...armed, fromUntil: input.fromUntil, migration }, `Armed host watch ${armed.definition.id} · ${armed.definition.label}${showArmDelivery(armed)}\n${receipt}${rounded}`);
   }
   const { action: _action, ...request } = input;
   const armed = yield* attempt("armed a host watch", async () => await arm(host, { ...request, owner }, caller));
-  return ok(armed, `${armed.created ? "Armed" : "Already armed"} host watch ${armed.definition.id} · ${armed.definition.label}. It runs from a systemd user timer on ${host.hostname}; inspect with host_watch({ action: "status", id: "${armed.definition.id}" }).${showArmDelivery(armed.definition)}`);
+  return ok(armed, `${armed.created ? "Armed" : "Already armed"} host watch ${armed.definition.id} · ${armed.definition.label}. It runs from a systemd user timer on ${host.hostname}; inspect with host_watch({ action: "status", id: "${armed.definition.id}" }).${showArmDelivery(armed)}`);
 }).pipe(Effect.catchTags({ Prompt: (refused) => Effect.succeed<ToolOutput>({ data: { tag: refused.tag }, isError: true, text: refused.message }) }));
