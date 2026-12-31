@@ -1,6 +1,6 @@
 // peons for Pi: run a peon in one call, or build a workflow from peon steps, on a Mischief host.
 // The TypeBox parameters only describe the tools to the model; tools.ts decodes every argument with
-// Effect Schema. Nothing starts at load: the catalog loads on first use, and the live host leases
+// Effect Schema. Snapshot the catalog at startup. The live host still leases
 // the desk identity on the first call that needs it.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -238,7 +238,14 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
 };
 
 export default function peons(pi: ExtensionAPI) {
-  let catalog: Promise<Catalog> | null = null;
+  // Share the in-flight read. Exit captures failures even if no tool ever awaits startup.
+  let catalog: Promise<Exit.Exit<Catalog, string>> | undefined;
+  const readCatalog = async () => {
+    const exit = await Effect.runPromiseExit(Effect.suspend(() => loadCatalog(ROOT)));
+    if (Exit.isFailure(exit)) {catalog = undefined;}
+    return exit;
+  };
+  catalog = readCatalog();
   // Files what breaks in peon runs as this desk. Optional: without the CLI, nothing changes.
   const reporter = makeReporter({ env: process.env });
   const connect = makeLiveConnection({ fetch, signerFor: leasedSigner, success: reporter.success });
@@ -252,8 +259,19 @@ export default function peons(pi: ExtensionAPI) {
   const liveOptions = (tool: string) => connection(tool).pipe(Effect.map(({ options }) => options));
   const tools = (cwd: string, tool: string) =>
     Effect.gen(function* toolsGen() {
-      catalog ??= Effect.runPromise(loadCatalog(ROOT));
-      const loaded = yield* Effect.tryPromise({ catch: () => prompt({ accepted: "a peons checkout whose pnpm test passes", debug: DEBUG, did: "loaded the peons catalog", fix: "run pnpm test in joelhooks/peons, fix what fails, then /reload", tag: "CatalogUnreadable", why: "routing.json, catalog.json or templates/ did not decode" }), try: async () => await (catalog ?? Promise.reject(new Error("unloaded"))) });
+      catalog ??= readCatalog();
+      const snapshot = catalog;
+      const loaded = yield* Effect.promise(async () => await snapshot).pipe(
+        Effect.flatten,
+        Effect.mapError((why) => prompt({
+          accepted: "a readable peons catalog",
+          debug: DEBUG,
+          did: "loaded the peons catalog",
+          fix: "this session's peon tools may be older than the installed files. Try /reload or start a new session. Contributors: run pnpm test in joelhooks/peons",
+          tag: "CatalogUnreadable",
+          why: why.length > 240 ? `${why.slice(0, 239)}…` : why,
+        })),
+      );
       const config = tool === "peon_run" || tool === "peon_swarm" ? yield* fleetConfig : undefined;
       const hostEffect = connection(tool, config).pipe(Effect.map(({ host }) => host));
       return makeTools({ catalog: loaded, checkout: process.env.PEONS_CHECKOUT === "on", cwd, desk: deskName(process.env), files, host: hostEffect, peonTools: config?.researchTools ?? "off", reporter });

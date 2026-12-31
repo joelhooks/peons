@@ -4,11 +4,18 @@ import { expect, it } from "vitest";
 import { loadCatalog } from "../extensions/pi/catalog.ts";
 import { HostFailure } from "../extensions/pi/host.ts";
 import { makeTools } from "../extensions/pi/tools.ts";
-import { canonical, decodeSubmission, mischiefRunId, sha256 } from "../src/compile.ts";
+import { canonical, decodeSubmission, mischiefRunId, nameOf, sha256, thinkNames } from "../src/compile.ts";
 import { watchModel } from "../upstream-watch/peons.ts";
 import { DESK, ROOT, fakeHost, memoryFiles, run } from "./support.ts";
 
 const catalog = await Effect.runPromise(loadCatalog(ROOT));
+it("every retired template names a runnable successor", () => {
+  const runnable = thinkNames(catalog.think);
+  for (const { spec, replacedBy } of catalog.think) {
+    if (replacedBy !== undefined) {expect(runnable, nameOf(spec.template, spec.version)).toContain(replacedBy);}
+  }
+});
+
 const fixture = () => {
   const fake = fakeHost();
   const deps = { catalog, cwd: "/work", desk: Effect.succeed(DESK), files: memoryFiles().files, host: Effect.succeed(fake.host) };

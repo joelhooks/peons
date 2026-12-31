@@ -80,8 +80,7 @@
         "count": 98,
         "repoCount": 17,
         "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
-      },
-      "replacedBy": "change-review@3"
+      }
     },
     {
       "template": "investigation",
@@ -108,8 +107,7 @@
         "count": 112,
         "repoCount": 22,
         "source": "peon-swarm-2 rank 1 (slices reader 0,reader 1,reader 2,reader 4,reader 5,reader 6,reader 7,reader 9,front-desk repeat-job evidence: about 1/day)"
-      },
-      "replacedBy": "investigation@2"
+      }
     },
     {
       "template": "change-review",
@@ -136,8 +134,7 @@
         "count": 98,
         "repoCount": 17,
         "source": "peon-swarm-2 rank 2 (slices reader 1,reader 3,reader 5,reader 6,reader 7,reader 8)"
-      },
-      "replacedBy": "change-review@3"
+      }
     },
     {
       "template": "security-audit",
