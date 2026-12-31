@@ -9,7 +9,7 @@ import { Effect, Schema } from "effect";
 
 import { prompt } from "../../src/compile.ts";
 import type { Prompt } from "../../src/compile.ts";
-import { arm, cancel, list, showArmDelivery, showListing, showStatus, status } from "../../host-watch/cli.ts";
+import { arm, cancel, list, shortHostname, showArmDelivery, showListing, showStatus, status } from "../../host-watch/cli.ts";
 import type { Caller, Host } from "../../host-watch/cli.ts";
 import { FIRES, NotAllowedError, RefusedError, mayActAs, roundInterval } from "../../host-watch/core.ts";
 import type { ArmRequest } from "../../host-watch/core.ts";
@@ -165,5 +165,5 @@ export const makeHostWatchTool = ({ cwd, host, self, until }: HostWatchDeps) => 
   }
   const { action: _action, ...request } = input;
   const armed = yield* attempt("armed a host watch", async () => await arm(host, { ...request, owner }, caller));
-  return ok(armed, `${armed.created ? "Armed" : "Already armed"} host watch ${armed.definition.id} · ${armed.definition.label}. It runs from a systemd user timer on ${host.hostname}; inspect with host_watch({ action: "status", id: "${armed.definition.id}" }).${showArmDelivery(armed)}`);
+  return ok(armed, `${armed.created ? "Armed" : "Already armed"} host watch ${armed.definition.id} · ${armed.definition.label}. It runs from a systemd user timer on ${shortHostname(host)}; inspect with host_watch({ action: "status", id: "${armed.definition.id}" }).${showArmDelivery(armed)}`);
 }).pipe(Effect.catchTags({ Prompt: (refused) => Effect.succeed<ToolOutput>({ data: { tag: refused.tag }, isError: true, text: refused.message }) }));

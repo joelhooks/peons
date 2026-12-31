@@ -129,7 +129,7 @@ export const initialState: State = {
 
 export const ID = /^[a-z0-9][a-z0-9-]{2,47}$/u;
 export const NAME = /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9][a-z0-9-]*)?$/u;
-const HOST = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9.-]{0,252}|::1)$/u;
+const HOST = /^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/u;
 const CALENDAR = /^[\w ,:*./~-]{1,128}$/u;
 export const MIN_INTERVAL = 60;
 export const MAX_CC = 8;
@@ -226,20 +226,26 @@ const recipients = (request: ArmRequest) => {
 interface LocalIdentity { readonly hostname: string; readonly username: string }
 
 const isLocal = (destination: string, local: LocalIdentity) => {
-  const at = destination.indexOf("@");
+  const at = destination.lastIndexOf("@");
   if (at !== -1 && destination.slice(0, at) !== local.username) {return false;}
   const name = destination.slice(at + 1).toLowerCase();
   const full = local.hostname.toLowerCase();
   return ["localhost", "127.0.0.1", "::1", full, full.split(".")[0]].includes(name);
 };
 
+const remoteHost = (host: string | undefined, local?: LocalIdentity) => {
+  // Resolve local destinations first: older runners cannot read ::1 in a saved definition.
+  const remote = host !== undefined && local !== undefined && isLocal(host, local) ? undefined : host;
+  if (remote !== undefined && (!HOST.test(remote) || remote.startsWith("-"))) {refuse(`host "${remote}" is not an ssh destination`, "pass a host alias or user@host");}
+  return remote;
+};
+
 const check = (request: ArmRequest, local?: LocalIdentity) => {
   const condition = request.condition?.trim();
   if (condition === "") {refuse("condition is empty", "omit condition for a plain cadence, or pass a shell command");}
   const { host } = request;
-  if (host !== undefined && (!HOST.test(host) || host.startsWith("-"))) {refuse(`host "${host}" is not an ssh destination`, "pass a host alias or user@host");}
+  const remote = remoteHost(host, local);
   if (host !== undefined && condition === undefined) {refuse("host given without a condition", "add a condition, or drop host");}
-  const remote = host !== undefined && local !== undefined && isLocal(host, local) ? undefined : host;
   if (remote !== undefined && request.cwd !== undefined) {refuse("cwd does not apply to a remote check", "drop cwd and cd inside the condition");}
   if (request.cwd !== undefined && !request.cwd.startsWith("/")) {refuse("cwd must be an absolute path", "pass an absolute cwd");}
   const fire = request.fire ?? "success";
@@ -674,13 +680,20 @@ export const plan = (def: Definition, state: State, now: number, host: string): 
 };
 
 // Keep the cause transient: installed runners share the same crash counter and state format.
-const SSH_REFUSAL = /^(?:[^\s@]+@[^\s@]+: Permission denied \([^\r\n()]+\)\.|Host key verification failed\.)$/mu;
+const SSH_REFUSAL = /^\S+@[^\s@]+: Permission denied \([^\r\n()]+\)\.$/mu;
+const HOST_KEY_FAILED = /^Host key verification failed\.$/mu;
 
 const failureKind = ({ exitCode, timedOut, output }: CheckResult, def: Definition) => {
   if (timedOut || exitCode === null || exitCode === 126 || exitCode === 127 || (exitCode >= 129 && exitCode <= 192)) {return "crash";}
   const remoteFailure = exitCode === 255 && def.host !== undefined;
-  if (remoteFailure && SSH_REFUSAL.test(output)) {return "refused";}
+  if (remoteFailure && (HOST_KEY_FAILED.test(output) || SSH_REFUSAL.test(output))) {return "refused";}
   return remoteFailure ? "ssh" : undefined;
+};
+
+const failureAdvice = (refused: boolean, output: string) => {
+  if (!refused) {return "Run the condition by hand. If it needs fixing, cancel this watch and arm it again with the fixed condition.";}
+  if (HOST_KEY_FAILED.test(output)) {return "ssh doesn't know this machine's key, or it has changed. Find out why before accepting it.";}
+  return "ssh refused the sign-in. Check the host name, leave host out for this machine, or have the key added.";
 };
 
 const failureNotice = (def: Definition, failure: CheckFailure, result: CheckResult, host: string, at: string, refused: boolean): Mail => ({
@@ -688,8 +701,7 @@ const failureNotice = (def: Definition, failure: CheckFailure, result: CheckResu
     `${def.label}: the check has been failing instead of answering. It has failed ${failure.count} times in a row since ${failure.since}.`,
     ...(failure.kind === "ssh" ? ["The host hasn't answered over ssh for a day. That may be fine if this watch is waiting for that machine."] : []),
     checkEvidence(result, def),
-    refused ? "ssh refused the sign-in. Check the host name, leave host out for this machine, or have the key added."
-      : "Run the condition by hand. If it needs fixing, cancel this watch and arm it again with the fixed condition.",
+    failureAdvice(refused, result.output),
     footer(def, host, at),
   ].join("\n\n"),
   kind: "expired", notice: "failing", summary: `Watch check failing: ${def.label}`.slice(0, 280),

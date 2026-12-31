@@ -242,6 +242,8 @@ export const cleanEnv = (env: NodeJS.ProcessEnv, extra: Record<string, string> =
 
 // ---------- files ----------
 
+export const shortHostname = (host: Host) => host.hostname.split(".")[0] ?? "localhost";
+
 const dirOf = (host: Host, id: string) => nodePath.join(host.root, id);
 const lockFile = (host: Host, id: string) => nodePath.join(dirOf(host, id), "lock");
 /** Create the lock file private before flock opens it (flock would create it with the caller's umask). */
@@ -800,7 +802,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
   let deliveredThisTick = false;
   for (let step = 0; step < 6; step += 1) {
     tick.stopIfAborted();
-    const next = plan(def, state, host.now(), host.hostname);
+    const next = plan(def, state, host.now(), shortHostname(host));
     if (next.kind === "wait") {return "awaiting";}
     if (next.kind === "stop") {tick.stopIfAborted(); await removeUnits(host, def.id, { fromOwnTick: true }); return deliveredThisTick ? finished(state) : "stopped";}
     if (next.kind === "deliver") {
@@ -822,7 +824,7 @@ const tickLoop = async (host: Host, def: Definition, tick: Tick): Promise<TickOu
     const result = await runCheck(host, def, tick.signal);
     // A check killed by our own shutdown or a lost lock is not an outcome.
     tick.stopIfAborted();
-    const decided = decide(def, state, result, host.hostname, host.now());
+    const decided = decide(def, state, result, shortHostname(host), host.now());
     if (decided.mail !== null && !hasRoom(def, decided.state, decided.mail)) {
       const error = "awaiting limit reached; fire deferred until a matching check has room";
       await tick.save({ ...decided.state, lastSendError: error });

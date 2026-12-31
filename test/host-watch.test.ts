@@ -390,7 +390,7 @@ describe("check health", () => {
     expect(await read()).not.toHaveProperty("checkFailure");
   });
 
-  it.each(["u@remote: Permission denied (publickey,password).", "Host key verification failed."])("warns after three ssh refusals: %s", async (line) => {
+  it.each(["u@remote: Permission denied (publickey,password).", "u@domain.example@remote: Permission denied (publickey).", "Host key verification failed."])("warns after three ssh refusals: %s", async (line) => {
     const { f, runTick, read } = await setup({ host: "remote" });
     const denied = { ...fail(255), stderr: `banner\r\n${line}\r\n` };
     f.checks.push(denied, denied, denied, denied, fail(1), fail(1));
@@ -400,7 +400,13 @@ describe("check health", () => {
     const state = await read();
     expect(state?.checkFailure).toEqual({ count: 4, crashes: 3, kind: "crash", since: new Date(T0).toISOString(), told: true });
     expect(sendsIn(f)).toHaveLength(1);
-    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("ssh refused the sign-in. Check the host name, leave host out for this machine, or have the key added.");
+    const body = flag(sendsIn(f)[0] ?? [], "--body");
+    if (line === "Host key verification failed.") {
+      expect(body).toContain("ssh doesn't know this machine's key, or it has changed. Find out why before accepting it.");
+      expect(body).not.toContain("have the key added");
+    } else {
+      expect(body).toContain("ssh refused the sign-in. Check the host name, leave host out for this machine, or have the key added.");
+    }
     await runTick(); await runTick();
     expect(sendsIn(f)).toHaveLength(2);
   });
@@ -1821,7 +1827,7 @@ describe("requestFromUntil", () => {
 const outcome = (details: unknown) => ({ isError: false, result: { content: [], details } });
 
 /** The host_watch tool wired to the real pi-until reader, with Pi's real executeTool outcome shape. */
-const realTool = async (self: string, receipt = sweepReceipt(), options: { readonly armFails?: boolean } = {}) => {
+const realTool = async (self: string, receipt = sweepReceipt(), options: { readonly armFails?: boolean; readonly hostname?: string } = {}) => {
   const f = await fake();
   const host: Host = options.armFails === true ? { ...f.host, exec: async (argv, opts) => (argv.includes("enable") ? fail(1) : await f.host.exec(argv, opts)) } : f.host;
   const executeTool = vi.fn<UntilContext["executeTool"]>().mockImplementation(async (_name, args) => {
@@ -1831,11 +1837,11 @@ const realTool = async (self: string, receipt = sweepReceipt(), options: { reado
   const reader = makeUntilReader(() => T0);
   reader.observe({ details: receipt, input: { action: "repeat", condition: SWEEP.command, cwd: SWEEP.cwd, instruction: SWEEP.instruction, quickRef: SWEEP.quickRef }, toolName: "until" });
   const until: UntilPort = reader.port({ appendEntry: () => {}, executeTool, sessionManager: { getBranch: () => [], getSessionId: () => "session-ea" } });
-  return { executeTool, f, run: makeHostWatchTool({ cwd: "/home/u/session", host, self: Effect.succeed(self), until }) };
+  return { executeTool, f, run: makeHostWatchTool({ cwd: "/home/u/session", host: { ...host, hostname: options.hostname ?? host.hostname }, self: Effect.succeed(self), until }) };
 };
 
 describe("host_watch tool", () => {
-  it.each(["LOCALHOST", "127.0.0.1", "::1", "WORKER", "Worker.Example", "u@worker"])("stores %s as a local check, including retries", async (destination) => {
+  it.each(["LOCALHOST", "127.0.0.1", "::1", "u@::1", "WORKER", "Worker.Example", "u@worker"])("stores %s as a local check, including retries", async (destination) => {
     const f = await fake();
     const host = { ...f.host, hostname: "worker.example", username: "u" };
     const request = { ...base, condition: "true", host: destination, id: "hw-local" };
@@ -1844,22 +1850,33 @@ describe("host_watch tool", () => {
     expect(await arm(host, request, OP)).toMatchObject({ created: false, localNote: armed.localNote });
     const shown = await status(host, request.id, OP);
     expect(shown.definition).not.toHaveProperty("host");
+    expect(isDefinition(shown.definition)).toBe(true);
     await run(host, request.id);
+    expect(flag(sendsIn(f)[0] ?? [], "--body")).toContain("on worker at ");
     expect(f.calls.some(([cmd]) => cmd === "bash")).toBe(true);
   });
 
-  it.each(["worker.example.com", "worker2", "other@worker", "U@localhost", "other@::1"])("keeps ssh for %s", async (destination) => {
+  it("refuses a remote IPv6 loopback that older runners cannot read", async () => {
+    const f = await fake();
+    const request = { ...base, condition: "true", host: "other@::1" };
+    await expect(arm(f.host, request, OP)).rejects.toThrow(/ssh destination/u);
+    expect(isDefinition({ ...def({ condition: "true" }), host: request.host })).toBe(false);
+  });
+
+  it.each(["worker.example.com", "worker2", "other@worker", "U@localhost"])("keeps ssh for %s", async (destination) => {
     const f = await fake();
     const host = { ...f.host, hostname: "worker", username: "u" };
     const armed = await arm(host, { ...base, condition: "true", host: destination }, OP);
+    expect(isDefinition(armed.definition)).toBe(true);
     expect(armed.definition.host).toBe(destination);
     expect(armed.localNote).toBeUndefined();
   });
 
   it("explains local execution in Pi", async () => {
-    const t = await realTool(base.owner);
-    const out = await Effect.runPromise(t.run({ ...base, action: "arm", condition: "true", host: "localhost" }));
+    const t = await realTool(base.owner, sweepReceipt(), { hostname: "worker.example" });
+    const out = await Effect.runPromise(t.run({ ...base, action: "arm", condition: "true", host: "worker.example" }));
     expect(out.text).toContain("runs locally");
+    expect(out.text).toContain("timer on worker;");
   });
   it("names host_watch, not watch_arm, when a move is refused", async () => {
     const t = await realTool("switchboard/ea");
