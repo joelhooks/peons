@@ -27,6 +27,7 @@ const Arm = Schema.Struct({
   condition: Schema.optionalKey(NonBlank),
   cwd: Schema.optionalKey(NonBlank),
   dedupe: Schema.optionalKey(Schema.Boolean),
+  dedupeOn: Schema.optionalKey(Schema.Literal("output")),
   fire: Schema.optionalKey(Schema.Literals(FIRES)),
   first: Schema.optionalKey(Schema.Literals(["now", "afterInterval"])),
   heavy: Schema.optionalKey(Schema.Boolean),
