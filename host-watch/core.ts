@@ -3,6 +3,8 @@
 // Dependency-free on purpose: arm copies this file and cli.ts to an immutable install
 // directory that the systemd units point at, so a watch outlives the checkout that armed it.
 
+import { createHash } from "node:crypto";
+
 export const FIRES = ["success", "failure", "always"] as const;
 export type Fire = typeof FIRES[number];
 export type Kind = "once" | "repeat";
@@ -29,8 +31,9 @@ export interface Definition {
   readonly heavy: boolean;
   readonly fire: Fire;
   readonly kind: Kind;
-  /** Mail only when the outcome changes (true), or on every matching check (false). */
+  /** Suppress repeated matches, by outcome unless output comparison is requested. */
   readonly dedupe: boolean;
+  readonly dedupeOn?: "output";
   readonly intervalSeconds?: number;
   readonly onCalendar?: string;
   /** First check right after arming ("now") or at the first scheduled time. */
@@ -62,6 +65,9 @@ export interface Mail {
   // owner-only route in awaiting, never in their terminal pending field.
   readonly kind: "fire" | "expired";
   readonly notice?: "failing" | "recovered";
+  readonly stillMatching?: true;
+  /** Travels with pending fire mail until settle commits the match. */
+  readonly outputHash?: string;
   readonly summary: string;
   readonly body: string;
 }
@@ -106,6 +112,7 @@ export interface State {
   readonly ticks: number;
   readonly fires: number;
   /** Dedupe cursor: the outcome last mailed, reset by a non-matching check. */
+  readonly lastOutputHash?: string;
   readonly lastOutcome: "match" | "nomatch" | null;
   readonly lastCheck: { readonly at: string; readonly exitCode: number | null; readonly timedOut: boolean; readonly matched: boolean } | null;
   readonly lastFireAt: string | null;
@@ -149,6 +156,7 @@ export interface ArmRequest {
   readonly fire?: Fire | undefined;
   readonly kind?: Kind | undefined;
   readonly dedupe?: boolean | undefined;
+  readonly dedupeOn?: "output" | undefined;
   readonly intervalSeconds?: number | undefined;
   readonly onCalendar?: string | undefined;
   readonly first?: "now" | "afterInterval" | undefined;
@@ -396,10 +404,14 @@ export const define = (request: ArmRequest, now: number, fallbackId: string, loc
   if (!ID.test(id)) {refuse(`id "${id}" must match ${ID.source}`, "pick a lowercase id of 3–48 characters, or omit it");}
   scanned(request);
   const { condition, host, ...checked } = check(request, local);
+  if (request.dedupeOn !== undefined && (condition === undefined || request.kind === "once" || checked.fire === "always" || request.dedupe === false)) {
+    refuse("dedupeOn needs a repeat condition that suppresses duplicate matches", "drop dedupeOn or use a condition with kind: repeat, fire: success or failure, and dedupe: true");
+  }
   return {
     ...recipients(request), ...checked, ...schedule(request, now), ...words(request, id),
     createdAt: new Date(now).toISOString(),
     dedupe: request.dedupe ?? true,
+    ...(request.dedupeOn === undefined ? {} : { dedupeOn: request.dedupeOn }),
     first: request.first ?? (condition === undefined ? "afterInterval" : "now"),
     heavy: request.heavy ?? false, id, kind: request.kind ?? "repeat",
     owner: request.owner, quiet: request.quiet ?? false, v: 1,
@@ -428,7 +440,7 @@ const oneOf = <const T extends string>(options: readonly T[]) => (value: unknown
 const isSource = (value: unknown): value is { readonly fromUntil: string; readonly session: string } => isFields(value) && isString(value.fromUntil) && isString(value.session);
 const optional = (raw: Fields, key: string, is: (value: unknown) => boolean) => raw[key] === undefined || is(raw[key]);
 
-const ARM_KEYS = new Set(["cc", "checkTimeoutSeconds", "condition", "cwd", "dedupe", "fire", "first", "heavy", "host", "id", "intervalSeconds", "kind", "label", "message", "onCalendar", "owner", "quiet", "source", "summary", "timeoutSeconds", "to"]);
+const ARM_KEYS = new Set(["cc", "checkTimeoutSeconds", "condition", "cwd", "dedupe", "dedupeOn", "fire", "first", "heavy", "host", "id", "intervalSeconds", "kind", "label", "message", "onCalendar", "owner", "quiet", "source", "summary", "timeoutSeconds", "to"]);
 
 /** Parse an untrusted arm request (CLI JSON). Types only; define() checks values. */
 export const armRequestFrom = (raw: unknown): ArmRequest => {
@@ -442,7 +454,8 @@ export const armRequestFrom = (raw: unknown): ArmRequest => {
   return {
     cc: field(raw, "cc", isStrings, "a list of names"), checkTimeoutSeconds: field(raw, "checkTimeoutSeconds", isNumber, "a number"),
     condition: field(raw, "condition", isString, "a shell command"), cwd: field(raw, "cwd", isString, "a path"),
-    dedupe: field(raw, "dedupe", isBoolean, "a boolean"), fire: field(raw, "fire", oneOf(FIRES), FIRES.join(" | ")),
+    dedupe: field(raw, "dedupe", isBoolean, "a boolean"), dedupeOn: field(raw, "dedupeOn", oneOf(["output"]), "output"),
+    fire: field(raw, "fire", oneOf(FIRES), FIRES.join(" | ")),
     first: field(raw, "first", oneOf(["now", "afterInterval"]), "now | afterInterval"), heavy: field(raw, "heavy", isBoolean, "a boolean"),
     host: field(raw, "host", isString, "an ssh destination"), id: field(raw, "id", isString, "a string"),
     intervalSeconds: field(raw, "intervalSeconds", isNumber, "a number"), kind: field(raw, "kind", oneOf(["once", "repeat"]), "once | repeat"),
@@ -452,7 +465,10 @@ export const armRequestFrom = (raw: unknown): ArmRequest => {
   };
 };
 
+const isHash = (value: unknown) => isString(value) && /^[a-f0-9]{64}$/u.test(value);
 const isMail = (value: unknown): value is Mail => isFields(value) && oneOf(["fire", "expired"])(value.kind) && isString(value.summary) && isString(value.body)
+  && optional(value, "outputHash", isHash)
+  && (value.stillMatching === undefined || (value.stillMatching === true && value.kind === "expired" && value.notice === undefined))
   && (value.notice === undefined || (value.kind === "expired" && oneOf(["failing", "recovered"])(value.notice)));
 const isPending = (value: unknown): value is Pending => isFields(value) && isMail(value.mail) && value.mail.notice === undefined && isStrings(value.delivered) && optional(value, "firedAt", isDate);
 const isPositive = (value: unknown) => isNumber(value) && value > 0;
@@ -510,7 +526,7 @@ const hasNames = (raw: Readonly<Record<string, unknown>>) =>
 const hasSettings = (raw: Readonly<Record<string, unknown>>) =>
   isBoolean(raw.quiet) && isBoolean(raw.heavy) && isBoolean(raw.dedupe) && isPositive(raw.checkTimeoutSeconds)
   && isString(raw.summary) && isString(raw.message) && isDate(raw.createdAt) && oneOf(FIRES)(raw.fire) && oneOf(["once", "repeat"])(raw.kind)
-  && oneOf(["now", "afterInterval"])(raw.first);
+  && optional(raw, "dedupeOn", oneOf(["output"])) && oneOf(["now", "afterInterval"])(raw.first);
 const hasSchedule = (raw: Readonly<Record<string, unknown>>) =>
   optional(raw, "condition", isString) && optional(raw, "host", (value) => isString(value) && HOST.test(value) && !value.startsWith("-"))
   && optional(raw, "cwd", (value) => isString(value) && value.startsWith("/")) && optional(raw, "expiresAt", isDate)
@@ -524,7 +540,7 @@ const hasValidHealth = (raw: Fields) => optional(raw, "checkFailure", isCheckFai
 export const isState = (raw: unknown): raw is State =>
   isFields(raw) && oneOf(["active", "done", "expired", "cancelled"])(raw.status) && isNumber(raw.ticks) && isNumber(raw.fires)
   && (raw.lastOutcome === null || oneOf(["match", "nomatch"])(raw.lastOutcome)) && (raw.pending === null || isPending(raw.pending))
-  && hasValidHealth(raw)
+  && hasValidHealth(raw) && optional(raw, "lastOutputHash", isHash)
   && optional(raw, "awaiting", isAwaiting) && optional(raw, "deliveryLoss", isString)
   && (raw.lastFireAt === null || isString(raw.lastFireAt)) && (raw.lastSendError === null || isString(raw.lastSendError))
   && (raw.endedAt === null || isString(raw.endedAt)) && (raw.lastCheck === null || isLastCheck(raw.lastCheck));
@@ -586,12 +602,21 @@ const checkEnding = (last: State["lastCheck"]) => {
   return last.exitCode === null ? "ended by signal" : `exited ${last.exitCode}`;
 };
 
+const dedupes = (def: Definition) => def.dedupe && def.fire !== "always" && def.condition !== undefined;
+
+const expiryPrefix = (never: boolean, stillMatching: boolean) => {
+  if (stillMatching) {return "Watch expired while still matching: ";}
+  return never ? "Watch expired without firing: " : "Watch expired: ";
+};
+
 export const expiryMail = (def: Definition, state: State, host: string, at: string): Mail => {
   const never = state.fires === 0;
   const last = state.lastCheck;
   const ending = checkEnding(last);
-  const prefix = never ? "Watch expired without firing: " : "Watch expired: ";
-  const suffix = never && last !== null ? ` (last check ${ending})` : "";
+  // A deferred or abandoned alarm can leave lastOutcome behind the actual check.
+  const stillMatching = dedupes(def) && last?.matched === true;
+  const prefix = expiryPrefix(never, stillMatching);
+  const suffix = never && !stillMatching && last !== null ? ` (last check ${ending})` : "";
   const summary = prefix + def.label.slice(0, 280 - prefix.length - suffix.length) + suffix;
   const sentences = [
     `Host watch ${def.id} (${def.label}) passed its expiry ${def.expiresAt ?? ""} and is now disabled.`,
@@ -603,18 +628,21 @@ export const expiryMail = (def: Definition, state: State, host: string, at: stri
       sentences.push("If every check ended this way, the condition may be broken rather than waiting; run the condition by hand.");
     }
   }
-  return { body: [sentences.join(" "), footer(def, host, at)].join("\n\n"), kind: "expired", summary };
+  if (stillMatching) {
+    sentences.push("It was still matching at the last check.", never ? "No mail about it got out." : `Its last mail was for ${state.lastFireAt}.`);
+  }
+  return { body: [sentences.join(" "), footer(def, host, at)].join("\n\n"), kind: "expired", ...(stillMatching ? { stillMatching } : {}), summary };
 };
 
 /**
  * The sends one mail needs. Each `to` gets its own message: signed by the owner, or by the relay
  * when it goes to the owner. cc rides only on an owner-signed message, so a relay never reaches a
  * third party; with no owner-signed message, each cc gets its own quiet owner-signed copy.
- * Expiry is one quiet mail to the owner.
+ * Expiry goes only to the owner and wakes only for a still-matching deduped condition.
  */
 const one = (signer: string, to: string, cc: readonly string[], quiet: boolean): Delivery => ({ cc, key: `${signer}>${to}`, quiet, signer, to });
 export const deliveries = (def: Definition, mail: Mail): readonly Delivery[] => {
-  if (mail.kind === "expired") {return [one(def.relay, def.owner, [], mail.notice !== "failing")];}
+  if (mail.kind === "expired") {return [one(def.relay, def.owner, [], mail.notice !== "failing" && mail.stillMatching !== true)];}
   const ownerSigned = def.to.findIndex((to) => to !== def.owner);
   const sends = def.to.map((to, index) => one(signerFor(def, to), to, index === ownerSigned ? def.cc : [], def.quiet));
   return ownerSigned === -1 ? [...sends, ...def.cc.map((cc) => one(def.owner, cc, [], true))] : sends;
@@ -676,7 +704,11 @@ export const settle = (def: Definition, state: State, now: number): State => {
   if (state.pending === null || remaining(def, state.pending).length > 0 || draining(def, state)) {return state;}
   const at = new Date(now).toISOString();
   if (state.pending.mail.kind === "expired") {return endNotices({ ...state, endedAt: at, lastSendError: state.deliveryLoss ?? null, pending: null, status: "expired" });}
-  const next: State = { ...state, fires: state.fires + 1, lastFireAt: state.pending.firedAt ?? at, lastOutcome: "match", lastSendError: state.deliveryLoss ?? null, pending: null };
+  const { outputHash } = state.pending.mail;
+  const next: State = {
+    ...state, fires: state.fires + 1, lastFireAt: state.pending.firedAt ?? at, lastOutcome: "match",
+    ...(outputHash === undefined ? {} : { lastOutputHash: outputHash }), lastSendError: state.deliveryLoss ?? null, pending: null,
+  };
   return def.kind === "once" ? endNotices({ ...next, endedAt: at, status: "done" }) : next;
 };
 
@@ -783,9 +815,12 @@ export const decide = (def: Definition, state: State, result: CheckResult | null
   };
   const checked = def.fire === "success" && result !== null ? checkHealth(def, recorded, result, host, at) : recorded;
   if (!matched) {return { mail: null, state: { ...checked, lastOutcome: "nomatch" } };}
-  const dedupes = def.dedupe && def.fire !== "always" && def.condition !== undefined;
-  if (dedupes && checked.lastOutcome === "match") {return { mail: null, state: checked };}
-  return { mail: fireMail(def, result, host, at), state: checked };
+  const outputHash = def.dedupeOn === "output" && result !== null ? createHash("sha256").update(result.output.trimEnd()).digest("hex") : undefined;
+  if (dedupes(def) && checked.lastOutcome === "match" && (outputHash === undefined || outputHash === checked.lastOutputHash)) {
+    return { mail: null, state: checked };
+  }
+  const mail = fireMail(def, result, host, at);
+  return { mail: outputHash === undefined ? mail : { ...mail, outputHash }, state: checked };
 };
 
 // ---------- systemd units ----------

@@ -242,6 +242,44 @@ describe("check argv", () => {
 });
 
 describe("fire modes and dedupe", () => {
+  it("compares all captured output, ignoring trailing whitespace, only on request", () => {
+    const tail = "\nkey".repeat(13);
+    const results = [ok(`a${tail}`), ok(`b${tail}`), ok(`b${tail} \t\n`), fail(1, "absent"), ok(`b${tail}`)];
+    expect(tick(def({ condition: "c" }), results).mailed).toEqual([true, false, false, false, true]);
+    const made = def({ condition: "c", dedupeOn: "output" });
+    expect(tick(made, results).mailed).toEqual([true, true, false, false, true]);
+    const silent = tick(made, [ok("abc"), fail(1, "absent")]).state;
+    expect(silent.lastOutputHash).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    expect(JSON.stringify(silent)).not.toContain("absent");
+    expect(tick(def({ condition: "c", dedupeOn: "output", fire: "failure" }), [fail(1, "a"), fail(1, "b"), fail(1, "b")]).mailed).toEqual([true, true, false]);
+  });
+
+  it("refuses output dedupe when there's no matching repeat to suppress", () => {
+    const request = { condition: "c", dedupeOn: "output" } as const;
+    for (const change of [{ condition: undefined }, { kind: "once" }, { fire: "always" }, { dedupe: false }] as const) {
+      expect(() => def({ ...request, ...change })).toThrow(/dedupeOn/u);
+    }
+    expect(() => armRequestFrom({ ...base, dedupeOn: "unknown" })).toThrow(/dedupeOn/u);
+  });
+
+  it("wakes only for a still-matching deduped condition, even after reloading pending mail", async () => {
+    const made = def({ condition: "c", label: "a".repeat(256), quiet: true });
+    const { state } = tick(made, [ok(), ok()]);
+    const mail = expiryMail(made, state, "", new Date(T0 + DAY_MS).toISOString());
+    expect(mail.summary).toMatch(/^Watch expired while still matching: a+$/u);
+    expect(mail.summary).toHaveLength(280);
+    expect(mail.body).toContain(`It was still matching at the last check. Its last mail was for ${new Date(T0).toISOString()}.`);
+    const { f, id, read } = await setup({ quiet: true });
+    await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify(queue(state, mail)));
+    const stored = await read();
+    if (stored === null || stored.pending === null) {throw new Error("lost pending expiry");}
+    expect(deliveries(made, stored.pending.mail)).toMatchObject([{ quiet: false, to: base.owner }]);
+    for (const other of [def(), def({ condition: "c", dedupe: false }), def({ condition: "c", fire: "always" })]) {
+      expect(deliveries(other, expiryMail(other, state, "", ""))[0]?.quiet).toBe(true);
+    }
+    expect(deliveries(made, expiryMail(made, tick(made, [ok(), fail(1)]).state, "", ""))[0]?.quiet).toBe(true);
+  });
+
   it("success mails on exit 0, once per outcome change", () => {
     expect(tick(def({ condition: "c" }), [fail(1), ok(), ok(), fail(1), ok()]).mailed).toEqual([false, true, false, false, true]);
   });
@@ -372,7 +410,8 @@ const fillSlots = async (f: Fake, id: string, count: number, to: string) => {
     ambiguous: false, attempts: 0, deliverBy: new Date(T0 + 60_000).toISOString(), firedAt: new Date(T0).toISOString(), id: String(index),
     key: `${base.owner}>${to}`, mail: { body: "alarm", kind: "fire", summary: "test" }, nextAttemptAt: 0,
   }));
-  await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...initialState, awaiting }));
+  const state = await loadState(f.host, id) ?? initialState;
+  await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify({ ...state, awaiting }));
 };
 
 const notice = "Automatic alarm from your own watch. No reply needed: a reply would go to peons/desk, not to you or the watch.";
@@ -941,6 +980,22 @@ describe("outbox receipts", () => {
     expect(rotated?.awaiting?.map((item) => item.id)).toEqual(["8", "0", "1", "2", "3"]);
   });
 
+  it("keeps the last mailed hash when a changed match cannot queue", async () => {
+    const { f, id, read, runTick } = await setup({ dedupeOn: "output", to: ["one", "two"] });
+    f.checks.push(ok("a"), ok("b"), ok("b"), ok("b"));
+    await runTick();
+    const first = await read();
+    await fillSlots(f, id, FIRE_SLOTS - 1, "one");
+    await runTick(...queuedBatch(0));
+    const deferred = await read();
+    expect(deferred?.lastOutputHash).toBe(first?.lastOutputHash);
+    expect(deferred?.lastSendError).toContain("awaiting limit");
+    await runTick(lookupResult("delivered", "4"), ...queuedBatch(5).slice(0, 3));
+    expect(await read()).toMatchObject({ fires: 2 });
+    await runTick(...queuedBatch(8));
+    expect(await read()).toMatchObject({ fires: 2 });
+  });
+
   it("defers the whole fire when one slot short and retries on the next match", async () => {
     const { f, id, read, runTick } = await setup({ to: ["one", "two"] });
     await fillSlots(f, id, FIRE_SLOTS - 1, "one");
@@ -954,6 +1009,42 @@ describe("outbox receipts", () => {
     const state = await read();
     expect(state?.awaiting).toHaveLength(FIRE_SLOTS);
     expect(state?.fires).toBe(1);
+  });
+
+  it.each([
+    { earlier: true, kind: "repeat" },
+    { earlier: false, kind: "repeat" },
+    { earlier: false, kind: "once" },
+  ] as const)("wakes at expiry after a deferred $kind match (earlier fire: $earlier)", async ({ earlier, kind }) => {
+    const { f, id, read, runTick } = await setup({ kind, quiet: true, timeoutSeconds: 60, to: ["one"] });
+    if (earlier) {
+      f.checks.push(ok(), fail(1));
+      await runTick();
+      await runTick();
+    }
+    await fillSlots(f, id, FIRE_SLOTS, "one");
+    await runTick(...queuedBatch(0));
+    const deferred = await read();
+    expect(deferred?.lastSendError).toContain("awaiting limit");
+    expect(deferred?.lastOutcome).toBe(earlier ? "nomatch" : null);
+    f.clock.now += 60_000;
+    await runTick(...queuedBatch(4), admitted);
+    const expiry = sendsIn(f).at(-1) ?? [];
+    expect(flag(expiry, "--summary")).toBe("Watch expired while still matching: Sweep due");
+    expect(flag(expiry, "--body")).toContain(earlier ? `Its last mail was for ${new Date(T0).toISOString()}.` : "No mail about it got out.");
+    expect(expiry).not.toContain("--quiet");
+  });
+
+  it("wakes at expiry when giving up a day-old alarm resets the mailed outcome", async () => {
+    const { f, read, runTick } = await setup({ timeoutSeconds: 86_400 });
+    await runTick(fail(3));
+    f.clock.now += DAY_MS;
+    expect(await runTick(admitted)).toBe("expired");
+    expect(await read()).toMatchObject({ lastCheck: { matched: true }, lastOutcome: null });
+    const expiry = sendsIn(f).at(-1) ?? [];
+    expect(flag(expiry, "--summary")).toBe("Watch expired while still matching: Sweep due");
+    expect(flag(expiry, "--body")).toContain(`Its last mail was for ${new Date(T0).toISOString()}.`);
+    expect(expiry).not.toContain("--quiet");
   });
 
   it("reserves expiry even with every fire slot occupied", async () => {
@@ -1134,10 +1225,10 @@ describe("runner", () => {
     const sends = sendsIn(f);
     expect(sends.map(route)).toEqual(["switchboard/ea>switchboard", "switchboard/ea>switchboard", "peons/desk>switchboard/ea"]);
     const expiry = sends.at(-1) ?? [];
-    expect(flag(expiry, "--summary")).toBe("Watch expired: Sweep due");
+    expect(flag(expiry, "--summary")).toBe("Watch expired while still matching: Sweep due");
     expect(flag(expiry, "--body")).toContain("It fired 1 time(s)");
     expect(flag(expiry, "--body")).toMatch(/The last check at .* exited 0\./u);
-    expect(expiry).toContain("--quiet");
+    expect(expiry).not.toContain("--quiet");
     expect(flags(expiry, "--cc")).toEqual([]);
     expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-expire.timer"))).toBe(false);
   });
@@ -1962,6 +2053,16 @@ describe("host_watch tool", () => {
     expect(isDefinition(armed.definition)).toBe(true);
     expect(armed.definition.host).toBe(destination);
     expect(armed.localNote).toBeUndefined();
+  });
+
+  it("preserves output dedupe through Pi and CLI retries and distinguishes the default", async () => {
+    const t = await realTool(base.owner);
+    const raw = { ...base, condition: "c", dedupeOn: "output", id: "hw-output" };
+    const result = await Effect.runPromise(t.run({ ...raw, action: "arm" }));
+    expect(result.isError).not.toBe(true);
+    const request = armRequestFrom(raw);
+    expect(await arm(t.f.host, request, OP)).toMatchObject({ created: false, definition: { dedupeOn: "output" } });
+    await expect(arm(t.f.host, { ...request, dedupeOn: undefined }, OP)).rejects.toThrow(/different definition/u);
   });
 
   it("explains local execution in Pi", async () => {
