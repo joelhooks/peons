@@ -7,14 +7,15 @@
 //   host-watch refresh <id>                    (rewrite units onto the current runner; keeps state)
 //   host-watch run <id>                        (what the timer calls; one tick)
 // State: $HOSTWATCH_ROOT (default ~/.local/state/host-watch)/<id>/{definition,state}.json, log.jsonl, unit.env; mode 0600.
-// Conditions may keep their own cursor in $HOSTWATCH_STATE_DIR.
+// On new watches $HOSTWATCH_STATE_DIR belongs to the condition alone. Older watches share it
+// with the runner, which owns state.json, definition.json, log.jsonl, unit.env and lock.
 // Node builtins only: arm copies this file and core.ts to ~/.local/share/host-watch/runner-<sha>/
 // and the units run that copy, so a watch survives the checkout that armed it.
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, hostname, userInfo } from "node:os";
 import nodePath from "node:path";
@@ -750,6 +751,7 @@ export const arm = async (host: Host, request: ArmRequest, caller: Caller): Prom
   await mkdir(host.root, { mode: 0o700, recursive: true });
   await mkdir(dir, { mode: 0o700 });
   await chmod(dir, 0o700);
+  await mkdir(nodePath.join(dir, "condition"), { mode: 0o700 });
   await mkdir(host.tmpDir, { mode: 0o700, recursive: true });
   await writePrivate(nodePath.join(dir, "definition.json"), `${JSON.stringify(def, null, 2)}\n`);
   await saveState(host, def.id, initialState);
@@ -781,9 +783,13 @@ const runCheck = async (host: Host, def: Definition, signal: AbortSignal): Promi
   if (argv.length === 0) {return null;}
   // A missing cwd fails the check rather than running it somewhere else.
   if (def.cwd !== undefined && !existsSync(def.cwd)) {return { exitCode: 127, output: `host-watch: cwd ${def.cwd} does not exist`, timedOut: false };}
+  // Only arm creates this folder. A refresh must leave old cursors where they are.
+  const dir = dirOf(host, def.id);
+  const folder = nodePath.join(dir, "condition");
+  const stateDir = lstatSync(folder, { throwIfNoEntry: false })?.isDirectory() === true ? folder : dir;
   const result = await host.exec(argv, {
     cwd: def.cwd ?? homedir(),
-    env: cleanEnv(process.env, { HOSTWATCH_ID: def.id, HOSTWATCH_STATE_DIR: dirOf(host, def.id), TMPDIR: host.tmpDir }),
+    env: cleanEnv(process.env, { HOSTWATCH_ID: def.id, HOSTWATCH_STATE_DIR: stateDir, TMPDIR: host.tmpDir }),
     signal,
     timeoutMs: def.checkTimeoutSeconds * 1000,
   });

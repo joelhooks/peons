@@ -212,7 +212,7 @@ const registerWatchTools = (pi: ExtensionAPI, liveOptions: (tool: string) => Eff
       action: Type.Union([Type.Literal("arm"), Type.Literal("list"), Type.Literal("status"), Type.Literal("cancel")]),
       cc: Type.Optional(Type.Array(Type.String(), { description: "Quiet copies; never woken. Only peons/desk and switchboard may set cc.", maxItems: 8 })),
       checkTimeoutSeconds: Type.Optional(Type.Integer({ description: "Per-check timeout. Default 60.", maximum: 3600, minimum: 1 })),
-      condition: Type.Optional(Type.String({ description: "Shell command; exit status decides. Omit for a plain cadence. $HOSTWATCH_STATE_DIR is a private dir for a cursor file." })),
+      condition: Type.Optional(Type.String({ description: "Shell command; exit status decides. Omit for a plain cadence. On new watches $HOSTWATCH_STATE_DIR belongs to the condition alone. On older watches the runner owns state.json, definition.json, log.jsonl, unit.env and lock there." })),
       cwd: Type.Optional(Type.String()),
       dedupe: Type.Optional(Type.Boolean({ description: "Default true: a repeat mails only when the outcome changes." })),
       fire: Type.Optional(Type.Union([Type.Literal("success"), Type.Literal("failure"), Type.Literal("always")], { description: "success (exit 0, default), failure (nonzero or timeout), always (heartbeat)." })),
