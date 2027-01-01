@@ -269,6 +269,9 @@ describe("fire modes and dedupe", () => {
     expect(mail.summary).toMatch(/^Watch expired while still matching: a+$/u);
     expect(mail.summary).toHaveLength(280);
     expect(mail.body).toContain(`It was still matching at the last check. It has been silent since ${new Date(T0).toISOString()}, because the outcome didn't change.`);
+    const byOutput = def({ condition: "c", dedupeOn: "output" });
+    const repeated = tick(byOutput, [ok("a"), ok("a")]);
+    expect(expiryMail(byOutput, repeated.state, "", new Date(T0 + DAY_MS).toISOString()).body).toContain("because the output didn't change.");
     const { f, id, read } = await setup({ quiet: true });
     await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify(queue(state, mail)));
     const stored = await read();

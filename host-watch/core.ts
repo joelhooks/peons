@@ -628,7 +628,8 @@ export const expiryMail = (def: Definition, state: State, host: string, at: stri
     }
   }
   if (stillMatching) {
-    sentences.push(`It was still matching at the last check. It has been silent since ${state.lastFireAt}, because the outcome didn't change.`);
+    const unchanged = def.dedupeOn ?? "outcome";
+    sentences.push(`It was still matching at the last check. It has been silent since ${state.lastFireAt}, because the ${unchanged} didn't change.`);
   }
   return { body: [sentences.join(" "), footer(def, host, at)].join("\n\n"), kind: "expired", ...(stillMatching ? { stillMatching } : {}), summary };
 };
