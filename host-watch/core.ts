@@ -613,9 +613,10 @@ export const expiryMail = (def: Definition, state: State, host: string, at: stri
   const never = state.fires === 0;
   const last = state.lastCheck;
   const ending = checkEnding(last);
-  const stillMatching = def.kind === "repeat" && dedupes(def) && !never && state.lastOutcome === "match" && state.lastFireAt !== null;
+  // A deferred or abandoned alarm can leave lastOutcome behind the actual check.
+  const stillMatching = dedupes(def) && last?.matched === true;
   const prefix = expiryPrefix(never, stillMatching);
-  const suffix = never && last !== null ? ` (last check ${ending})` : "";
+  const suffix = never && !stillMatching && last !== null ? ` (last check ${ending})` : "";
   const summary = prefix + def.label.slice(0, 280 - prefix.length - suffix.length) + suffix;
   const sentences = [
     `Host watch ${def.id} (${def.label}) passed its expiry ${def.expiresAt ?? ""} and is now disabled.`,
@@ -628,8 +629,7 @@ export const expiryMail = (def: Definition, state: State, host: string, at: stri
     }
   }
   if (stillMatching) {
-    const unchanged = def.dedupeOn ?? "outcome";
-    sentences.push(`It was still matching at the last check. It has been silent since ${state.lastFireAt}, because the ${unchanged} didn't change.`);
+    sentences.push("It was still matching at the last check.", never ? "No mail about it got out." : `Its last mail was for ${state.lastFireAt}.`);
   }
   return { body: [sentences.join(" "), footer(def, host, at)].join("\n\n"), kind: "expired", ...(stillMatching ? { stillMatching } : {}), summary };
 };
@@ -638,7 +638,7 @@ export const expiryMail = (def: Definition, state: State, host: string, at: stri
  * The sends one mail needs. Each `to` gets its own message: signed by the owner, or by the relay
  * when it goes to the owner. cc rides only on an owner-signed message, so a relay never reaches a
  * third party; with no owner-signed message, each cc gets its own quiet owner-signed copy.
- * Expiry goes only to the owner and wakes only for a still-matching deduped repeat.
+ * Expiry goes only to the owner and wakes only for a still-matching deduped condition.
  */
 const one = (signer: string, to: string, cc: readonly string[], quiet: boolean): Delivery => ({ cc, key: `${signer}>${to}`, quiet, signer, to });
 export const deliveries = (def: Definition, mail: Mail): readonly Delivery[] => {

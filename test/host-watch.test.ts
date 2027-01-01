@@ -262,22 +262,19 @@ describe("fire modes and dedupe", () => {
     expect(() => armRequestFrom({ ...base, dedupeOn: "unknown" })).toThrow(/dedupeOn/u);
   });
 
-  it("wakes only for a still-matching deduped repeat, even after reloading pending mail", async () => {
+  it("wakes only for a still-matching deduped condition, even after reloading pending mail", async () => {
     const made = def({ condition: "c", label: "a".repeat(256), quiet: true });
     const { state } = tick(made, [ok(), ok()]);
     const mail = expiryMail(made, state, "", new Date(T0 + DAY_MS).toISOString());
     expect(mail.summary).toMatch(/^Watch expired while still matching: a+$/u);
     expect(mail.summary).toHaveLength(280);
-    expect(mail.body).toContain(`It was still matching at the last check. It has been silent since ${new Date(T0).toISOString()}, because the outcome didn't change.`);
-    const byOutput = def({ condition: "c", dedupeOn: "output" });
-    const repeated = tick(byOutput, [ok("a"), ok("a")]);
-    expect(expiryMail(byOutput, repeated.state, "", new Date(T0 + DAY_MS).toISOString()).body).toContain("because the output didn't change.");
+    expect(mail.body).toContain(`It was still matching at the last check. Its last mail was for ${new Date(T0).toISOString()}.`);
     const { f, id, read } = await setup({ quiet: true });
     await writeFile(nodePath.join(f.host.root, id, "state.json"), JSON.stringify(queue(state, mail)));
     const stored = await read();
     if (stored === null || stored.pending === null) {throw new Error("lost pending expiry");}
     expect(deliveries(made, stored.pending.mail)).toMatchObject([{ quiet: false, to: base.owner }]);
-    for (const other of [def(), def({ condition: "c", kind: "once" }), def({ condition: "c", dedupe: false }), def({ condition: "c", fire: "always" })]) {
+    for (const other of [def(), def({ condition: "c", dedupe: false }), def({ condition: "c", fire: "always" })]) {
       expect(deliveries(other, expiryMail(other, state, "", ""))[0]?.quiet).toBe(true);
     }
     expect(deliveries(made, expiryMail(made, tick(made, [ok(), fail(1)]).state, "", ""))[0]?.quiet).toBe(true);
@@ -1012,6 +1009,42 @@ describe("outbox receipts", () => {
     const state = await read();
     expect(state?.awaiting).toHaveLength(FIRE_SLOTS);
     expect(state?.fires).toBe(1);
+  });
+
+  it.each([
+    { earlier: true, kind: "repeat" },
+    { earlier: false, kind: "repeat" },
+    { earlier: false, kind: "once" },
+  ] as const)("wakes at expiry after a deferred $kind match (earlier fire: $earlier)", async ({ earlier, kind }) => {
+    const { f, id, read, runTick } = await setup({ kind, quiet: true, timeoutSeconds: 60, to: ["one"] });
+    if (earlier) {
+      f.checks.push(ok(), fail(1));
+      await runTick();
+      await runTick();
+    }
+    await fillSlots(f, id, FIRE_SLOTS, "one");
+    await runTick(...queuedBatch(0));
+    const deferred = await read();
+    expect(deferred?.lastSendError).toContain("awaiting limit");
+    expect(deferred?.lastOutcome).toBe(earlier ? "nomatch" : null);
+    f.clock.now += 60_000;
+    await runTick(...queuedBatch(4), admitted);
+    const expiry = sendsIn(f).at(-1) ?? [];
+    expect(flag(expiry, "--summary")).toBe("Watch expired while still matching: Sweep due");
+    expect(flag(expiry, "--body")).toContain(earlier ? `Its last mail was for ${new Date(T0).toISOString()}.` : "No mail about it got out.");
+    expect(expiry).not.toContain("--quiet");
+  });
+
+  it("wakes at expiry when giving up a day-old alarm resets the mailed outcome", async () => {
+    const { f, read, runTick } = await setup({ timeoutSeconds: 86_400 });
+    await runTick(fail(3));
+    f.clock.now += DAY_MS;
+    expect(await runTick(admitted)).toBe("expired");
+    expect(await read()).toMatchObject({ lastCheck: { matched: true }, lastOutcome: null });
+    const expiry = sendsIn(f).at(-1) ?? [];
+    expect(flag(expiry, "--summary")).toBe("Watch expired while still matching: Sweep due");
+    expect(flag(expiry, "--body")).toContain(`Its last mail was for ${new Date(T0).toISOString()}.`);
+    expect(expiry).not.toContain("--quiet");
   });
 
   it("reserves expiry even with every fire slot occupied", async () => {
