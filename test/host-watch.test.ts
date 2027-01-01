@@ -288,6 +288,9 @@ describe("deliveries", () => {
     expect(timeout.summary).toMatch(/\(last check timed out\)$/u);
     expect(timeout.body).toContain(`The last check at ${at} timed out.`);
     expect(timeout.body).toContain("run the condition by hand");
+    const signalled = expiryMail(made, { ...state, lastCheck: { ...lastCheck, exitCode: null } }, "", at);
+    expect(signalled.summary).toMatch(/\(last check ended by signal\)$/u);
+    expect(signalled.body).toContain(`The last check at ${at} ended by signal.`);
   });
 
   it("only suggests checking unexpected non-matches on success watches", () => {
@@ -1429,6 +1432,28 @@ describe("stored files and units", () => {
     for (const paths of [{ cli: "/r/cli.ts", envFile: "-/s/unit.env", node: "/usr/bin/node" }, { cli: "/r/cli.ts", envFile: "/s/unit.env", node: "-/usr/bin/node" }, { cli: "@/r/cli.ts", envFile: "/s/unit.env", node: "/usr/bin/node" }]) {
       expect(() => serviceUnit(def(), paths), JSON.stringify(paths)).toThrow(/quoting/u);
     }
+  });
+
+  it("cleans up a failed arm before unit installation so the same id can retry", async () => {
+    const { host } = await fake();
+    const request = { ...base, id: "hw-retry" };
+    const blocker = nodePath.join(await tempDir(), "file");
+    await writeFile(blocker, "");
+    const broken = { ...host, tmpDir: nodePath.join(blocker, "tmp") };
+    await expect(arm(broken, request, OP)).rejects.toMatchObject({ code: "ENOTDIR" });
+    expect(await exists(nodePath.join(host.root, request.id))).toBe(false);
+    await expect(arm(host, request, OP)).resolves.toMatchObject({ created: true });
+  });
+
+  it("leaves a pre-existing watch folder alone when arm fails", async () => {
+    const { host } = await fake();
+    const id = "hw-foreign";
+    const dir = nodePath.join(host.root, id);
+    await mkdir(dir, { recursive: true });
+    const file = nodePath.join(dir, "foreign");
+    await writeFile(file, "keep");
+    await expect(arm(host, { ...base, id }, OP)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(file, "utf-8")).toBe("keep");
   });
 
   it("removes any unit files when arm fails part-way through installing them", async () => {

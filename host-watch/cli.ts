@@ -750,27 +750,27 @@ export const arm = async (host: Host, request: ArmRequest, caller: Caller): Prom
   const cli = await installRunner(host);
   await mkdir(host.root, { mode: 0o700, recursive: true });
   await mkdir(dir, { mode: 0o700 });
-  await chmod(dir, 0o700);
-  await mkdir(nodePath.join(dir, "condition"), { mode: 0o700 });
-  await mkdir(host.tmpDir, { mode: 0o700, recursive: true });
-  await writePrivate(nodePath.join(dir, "definition.json"), `${JSON.stringify(def, null, 2)}\n`);
-  await saveState(host, def.id, initialState);
-  // Whatever installUnits wrote before failing comes out with the state directory.
-  const undo = async () => {
-    await removeUnits(host, def.id);
-    await rm(dir, { force: true, recursive: true });
-  };
-  const enable = await installUnits(host, def, cli).catch(async (error: unknown) => {
-    await undo();
+  let installingUnits = false;
+  try {
+    await chmod(dir, 0o700);
+    await mkdir(nodePath.join(dir, "condition"), { mode: 0o700 });
+    await mkdir(host.tmpDir, { mode: 0o700, recursive: true });
+    await writePrivate(nodePath.join(dir, "definition.json"), `${JSON.stringify(def, null, 2)}\n`);
+    await saveState(host, def.id, initialState);
+    installingUnits = true;
+    const enable = await installUnits(host, def, cli);
+    if (enable.code !== 0) {
+      throw new RefusedError(`systemd refused the timer: ${enable.stderr.trim().slice(0, 300)}`, "check `systemctl --user status`, then arm again");
+    }
+    // The first "now" check is a direct start, not a timer trigger.
+    if (def.first === "now" && def.onCalendar === undefined) {await systemctl(host, "start", "--no-block", `${unitName(def.id)}.service`);}
+    await log(host, def.id, { event: "armed", runner: cli });
+  } catch (error) {
+    // Cleanup failures must not hide the original arm error or skip folder removal.
+    if (installingUnits) {await removeUnits(host, def.id).catch(() => null);}
+    await rm(dir, { force: true, recursive: true }).catch(() => null);
     throw error;
-  });
-  if (enable.code !== 0) {
-    await undo();
-    throw new RefusedError(`systemd refused the timer: ${enable.stderr.trim().slice(0, 300)}`, "check `systemctl --user status`, then arm again");
   }
-  // The first "now" check is a direct start, not a timer trigger.
-  if (def.first === "now" && def.onCalendar === undefined) {await systemctl(host, "start", "--no-block", `${unitName(def.id)}.service`);}
-  await log(host, def.id, { event: "armed", runner: cli });
   // Housekeeping after the arm's own work is done; bounded, and it can never fail the arm.
   await sweepOrphanServices(host).catch(() => null);
   return { created: true, definition: def, localNote, runner: cli };
