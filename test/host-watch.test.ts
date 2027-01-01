@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { arm, callerOf, cancel, cleanEnv, execLive, flockLock, list, loadState, refresh, run, sendArgv, showListing, showStatus, status } from "../host-watch/cli.ts";
 import type { Caller, Exec, ExecResult, Host, Lock } from "../host-watch/cli.ts";
 import {
-  FIRE_SLOTS, MAX_LOOKUPS, NotAllowedError, RefusedError, armRequestFrom, backoffMs, checkArgv, decide, define, deliveries, envFile, evidence, initialState, intervalCalendar, isDefinition, isState,
+  FIRE_SLOTS, MAX_LOOKUPS, NotAllowedError, RefusedError, armRequestFrom, backoffMs, checkArgv, decide, define, deliveries, envFile, evidence, expiryMail, initialState, intervalCalendar, isDefinition, isState,
   looksLikeCredential, queue, roundInterval, serviceUnit, settle, timerUnit,
 } from "../host-watch/core.ts";
 import type { ArmRequest, Definition, Mail } from "../host-watch/core.ts";
@@ -274,6 +274,36 @@ describe("deliveries", () => {
       { cc: [], key: "switchboard/ea>fleet/desk", quiet: true },
     ]);
   });
+  it("keeps the last check at the end of a long expiry summary", () => {
+    const at = new Date(T0).toISOString();
+    const made = { ...def({ condition: "c" }), label: "a".repeat(280) };
+    const lastCheck = { at, exitCode: 3, matched: false, timedOut: false };
+    const state = { ...initialState, lastCheck, ticks: 217 };
+    const expiry = expiryMail(made, state, "", at);
+    expect(expiry.summary).toMatch(/^Watch expired without firing: a+ \(last check exited 3\)$/u);
+    expect(expiry.summary.length).toBeLessThanOrEqual(280);
+    expect(expiry.body).toContain(`It never fired in 217 ticks. The last check at ${at} exited 3.`);
+    expect(expiry.body).toContain("run the condition by hand");
+    const timeout = expiryMail(made, { ...state, lastCheck: { ...lastCheck, exitCode: null, timedOut: true } }, "", at);
+    expect(timeout.summary).toMatch(/\(last check timed out\)$/u);
+    expect(timeout.body).toContain(`The last check at ${at} timed out.`);
+    expect(timeout.body).toContain("run the condition by hand");
+    const signalled = expiryMail(made, { ...state, lastCheck: { ...lastCheck, exitCode: null } }, "", at);
+    expect(signalled.summary).toMatch(/\(last check ended by signal\)$/u);
+    expect(signalled.body).toContain(`The last check at ${at} ended by signal.`);
+  });
+
+  it("only suggests checking unexpected non-matches on success watches", () => {
+    const at = new Date(T0).toISOString();
+    for (const [fire, exitCode] of [["success", 1], ["failure", 0], ["failure", 3], ["always", 3]] as const) {
+      const lastCheck = { at, exitCode, matched: fire === "always" || exitCode === 3, timedOut: false };
+      const expiry = expiryMail(def({ condition: "c", fire }), { ...initialState, lastCheck, ticks: 1 }, "", at);
+      expect(expiry.body).not.toContain("run the condition by hand");
+      if (fire === "failure" && exitCode === 0) {expect(expiry.summary).toContain("(last check exited 0)");}
+    }
+    expect(expiryMail(def(), initialState, "", at).body).not.toContain("last check");
+  });
+
   it("expiry is one quiet mail to the owner, and peons/desk's own expiry is signed by its relay", () => {
     const expiry: Mail = { body: "b", kind: "expired", summary: "s" };
     expect(deliveries(def({ cc: ["fleet/desk"], to: ["switchboard"] }), expiry).map((each) => each.key)).toEqual(["peons/desk>switchboard/ea"]);
@@ -1106,6 +1136,7 @@ describe("runner", () => {
     const expiry = sends.at(-1) ?? [];
     expect(flag(expiry, "--summary")).toBe("Watch expired: Sweep due");
     expect(flag(expiry, "--body")).toContain("It fired 1 time(s)");
+    expect(flag(expiry, "--body")).toMatch(/The last check at .* exited 0\./u);
     expect(expiry).toContain("--quiet");
     expect(flags(expiry, "--cc")).toEqual([]);
     expect(await exists(nodePath.join(f.host.unitDir, "hostwatch-hw-expire.timer"))).toBe(false);
@@ -1403,6 +1434,28 @@ describe("stored files and units", () => {
     }
   });
 
+  it("cleans up a failed arm before unit installation so the same id can retry", async () => {
+    const { host } = await fake();
+    const request = { ...base, id: "hw-retry" };
+    const blocker = nodePath.join(await tempDir(), "file");
+    await writeFile(blocker, "");
+    const broken = { ...host, tmpDir: nodePath.join(blocker, "tmp") };
+    await expect(arm(broken, request, OP)).rejects.toMatchObject({ code: "ENOTDIR" });
+    expect(await exists(nodePath.join(host.root, request.id))).toBe(false);
+    await expect(arm(host, request, OP)).resolves.toMatchObject({ created: true });
+  });
+
+  it("leaves a pre-existing watch folder alone when arm fails", async () => {
+    const { host } = await fake();
+    const id = "hw-foreign";
+    const dir = nodePath.join(host.root, id);
+    await mkdir(dir, { recursive: true });
+    const file = nodePath.join(dir, "foreign");
+    await writeFile(file, "keep");
+    await expect(arm(host, { ...base, id }, OP)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(file, "utf-8")).toBe("keep");
+  });
+
   it("removes any unit files when arm fails part-way through installing them", async () => {
     const f = await fake();
     let reloads = 0;
@@ -1447,6 +1500,44 @@ const mails = async (sent: string) => {
 describe("cli end to end", () => {
   const cli = nodePath.resolve("host-watch/cli.ts");
   const runCli = async (args: readonly string[], env: Record<string, string>) => await execLive([process.execPath, cli, ...args], { env: cliEnv(env), timeoutMs: 30_000 });
+
+  it("arms a private condition folder before the first tick and keeps two state.json files", async () => {
+    const { env } = await cliSetup();
+    const id = "hw-cursor";
+    const condition = 'file="$HOSTWATCH_STATE_DIR/state.json"; if [[ ! -e $file ]]; then echo 1 > "$file"; exit 1; fi; [[ $(<"$file") == 1 ]] || exit 3; echo 2 > "$file"';
+    const args = ["arm", "--request", JSON.stringify({ ...base, condition, first: "afterInterval", id })];
+    await expect(runCli(args, operator(env))).resolves.toMatchObject({ code: 0 });
+    const dir = nodePath.join(env.HOSTWATCH_ROOT, id);
+    const folder = nodePath.join(dir, "condition");
+    expect(await modeOf(folder)).toBe(0o700);
+    const tick1 = await runCli(["run", id], env);
+    expect(tick1.stdout).toContain("checked");
+    await expect(runCli(args, operator(env))).resolves.toMatchObject({ code: 0 });
+    const tick2 = await runCli(["run", id], env);
+    expect(tick2.stdout).toContain("fired");
+    expect(await readFile(nodePath.join(folder, "state.json"), "utf-8")).toBe("2\n");
+    const saved: unknown = JSON.parse(await readFile(nodePath.join(dir, "state.json"), "utf-8"));
+    expect(saved).toMatchObject({ fires: 1, ticks: 2 });
+  });
+
+  it("keeps a legacy cursor across re-arm and refresh and ignores a condition symlink", async () => {
+    const f = await fake();
+    const host: Host = { ...f.host, exec: async (argv, options) => argv[0] === "bash" ? await execLive(argv, options) : await f.host.exec(argv, options) };
+    const id = "hw-legacy";
+    const request = { ...base, condition: '[[ -f "$HOSTWATCH_STATE_DIR/cursor" ]]', id };
+    await arm(host, request, OP);
+    const dir = nodePath.join(host.root, id);
+    const folder = nodePath.join(dir, "condition");
+    await rm(folder, { force: true, recursive: true });
+    await writeFile(nodePath.join(dir, "cursor"), "1");
+    await expect(arm(host, request, OP)).resolves.toMatchObject({ created: false });
+    await refresh(host, id, OP);
+    expect(await exists(folder)).toBe(false);
+    expect(await run(host, id)).toBe("fired");
+    await symlink(await tempDir(), folder);
+    await run(host, id);
+    await expect(loadState(host, id)).resolves.toMatchObject({ lastCheck: { exitCode: 0 }, ticks: 2 });
+  });
 
   it("runs real pipefail checks across runner restarts without systemd", async () => {
     const { env, sent } = await cliSetup();
@@ -1713,12 +1804,13 @@ describe("cli end to end", () => {
     const condition = "if [ -f \"$HOSTWATCH_STATE_DIR/slow\" ]; then touch \"$HOSTWATCH_STATE_DIR/started\"; sleep 60; fi; exit \"$(cat \"$HOSTWATCH_STATE_DIR/code\" 2>/dev/null || echo 0)\"";
     await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, first: "afterInterval", id, to: ["switchboard"], ...extra })], operator(env))).resolves.toMatchObject({ code: 0 });
     const dir = nodePath.join(env.HOSTWATCH_ROOT, id);
+    const folder = nodePath.join(dir, "condition");
     const slowTick = async () => {
-      await writeFile(nodePath.join(dir, "slow"), "");
+      await writeFile(nodePath.join(folder, "slow"), "");
       const child = spawn(process.execPath, [cli, "run", id], { env: cliEnv(env), stdio: "ignore" });
-      await vi.waitUntil(async () => await exists(nodePath.join(dir, "started")), { interval: 50, timeout: 5000 });
-      await rm(nodePath.join(dir, "started"));
-      await rm(nodePath.join(dir, "slow"));
+      await vi.waitUntil(async () => await exists(nodePath.join(folder, "started")), { interval: 50, timeout: 5000 });
+      await rm(nodePath.join(folder, "started"));
+      await rm(nodePath.join(folder, "slow"));
       return child;
     };
     return { dir, slowTick };
@@ -1756,7 +1848,7 @@ describe("cli end to end", () => {
     const { env } = await cliSetup();
     const condition = "trap '' TERM; sleep 60 & echo $! > \"$HOSTWATCH_STATE_DIR/sleep.pid\"; wait";
     await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, id: "hw-sigt02" })], operator(env))).resolves.toMatchObject({ code: 0 });
-    const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigt02");
+    const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigt02", "condition");
     const child = spawn(process.execPath, [cli, "run", "hw-sigt02"], { env: cliEnv(env), stdio: "ignore" });
     await vi.waitUntil(async () => await exists(nodePath.join(dir, "sleep.pid")), { interval: 50, timeout: 5000 });
     const pidText = await readFile(nodePath.join(dir, "sleep.pid"), "utf-8");
@@ -1771,7 +1863,7 @@ describe("cli end to end", () => {
     const { env } = await cliSetup();
     const condition = "trap '' TERM; sleep 60 & echo $! > \"$HOSTWATCH_STATE_DIR/sleep.pid\"; wait";
     await expect(runCli(["arm", "--request", JSON.stringify({ ...base, checkTimeoutSeconds: 120, condition, id: "hw-sigr01" })], operator(env))).resolves.toMatchObject({ code: 0 });
-    const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigr01");
+    const dir = nodePath.join(env.HOSTWATCH_ROOT, "hw-sigr01", "condition");
     const child = spawn(process.execPath, [cli, "run", "hw-sigr01"], { env: cliEnv(env), stdio: "ignore" });
     await vi.waitUntil(async () => await exists(nodePath.join(dir, "sleep.pid")), { interval: 50, timeout: 5000 });
     const pidText = await readFile(nodePath.join(dir, "sleep.pid"), "utf-8");
@@ -1779,7 +1871,7 @@ describe("cli end to end", () => {
     child.kill("SIGTERM");
     expect(await exited(child)).toMatchObject({ signal: "SIGTERM" });
     expect(await alive(pid)).toBe(false);
-    const probe = await flockLock(FLOCK)(nodePath.join(dir, "lock"), 0);
+    const probe = await flockLock(FLOCK)(nodePath.join(env.HOSTWATCH_ROOT, "hw-sigr01", "lock"), 0);
     expect(probe).not.toBeNull();
     await probe?.release();
   }, 20_000);

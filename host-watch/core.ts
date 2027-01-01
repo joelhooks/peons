@@ -580,11 +580,31 @@ export const fireMail = (def: Definition, result: CheckResult | null, host: stri
   return { body: parts.filter((part) => part !== "").join("\n\n"), kind: "fire", summary: def.summary };
 };
 
-export const expiryMail = (def: Definition, state: State, host: string, at: string): Mail => ({
-  body: [`Host watch ${def.id} (${def.label}) passed its expiry ${def.expiresAt ?? ""} and is now disabled. It fired ${state.fires} time(s) in ${state.ticks} tick(s).`, footer(def, host, at)].join("\n\n"),
-  kind: "expired",
-  summary: `Watch expired: ${def.label}`.slice(0, 280),
-});
+const checkEnding = (last: State["lastCheck"]) => {
+  if (last === null) {return "";}
+  if (last.timedOut) {return "timed out";}
+  return last.exitCode === null ? "ended by signal" : `exited ${last.exitCode}`;
+};
+
+export const expiryMail = (def: Definition, state: State, host: string, at: string): Mail => {
+  const never = state.fires === 0;
+  const last = state.lastCheck;
+  const ending = checkEnding(last);
+  const prefix = never ? "Watch expired without firing: " : "Watch expired: ";
+  const suffix = never && last !== null ? ` (last check ${ending})` : "";
+  const summary = prefix + def.label.slice(0, 280 - prefix.length - suffix.length) + suffix;
+  const sentences = [
+    `Host watch ${def.id} (${def.label}) passed its expiry ${def.expiresAt ?? ""} and is now disabled.`,
+    never ? `It never fired in ${state.ticks} ${state.ticks === 1 ? "tick" : "ticks"}.` : `It fired ${state.fires} time(s) in ${state.ticks} tick(s).`,
+  ];
+  if (last !== null) {
+    sentences.push(`The last check at ${last.at} ${ending}.`);
+    if (never && def.condition !== undefined && def.fire === "success" && (last.timedOut || (last.exitCode ?? 0) >= 2)) {
+      sentences.push("If every check ended this way, the condition may be broken rather than waiting; run the condition by hand.");
+    }
+  }
+  return { body: [sentences.join(" "), footer(def, host, at)].join("\n\n"), kind: "expired", summary };
+};
 
 /**
  * The sends one mail needs. Each `to` gets its own message: signed by the owner, or by the relay
